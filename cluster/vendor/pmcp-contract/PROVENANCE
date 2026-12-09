@@ -1,0 +1,14 @@
+# Vendored, unmodified: producer/consumer contract of the MOST bridge (pmcp-most) and its producer library.
+# Licence: GPL-3.0-or-later, same owner as this repository. Do not edit these files here; copy a new revision instead
+# and update this file. cluster/test/run_tests.sh checks every sha256 below.
+source_repo   sister project (private repository)
+source_path   bridge/contract/
+commit        91d7f2c9363a4b56fbeacfe3cd2b9a86fa820221
+contract      v1.1 (line format v=1, revision 1); docs/23-wlasny-most.md "Kontrakt v0.2" + "Kontrakt v1.1"
+copied        2026-11-20
+note          2026-12: one comment line in pmcp_most_contract.h reworded (no private project name); sha256 below updated
+# sha256  file (path relative to cluster/)
+44ef4145d1d977cd6d5690a53ffb4e3dde645e8820cd90b119e9cdafd6863d76  vendor/pmcp-contract/pmcp_most_contract.h
+5d784f29f53f93ea2eb0e3b6e286bb78e5cd8176917b1d72fae4afc572ad511e  vendor/pmcp-contract/pmcp_most_producer.c
+d25d363224ab79a7598b0a82ee9946a36627ba5c4375f6db3e458ec09f266339  vendor/pmcp-contract/pmcp_most_producer.h
+7cfd80eb5bf9633db3f3da0b8d8b374dfc3f2f8f4788856dfbdabb1a7d074e5c  test/fake_consumer.c

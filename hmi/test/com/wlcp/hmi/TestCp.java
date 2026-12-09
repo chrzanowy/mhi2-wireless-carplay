@@ -1,0 +1,931 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later. Host test, never installed on the unit. */
+package com.wlcp.hmi;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import org.dsi.ifc.base.DSIListener;
+import org.dsi.ifc.carplay.AppState;
+import org.dsi.ifc.carplay.AppStateRequest;
+import org.dsi.ifc.carplay.DSICarplay;
+import org.dsi.ifc.carplay.Resource;
+import org.dsi.ifc.carplay.ResourceRequest;
+import org.dsi.ifc.carplay.ServiceConfiguration;
+import org.dsi.ifc.carplay.TouchEvent;
+
+/**
+ * Host tests of phase 2 (CpRuntime, StandIn) with the real factory DSICarplay types from the converted MU1161 jar, the
+ * phase-1 fake SiPort (TestWl.FakePort), a fake CpPort in place of OSGi / the DSI listener path / the WLAN target, and a
+ * UDP socket in place of airplayd's command port. Usage: TestCp (class path: tests, wl jar, stock jar).
+ */
+public final class TestCp {
+    static int checks;
+
+    static void check(boolean ok, String what) {
+        checks++;
+        if (!ok) throw new AssertionError("FAIL " + what);
+    }
+
+    static void checkEq(String got, String want, String what) {
+        check(want.equals(got), what + " (got: " + got + ")");
+    }
+
+    static final DSIListener GIVEN = new DSIListener() {
+        public void asyncException(int a, String b, int c) {
+        }
+    };
+
+    /** The factory side of phase 2; writes into the SI fake's event list, so the order of both is visible. */
+    static final class FakeCp implements CpPort {
+        final List<String> ev;
+        boolean nativeUp, raceOnce;
+        Object handle;
+        DSICarplay registered;
+        RuntimeException failUpdate;
+        int[] hs = {0, 2, 0};
+        boolean hsFail;
+        int hsReads, toggles;
+
+        FakeCp(List<String> ev) {
+            this.ev = ev;
+        }
+
+        public Object register(DSICarplay standIn) {
+            check(handle == null, "one registration at a time");
+            registered = standIn;
+            handle = new Object();
+            ev.add("cp register");
+            if (raceOnce) {
+                raceOnce = false;
+                nativeUp = true;
+            }
+            return handle;
+        }
+
+        public void unregister(Object h, boolean hide) {
+            check(h == handle && h != null, "unregister our handle");
+            handle = null;
+            registered = null;
+            ev.add(hide ? "cp unregister hidden" : "cp unregister");
+        }
+
+        public boolean nativePresent(Object own) {
+            check(own == null || own == handle, "own handle");
+            return nativeUp;
+        }
+
+        public void reannounceNative(Object own) {
+            ev.add("cp reannounce");
+        }
+
+        public void updateMode(DSIListener given, Resource[] r, AppState[] a) {
+            if (failUpdate != null) throw failUpdate;
+            ev.add("cp updateMode " + desc(r, a) + (given == GIVEN ? " (given)" : ""));
+        }
+
+        public void oemAppSelected(DSIListener given) {
+            ev.add("cp oemAppSelected" + (given == GIVEN ? " (given)" : ""));
+        }
+
+        public void updateMainAudioType(DSIListener given, int type) {
+            ev.add("cp audioType " + type);
+        }
+
+        public void responseModeChange(Resource[] r, AppState[] a) {
+            ev.add("cp responseModeChange " + desc(r, a));
+        }
+
+        public int[] hotspot() {
+            hsReads++;
+            if (hsFail) throw new IllegalStateException("target 7800 is not HsmTargetWLAN");
+            return hs.clone();
+        }
+
+        public void toggleHotspot() {
+            toggles++;
+            ev.add("cp toggle");
+        }
+    }
+
+    static String desc(Resource[] r, AppState[] a) {
+        StringBuilder b = new StringBuilder();
+        for (Resource x : r) b.append(x.resourceID == 2 ? "S" : "A").append(x.owner).append(' ');
+        b.append('|');
+        for (AppState x : a) b.append(' ').append(x.appStateID).append('/').append(x.owner).append('/').append(x.speechMode);
+        return b.toString();
+    }
+
+    static final class Env {
+        final File dir, session, request, state, kill, log;
+        final TestWl.FakePort si = new TestWl.FakePort();
+        final FakeCp cp = new FakeCp(si.events);
+        final DatagramSocket airplayd;
+        final int audioPort;
+        final CpRuntime cpr;
+        final WlRuntime rt;
+        long now = 1_000_000L;
+        int writes;
+
+        Env() throws Exception {
+            dir = Files.createTempDirectory("wlcp").toFile();
+            new File(dir, "ramdisk/wlcp/hmi").mkdirs();
+            new File(dir, "persist").mkdirs();
+            session = new File(dir, "ramdisk/wlcp/hmi/session");
+            request = new File(dir, "ramdisk/wlcp/hmi/request");
+            state = new File(dir, "ramdisk/wlcp/hmi/state");
+            kill = new File(dir, "persist/HMI_DISABLED");
+            log = new File(dir, "ramdisk/wlcp/hmi.log");
+            airplayd = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+            DatagramSocket probe = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+            audioPort = probe.getLocalPort();
+            probe.close();
+            DatagramSocket nudge = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+            WlFiles f = new WlFiles(session.getPath(), request.getPath(), state.getPath(), kill.getPath(), log.getPath(),
+                    nudge.getLocalPort());
+            cpr = new CpRuntime(cp, f, airplayd.getLocalPort(), audioPort);
+            rt = new WlRuntime(si, cpr, f, now);
+        }
+
+        void write(String text) throws Exception {
+            File tmp = new File(session.getPath() + ".new");
+            try (FileOutputStream o = new FileOutputStream(tmp)) {
+                o.write(text.getBytes(StandardCharsets.UTF_8));
+            }
+            check(tmp.renameTo(session), "session rename");
+            touch();
+        }
+
+        void touch() {
+            session.setLastModified(System.currentTimeMillis() - 1000L * (writes++ % 7));
+        }
+
+        void step() {
+            now += 500;
+            rt.step(now);
+        }
+
+        /** Steps for ms milliseconds, keeping the session file fresh. */
+        void run(long ms) {
+            for (long t = 0; t < ms; t += 500) {
+                if (session.exists()) touch();
+                step();
+            }
+        }
+
+        String ev() {
+            return si.take();
+        }
+
+        /** Every datagram airplayd got so far, "; "-joined. */
+        String cmds() throws Exception {
+            StringBuilder b = new StringBuilder();
+            airplayd.setSoTimeout(150);
+            while (true) {
+                DatagramPacket p = new DatagramPacket(new byte[512], 512);
+                try {
+                    airplayd.receive(p);
+                } catch (SocketTimeoutException e) {
+                    return b.toString();
+                }
+                String s = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
+                check(s.endsWith("\n"), "one line per datagram");
+                if (b.length() > 0) b.append("; ");
+                b.append(s.trim());
+            }
+        }
+
+        String logText() throws Exception {
+            return log.exists() ? new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8) : "";
+        }
+
+        StandIn standIn() {
+            check(cp.registered instanceof StandIn, "the stand-in is registered");
+            return (StandIn) cp.registered;
+        }
+
+        void start() throws Exception {
+            standIn().setNotification(new int[] {9, 12}, GIVEN);
+            ServiceConfiguration c = new ServiceConfiguration();
+            c.xResolution = 800;
+            c.yResolution = 480;
+            standIn().startService(c);
+            step();
+        }
+    }
+
+    static final String MODES = "screen=phone\naudio=car\nspeech=none\ncall=none\nturns=phone\n";
+    static final String OFFER_B = "v=1\nid=s1\nstate=offered\nname=Test iPhone\nbt=a1b2c3d4e5f6\nroute=b\n" + MODES;
+    static final String UP_B = "v=1\nid=s1\nstate=up\nname=Test iPhone\nbt=a1b2c3d4e5f6\nroute=b\n" + MODES;
+    static final String UP_A = "v=1\nid=s1\nstate=up\nname=Test iPhone\nbt=a1b2c3d4e5f6\nroute=a\n" + MODES;
+    static final String OURS = TestWl.OURS;
+    static final String MODE_KEYS = "S2 A1 | 3/0/1 1/0/0 2/2/0";
+
+    public static void main(String[] args) throws Exception {
+        sessionKeys();
+        routeGate();
+        registrationOrder();
+        nativeWins();
+        registrationRace();
+        everyMethod();
+        modeChanges();
+        screenEcho();
+        oemIcon();
+        audioExchange();
+        audioOverUdp();
+        hotspot();
+        killSwitch();
+        guards();
+        System.out.println("WL_CP_TESTS_PASS " + checks);
+    }
+
+    static Session parse(String s) {
+        byte[] b = s.getBytes(StandardCharsets.UTF_8);
+        return Session.parse(b, b.length);
+    }
+
+    static void sessionKeys() {
+        Session s = parse(UP_B);
+        check(s.routeB() && s.screen.equals("phone") && s.audio.equals("car") && s.speech.equals("none") && s.turns.equals("phone"),
+                "route and modes parsed");
+        check(!parse(UP_A).routeB() && parse(TestWl.UP).route.equals("") && parse(TestWl.UP).screen.equals("?"), "no route: not b");
+        check(parse(UP_B.replace("screen=phone", "screen=Phone!")).screen.equals("?"), "odd mode word: unknown");
+        byte[] h = "v=1\nhotspot=want\n".getBytes(StandardCharsets.UTF_8);
+        check(Session.hotspotWanted(h, h.length) && Session.parse(h, h.length) == null, "hotspot=want without a session");
+        byte[] h2 = "v=2\nhotspot=want\n".getBytes(StandardCharsets.UTF_8);
+        byte[] h3 = "v=1\nhotspot=wanted\n".getBytes(StandardCharsets.UTF_8);
+        check(!Session.hotspotWanted(h2, h2.length) && !Session.hotspotWanted(h3, h3.length), "hotspot: v=1 and the exact word");
+    }
+
+    static void routeGate() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.ev();
+        e.write(UP_A);
+        e.step();
+        check(!e.ev().contains("cp "), "route a: no stand-in");
+        e.write(TestWl.UP);
+        e.step();
+        check(!e.ev().contains("cp ") && !e.cpr.registered(), "no route key: no stand-in");
+        e.write(UP_B);
+        e.step();
+        check(e.ev().startsWith("cp register") && e.cpr.registered(), "route b: stand-in registered");
+        e.write(UP_A);
+        e.step();
+        checkEq(e.ev(), "cp unregister", "route back to a: withdrawn (plain)");
+        check(!e.cpr.registered(), "route back to a: not registered");
+    }
+
+    static void registrationOrder() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.ev();
+        e.write(OFFER_B);
+        e.step();
+        check(e.ev().equals("cp register; list [" + OURS + "]"), "registered before the device is listed");
+        e.write(UP_B);
+        e.step();
+        check(e.ev().equals("state 22348 2 4; state 22348 1 4"), "the CarPlay service exists before SI says CONNECTED");
+        e.start();
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "startService: the modes to the HMI through the given listener");
+        check(e.cmds().equals("hmi start 800 480"), "startService -> hmi start");
+        e.session.delete();
+        e.step();
+        check(e.ev().equals("state 22348 0 4; list []; cp unregister"), "session end: SI ends first, then the stand-in goes");
+        check(e.cmds().equals("hmi stop"), "-> hmi stop");
+        check(e.logText().contains("stand-in DSICarplay withdrawn: no session"), "withdrawal logged");
+    }
+
+    static void nativeWins() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.cp.nativeUp = true;
+        e.write(UP_B);
+        e.step();
+        check(!e.ev().contains("cp register") && e.logText().contains("a native DSICarplay is registered"), "native present: none");
+        e.cp.nativeUp = false;
+        e.run(1000);
+        check(e.ev().contains("cp register"), "native gone: registered");
+        e.cp.nativeUp = true;
+        e.step();
+        checkEq(e.ev(), "cp unregister hidden", "native appeared: withdrawn, hidden from the skeleton");
+        e.run(2000);
+        check(!e.ev().contains("cp register"), "not again while the native is there");
+        e.cp.nativeUp = false;
+        e.run(1000);
+        check(e.ev().contains("cp register"), "back after the native left");
+
+        // cable (native DSICarplay) while the daemons report a wireless session with the phone keeping the screen: the
+        // HMI's requestModeChange (take/borrow on entering GEM) goes to the native DSICarplay, never to wl; wl sends no
+        // updateMode, no modes and no showui, and its SI interceptors pass every DSICarplay call unchanged
+        Env c = new Env();
+        c.rt.attach(false);
+        c.cp.nativeUp = true;
+        c.write(UP_P);
+        c.run(CpRuntime.ECHO_MS * 4);
+        String ev = c.ev(), cmds = c.cmds();
+        check(!ev.contains("cp register") && !ev.contains("updateMode") && !ev.contains("responseModeChange"),
+                "cable: no stand-in, nothing to the HMI's CarPlay (" + ev + ")");
+        check(!cmds.contains("modes") && !cmds.contains("showui"), "cable: nothing about the screen to the phone (" + cmds + ")");
+        Object[] mc = {new Object()};
+        check(c.rt.serviceBefore("org.dsi.ifc.carplay.DSICarplay", 0, 1, mc)
+                && c.rt.listenerBefore("org.dsi.ifc.carplay.DSICarplayListener", 0, 1, mc), "cable: DSICarplay calls pass the interceptors");
+    }
+
+    static void registrationRace() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.ev();
+        e.cp.raceOnce = true;
+        e.write(UP_B);
+        e.step();
+        String ev = e.ev();
+        check(ev.startsWith("cp register; cp unregister hidden; cp reannounce"), "race: withdrawn at once, native announced again (" + ev + ")");
+        check(!e.cpr.registered(), "race: not registered");
+    }
+
+    static void everyMethod() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        StandIn s = e.standIn();
+        // postButtonEvent
+        s.postButtonEvent(DSICarplay.BUTTON_HOME, DSICarplay.BUTTONSTATE_PRESSED);
+        s.postButtonEvent(DSICarplay.BUTTON_HOME, DSICarplay.BUTTONSTATE_RELEASED);
+        s.postButtonEvent(DSICarplay.BUTTON_SELECT, DSICarplay.BUTTONSTATE_PRESSED);
+        s.postButtonEvent(DSICarplay.BUTTON_SELECT, DSICarplay.BUTTONSTATE_RELEASED);
+        s.postButtonEvent(DSICarplay.BUTTON_VOICE, DSICarplay.BUTTONSTATE_PRESSED);
+        s.postButtonEvent(DSICarplay.BUTTON_VOICE, DSICarplay.BUTTONSTATE_RELEASED);
+        s.postButtonEvent(DSICarplay.BUTTON_LEFT, DSICarplay.BUTTONSTATE_PRESSED);
+        s.postButtonEvent(DSICarplay.BUTTON_PLAY_PAUSE, DSICarplay.BUTTONSTATE_RELEASED);
+        s.postButtonEvent(DSICarplay.BUTTON_ACCEPT_CALL, DSICarplay.BUTTONSTATE_RELEASED);
+        s.postButtonEvent(DSICarplay.BUTTON_PRIMARY, DSICarplay.BUTTONSTATE_RELEASED);
+        e.step();
+        check(e.cmds().equals("button home; knob down; knob up; siri down; siri up; knob nudge -1 0; button playpause; button hook"),
+                "postButtonEvent");
+        check(e.logText().contains("postButtonEvent(16, 1) not mapped"), "unmapped button logged");
+        check(StandIn.buttonCommand(DSICarplay.BUTTON_BACK, 1).equals("button back")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_SKIP_FORWARD, 1).equals("button next")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_SEEK_BACKWARD, 1).equals("button prev")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_END_CALL, 1).equals("button drop")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_FLASH_CALL, 1).equals("button flash")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_PLAY, 1).equals("button play")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_PAUSE, 1).equals("button pause")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_DOWN, 0).equals("knob nudge 0 1")
+                && StandIn.buttonCommand(DSICarplay.BUTTON_HOME, 7) == null, "button table");
+        // postTouchEvent (the factory: source 1, state 1 pressed / 0 released)
+        s.postTouchEvent(1, 0, new TouchEvent[] {new TouchEvent(1, 1)});
+        s.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(10, 20)});
+        s.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(15, 25)});
+        s.postTouchEvent(1, 0, new TouchEvent[] {new TouchEvent(15, 26)});
+        s.postTouchEvent(1, 1, new TouchEvent[0]);
+        // postRotaryEvent
+        s.postRotaryEvent(-1);
+        s.postRotaryEvent(0);
+        s.postRotaryEvent(500);
+        e.step();
+        check(e.cmds().equals("touch down 10 20; touch move 15 25; touch up 15 26; knob rotate -1; knob rotate 127"),
+                "postTouchEvent, postRotaryEvent");
+        // postCharacterEvent, responseUpdateMode, responseBTDeactivation, requestSIRIAction(PREWARM): logged only
+        s.postCharacterEvent(0, new String[] {"a"});
+        s.responseUpdateMode(new Resource[0], new AppState[0]);
+        s.responseBTDeactivation();
+        s.requestSIRIAction(DSICarplay.SIRIACTION_PREWARM);
+        e.step();
+        String log = e.logText();
+        check(e.cmds().isEmpty() && log.contains("postCharacterEvent(0, 1 strings)") && log.contains("responseUpdateMode(0 resources")
+                && log.contains("responseBTDeactivation()") && log.contains("requestSIRIAction(0)"), "logged-only methods");
+        // requestNightMode, requestSIRIAction, requestUI, requestUI2
+        s.requestNightMode(true);
+        s.requestNightMode(false);
+        s.requestSIRIAction(DSICarplay.SIRIACTION_START);
+        s.requestSIRIAction(DSICarplay.SIRIACTION_STOP);
+        s.requestUI(DSICarplay.UI_NAVIGATION);
+        s.requestUI(DSICarplay.UI_HOME);
+        s.requestUI2("maps:?q=x");
+        s.requestUI2("bad url");
+        e.ev();
+        e.step();
+        check(e.cmds().equals("night 1; night 0; siri down; siri up; showui maps:; showui; showui maps:?q=x; showui"),
+                "requestNightMode, requestSIRIAction, requestUI, requestUI2");
+        checkEq(e.ev(), "", "requestUI: no confirm before the phone answered");
+        e.run(CpRuntime.ECHO_MS + 200);
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "requestUI: updateMode confirmed again (phone unchanged, after ECHO_MS)");
+        // requestModeChange (sync in the factory: answered with responseModeChange)
+        s.requestModeChange(new ResourceRequest[] {new ResourceRequest(2, 1, 1, 0, 0, 0)}, new AppStateRequest[0], "User initiated");
+        e.step();
+        check(e.cmds().equals("modes screen take"), "requestModeChange -> modes screen take");
+        checkEq(e.ev(), "cp responseModeChange S1 A1 | 3/0/1 1/0/0 2/2/0", "answered: screen at the main unit");
+        // responseUpdateMainAudioType
+        s.responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cmds().equals("audio granted media 0"), "responseUpdateMainAudioType -> audio granted");
+        // clearNotification: accepted, nothing sent
+        s.clearNotification(GIVEN);
+        s.clearNotification(9, GIVEN);
+        s.clearNotification(new int[] {9}, GIVEN);
+        e.step();
+        check(e.cmds().isEmpty(), "clearNotification: nothing");
+        // a withdrawn stand-in ignores everything
+        e.cp.nativeUp = true;
+        e.step();
+        e.ev();
+        e.cmds();
+        s.requestNightMode(true);
+        s.postRotaryEvent(1);
+        e.step();
+        check(e.cmds().isEmpty() && !s.isActive(), "withdrawn: calls ignored");
+        check(StandIn.uiUrl(DSICarplay.UI_PHONE).equals("mobilephone:") && StandIn.uiUrl(DSICarplay.UI_MEDIA).equals("music:")
+                && StandIn.uiUrl(DSICarplay.UI_MEDIA_NOWPLAYING).equals("nowplaying:") && StandIn.safeUrl("x".repeat(201)) == null,
+                "requestUI URLs");
+    }
+
+    static void modeChanges() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        e.run(1000);
+        check(e.ev().isEmpty(), "no updateMode before startService");
+        e.start();
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "after startService");
+        e.run(1000);
+        check(e.ev().isEmpty(), "unchanged: not sent again");
+        e.write(UP_B.replace("speech=none", "speech=recognizing").replace("audio=car", "audio=phone"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode S2 A2 | 3/2/3 1/0/0 2/2/0 (given)", "phone took audio, Siri listening");
+        e.write(UP_B.replace(MODES, "screen=?\n"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode | (given)", "unknown modes are left out");
+        e.cp.failUpdate = new IllegalStateException("no CarPlay notification listener yet");
+        e.write(UP_B);
+        e.step();
+        check(!e.cpr.isOff() && e.logText().contains("updateMode failed"), "factory call failure: logged, still on");
+        e.cp.failUpdate = null;
+        e.step();
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "retried at the next poll");
+        StandIn s = e.standIn();
+        s.requestModeChange(new ResourceRequest[] {new ResourceRequest(1, 4, 1, 0, 0, 0), new ResourceRequest(7, 1, 1, 0, 0, 0)},
+                null, null);
+        e.step();
+        check(e.cmds().contains("modes audio unborrow") && e.ev().equals("cp responseModeChange S2 A2 | 3/0/1 1/0/0 2/2/0")
+                && e.logText().contains("resource 7 transfer 1 not forwarded"), "unborrow audio; unknown resource logged");
+    }
+
+    static final String UP_P = UP_B + "modereq=prio\n";
+    static final String CANVAS_LEFT = "Take Screen: Carplay canvas was left";
+
+    static ResourceRequest screenReq(int transfer) {
+        return new ResourceRequest(DSICarplay.RESOURCE_MAIN_SCREEN, transfer, DSICarplay.RESOURCETRANSFERPRIORITY_USER_INITIATED, 1, 1, 1);
+    }
+
+    static void ask(StandIn s, int transfer, String reason) {
+        s.requestModeChange(new ResourceRequest[] {screenReq(transfer)}, new AppStateRequest[0], reason);
+    }
+
+    static Env screenEnv(String session) throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(session);
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        return e;
+    }
+
+    /** V5-6 / V5-5 (visit 4): the HMI learns the phone's answer to a screen request only from updateMode. */
+    static void screenEcho() throws Exception {
+        // the HMI leaves its canvas (nav prompt, drive profile), the phone keeps the screen -> the car keeps it: wl never
+        // takes the screen from the car (user decision 2026-11-28)
+        Env e = screenEnv(UP_P);
+        StandIn s = e.standIn();
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_TAKE, CANVAS_LEFT);
+        e.step();
+        checkEq(e.cmds(), "modes screen take user", "canvas left: take with the HMI's priority (user) to the phone");
+        checkEq(e.ev(), "cp responseModeChange S1 A1 | 3/0/1 1/0/0 2/2/0", "answered at once (the HMI ignores the answer)");
+        e.step();
+        checkEq(e.ev(), "", "waiting for the phone's answer");
+        e.run(CpRuntime.ECHO_MS);
+        checkEq(e.ev(), "", "the phone kept the screen: nothing reported, the car keeps its screen");
+        check(e.logText().contains("screen take (" + CANVAS_LEFT + "): the phone did not give the screen (phone); the car keeps it"),
+                "refused take logged");
+        e.run(3000);
+        checkEq(e.ev(), "", "never restored");
+        check(e.cmds().isEmpty(), "nothing more to the phone");
+        // while the car holds the screen, a change of the phone's modes never reports the screen at the device
+        e.write(UP_P.replace("call=none", "call=phone"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode S1 A1 | 3/0/1 1/2/0 2/2/0 (given)", "call while the car holds: screen reported at the car");
+        e.write(UP_P);
+        e.step();
+        e.ev();
+        // the car ends its use: untake, the phone has the screen -> reported at the device
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_UNTAKE, "Untake Screen");
+        e.step();
+        checkEq(e.cmds(), "modes screen untake", "car done: untake");
+        e.ev();
+        e.run(CpRuntime.ECHO_MS + 200);
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "after the car's untake: CarPlay reported");
+        check(e.cmds().isEmpty(), "the phone had the screen: no showui");
+
+        // HOME/MENU: the phone gives the screen (screen=car) -> reported, the HMI stays where the user went
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_TAKE, CANVAS_LEFT);
+        e.step();
+        checkEq(e.cmds(), "modes screen take user", "HOME: take to the phone");
+        e.ev();
+        e.write(UP_P.replace("screen=phone", "screen=car"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode S1 A1 | 3/0/1 1/0/0 2/2/0 (given)", "HOME: the phone gave the screen, reported at once");
+        e.run(5000);
+        check(e.ev().isEmpty() && e.cmds().isEmpty(), "HOME: the car keeps the screen, no restore, no showui");
+        check(e.logText().contains("(screen take answered: car)"), "HOME: answer logged");
+        // back to CarPlay from the HMI menu: requestUI -> showui, confirmed after the phone's answer
+        s.requestUI(DSICarplay.UI_HOME);
+        e.step();
+        checkEq(e.cmds(), "showui", "back to CarPlay: showui");
+        checkEq(e.ev(), "", "no stale confirm (the phone has not answered yet)");
+        e.write(UP_P);
+        e.step();
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "the phone took the screen: reported");
+
+        // the HMI's order reaches the phone unchanged: take, then requestUI in the same poll (44131 of visit 4)
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_TAKE, CANVAS_LEFT);
+        s.requestUI(DSICarplay.UI_HOME);
+        e.step();
+        checkEq(e.cmds(), "modes screen take user; showui", "take before showui, as the HMI called them");
+        e.ev();
+        e.run(CpRuntime.ECHO_MS + 200);
+        checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "re-entered canvas: one confirm");
+        check(count(e.logText(), "the phone did not give the screen") == 1, "the requestUI replaced the waiting take");
+
+        // V5-5: popup (phone call) borrows the screen, the phone gives it; popup closed -> unborrow; the phone keeps it at
+        // the car -> showui, then reported once the phone took it
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_BORROW, "Borrow Screen: Popup was opended");
+        e.step();
+        checkEq(e.cmds(), "modes screen borrow user", "popup: borrow with the HMI's priority");
+        e.ev();
+        e.write(UP_P.replace("screen=phone", "screen=car").replace("call=none", "call=phone"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode S1 A1 | 3/0/1 1/2/0 2/2/0 (given)", "borrow answered: screen at the car");
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_UNBORROW, "Unborrow Screen: Popup was closed");
+        e.step();
+        checkEq(e.cmds(), "modes screen unborrow", "popup closed: unborrow (no priority word)");
+        checkEq(e.ev(), "cp responseModeChange S2 A1 | 3/0/1 1/2/0 2/2/0", "unborrow answered");
+        e.run(CpRuntime.ECHO_MS + 200);
+        checkEq(e.cmds(), "showui", "the phone kept the screen at the car: showui");
+        check(e.logText().contains("screen given back (Unborrow Screen: Popup was closed) but the phone keeps it at the car: showui"),
+                "showui after unborrow logged");
+        checkEq(e.ev(), "", "nothing reported before the phone answers the showui");
+        e.write(UP_P.replace("call=none", "call=phone"));
+        e.step();
+        checkEq(e.ev(), "cp updateMode S2 A1 | 3/0/1 1/2/0 2/2/0 (given)", "CarPlay back after the popup: screen at the device");
+        e.run(3000);
+        check(e.cmds().isEmpty() && e.ev().isEmpty(), "after the popup: nothing more");
+        // unborrow the phone answers at once: no showui
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_BORROW, "Borrow Screen: Popup was opended");
+        e.step();
+        e.write(UP_P.replace("screen=phone", "screen=car"));
+        e.step();
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_UNBORROW, "Unborrow Screen: Popup was closed");
+        e.step();
+        e.write(UP_P);
+        e.step();
+        e.run(2000);
+        checkEq(e.cmds(), "modes screen borrow user; modes screen unborrow", "unborrow answered by the phone: no showui");
+
+        // a full queue (touch flood) still takes a mode request, and the order is kept
+        for (int i = 0; i < CpRuntime.QUEUE_MAX; i++) s.postRotaryEvent(1);
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_TAKE, CANVAS_LEFT);
+        e.step();
+        String flood = e.cmds();
+        check(flood.endsWith("knob rotate 1; modes screen take user")
+                && count(flood, "knob rotate 1") == CpRuntime.QUEUE_MAX - CpRuntime.MODE_RESERVE, "touch flood: the mode request kept, last");
+        check(e.ev().startsWith("cp responseModeChange") && e.logText().contains("stand-in queue full: "
+                + (CpRuntime.MODE_RESERVE) + " calls dropped"), "flood: answered, the dropped commands logged");
+        e.write(UP_P.replace("screen=phone", "screen=car"));
+        e.step();
+        e.write(UP_P);
+        e.run(2000);
+        e.ev();
+        e.cmds();
+
+        // an untake loop of the HMI the phone keeps at the car: at most SHOWUI_MAX showui per SHOWUI_WINDOW_MS
+        e = screenEnv(UP_P.replace("screen=phone", "screen=car"));
+        s = e.standIn();
+        for (int i = 0; i < CpRuntime.SHOWUI_MAX + 1; i++) {
+            ask(s, DSICarplay.RESOURCETRANSFERTYPE_UNTAKE, "Untake Screen");
+            e.run(CpRuntime.ECHO_MS + 500);
+            e.run(CpRuntime.ECHO_MS + 500);
+        }
+        e.ev();
+        check(count(e.cmds(), "showui") == CpRuntime.SHOWUI_MAX, "showui SHOWUI_MAX times");
+        check(e.logText().contains("no showui (already 3 within the window)"), "limit logged");
+        e.run(CpRuntime.SHOWUI_WINDOW_MS);
+        e.cmds();
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_UNTAKE, "Untake Screen");
+        e.run(CpRuntime.ECHO_MS + 500);
+        check(e.cmds().contains("showui"), "after the window: showui again");
+
+        // airplayd without modereq=prio (older build): three words; the refused take is left with the car as well
+        e = screenEnv(UP_B);
+        s = e.standIn();
+        ask(s, DSICarplay.RESOURCETRANSFERTYPE_TAKE, CANVAS_LEFT);
+        e.run(3000);
+        checkEq(e.cmds(), "modes screen take", "old airplayd: take without the priority word");
+        check(!e.ev().contains("cp updateMode") && e.logText().contains("the car keeps it, nothing reported"),
+                "old airplayd: nothing reported");
+        check(parse(UP_P).modePrio && !parse(UP_B).modePrio && !parse(UP_B + "modereq=yes\n").modePrio, "modereq=prio parsed");
+        check("user".equals(CpRuntime.priorityWord(1)) && "nice".equals(CpRuntime.priorityWord(2)) && CpRuntime.priorityWord(0) == null,
+                "priority words");
+    }
+
+    static int count(String text, String part) {
+        int n = 0;
+        for (int i = text.indexOf(part); i >= 0; i = text.indexOf(part, i + 1)) n++;
+        return n;
+    }
+
+    /** Visit 5: the phone's OEM icon -> requestUI -> oemui= -> logged once per tap; the factory oemAppSelected (App-Connect,
+     *  as with a cable; user decision 2026-12-04). */
+    static void oemIcon() throws Exception {
+        check(parse(UP_P + "oemui=7\n").oemUi == 7 && parse(UP_P).oemUi == 0 && parse(UP_P + "oemui=x1\n").oemUi == 0
+                && parse(UP_P + "oemui=1234567890\n").oemUi == 0, "oemui= parsed (digits, 1..9)");
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_P + "oemui=3\n");
+        e.step();
+        e.ev();
+        e.write(UP_P + "oemui=4\n");
+        e.step();
+        check(!e.ev().contains("oemAppSelected") && e.logText().contains("before the HMI started the service"),
+                "before startService: not forwarded");
+        e.start();
+        e.ev();
+        e.cmds();
+        e.run(1000);
+        checkEq(e.ev(), "", "an old count is never replayed");
+        e.write(UP_P + "oemui=5\n");
+        e.step();
+        checkEq(e.ev(), "cp oemAppSelected (given)", "a tap: oemAppSelected as with a cable");
+        String oc = e.cmds();
+        check(oc.startsWith("modes screen take"), "a tap: the phone is asked to give the screen back (" + oc + ")");
+        check(count(e.logText(), "OEM icon tapped") == 1, "a tap: logged once");
+        e.write(UP_P + "oemui=6\n");
+        e.step();
+        e.write(UP_P + "oemui=7\n");
+        e.step();
+        check(count(e.logText(), "OEM icon tapped") == 1 && !e.ev().contains("oemAppSelected"), "the rest of the burst within 2 s: nothing");
+        e.run(CpRuntime.OEM_UI_GAP_MS);
+        e.write(UP_P + "oemui=8\n");
+        e.step();
+        check(count(e.logText(), "OEM icon tapped") == 2 && e.ev().contains("oemAppSelected"), "the next tap after 2 s: again");
+        e.write(UP_P.replace("id=s1", "id=s2") + "oemui=9\n");
+        e.step();
+        check(count(e.logText(), "OEM icon tapped") == 2 && !e.ev().contains("oemAppSelected"), "a new session: its first count is only remembered");
+        // requestPage (pmcp-ui Pages.request, kept for later) by reflection: three outcomes
+        com.pmcp.ui.ext.Pages.mode = 1;
+        check(e.cpr.requestPage() == 1 && "wlcp".equals(com.pmcp.ui.ext.Pages.last), "requestPage: recorded");
+        com.pmcp.ui.ext.Pages.mode = 0;
+        check(e.cpr.requestPage() == 0, "requestPage: refused");
+        e.cpr.pagesClass = "com.pmcp.ui.ext.NoSuchPages";
+        check(e.cpr.requestPage() == -1, "requestPage: no class");
+    }
+
+    static void audioExchange() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        check(e.cpr.onAudio("WLAUDIO 1 3 want phone on\n"), "want parsed");
+        e.step();
+        check(e.cmds().equals("audio granted none 3") && e.ev().isEmpty(), "before startService: not granted, nothing asked");
+        e.start();
+        String ev = e.ev();
+        check(ev.equals("cp updateMode S2 A2 | 3/0/1 1/0/0 2/2/0 (given); cp audioType 3"),
+                "started: audio resource at the device, then updateMainAudioType(telephony) (" + ev + ")");
+        check(e.cmds().equals("hmi start 800 480"), "no grant yet (pending)");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_TELEPHONY);
+        e.step();
+        check(e.cmds().equals("audio granted phone 3") && e.cpr.granted() == 3, "the HMI's answer -> audio granted phone");
+        check(e.cpr.onAudio("WLAUDIO 1 4 want media on"), "second want");
+        e.step();
+        check(e.ev().isEmpty() && e.cmds().equals("audio granted phone 4"), "phone keeps priority over media; event answered");
+        check(e.cpr.onAudio("WLAUDIO 1 5 want phone off"), "phone off");
+        e.step();
+        checkEq(e.ev(), "cp audioType 2", "media now");
+        e.run(6000);
+        check(e.cmds().equals("audio granted none 5") && e.logText().contains("did not answer updateMainAudioType(media) within 5 s"),
+                "no answer within 5 s: not granted");
+        check(e.cpr.onAudio("WLAUDIO 1 9 wants none"), "refresh: none");
+        e.step();
+        check(e.ev().equals("cp updateMode " + MODE_KEYS + " (given); cp audioType 0"), "all off: audio back to the car, type none");
+        check(!e.cpr.onAudio("WLAUDIO 2 1 want media on") && !e.cpr.onAudio("WLAUDIO 1 x want media on")
+                && !e.cpr.onAudio("WLAUDIO 1 1 want loud on") && !e.cpr.onAudio("WLAUDIO 1 1 want media maybe")
+                && !e.cpr.onAudio("WLAUDIO 1 1 wants media,loud") && !e.cpr.onAudio("hello")
+                && !e.cpr.onAudio("WLAUDIO 1 1 want media on extra x y z w"), "malformed datagrams ignored");
+        check(CpRuntime.effective((1 << 1) | (1 << 2)) == 1 && CpRuntime.effective((1 << 4) | (1 << 2)) == 4
+                && CpRuntime.effective(0) == 0, "priority phone > speech > alert > media");
+    }
+
+    static void audioOverUdp() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        DatagramSocket s = new DatagramSocket();
+        byte[] b = "WLAUDIO 1 21 want speech on\n".getBytes(StandardCharsets.UTF_8);
+        s.send(new DatagramPacket(b, b.length, InetAddress.getByName("127.0.0.1"), e.audioPort));
+        s.close();
+        String ev = "";
+        for (int i = 0; i < 40 && !ev.contains("cp audioType 4"); i++) {
+            Thread.sleep(50);
+            e.step();
+            ev = ev + e.ev();
+        }
+        check(ev.contains("cp audioType 4"), "a datagram on the audio port reaches the HMI as updateMainAudioType(speech)");
+        e.standIn().responseUpdateMainAudioType(4);
+        e.step();
+        check(e.cmds().equals("audio granted speech 21"), "granted speech");
+        e.kill.createNewFile();
+        e.step();
+        check(e.cpr.isOff(), "kill switch: phase 2 off, audio port closed");
+    }
+
+    static void hotspot() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.run(5000);
+        check(e.cp.hsReads == 0, "not wanted: never read");
+        e.write("v=1\nhotspot=want\n");
+        e.step();
+        check(e.cp.hsReads == 1 && e.cp.toggles == 0, "wanted: read, off once");
+        e.run(1500);
+        check(e.cp.hsReads == 1, "every 2 s");
+        e.run(500);
+        check(e.cp.toggles == 1 && e.ev().contains("cp toggle"), "off twice in a row: switched on");
+        e.cp.hs = new int[] {1, 1, 0};
+        e.run(2000);
+        check(e.logText().contains("hotspot: on after our switch"), "on: confirmed");
+        int reads = e.cp.hsReads;
+        e.run(10000);
+        check(e.cp.hsReads == reads && e.cp.toggles == 1, "done: no more reads or switches");
+
+        Env f = new Env();
+        f.rt.attach(false);
+        f.cp.hs = new int[] {1, 4, 0};
+        f.write("v=1\nhotspot=want\n");
+        f.run(6000);
+        check(f.cp.toggles == 0, "already on (combined role): never switched (a toggle would switch it off)");
+        Env g = new Env();
+        g.rt.attach(false);
+        g.cp.hs = new int[] {0, 2, 1};
+        g.write("v=1\nhotspot=want\n");
+        g.run(6000);
+        check(g.cp.toggles == 0, "pending switch-on: never switched");
+        Env h = new Env();
+        h.rt.attach(false);
+        h.cp.hs = new int[] {1, 0, 0};
+        h.write("v=1\nhotspot=want\n");
+        h.run(6000);
+        check(h.cp.toggles == 0, "role unknown: not touched");
+        Env k = new Env();
+        k.rt.attach(false);
+        k.write(UP_B + "hotspot=want\n");
+        k.run(60000);
+        check(k.cp.toggles == CpRuntime.HOTSPOT_MAX_TOGGLES, "stays off: at most two switches, 20 s apart (" + k.cp.toggles + ")");
+        Env m = new Env();
+        m.rt.attach(false);
+        m.cp.hsFail = true;
+        m.write("v=1\nhotspot=want\n");
+        m.run(6000);
+        check(m.cp.hsReads == 1 && m.cp.toggles == 0 && m.logText().contains("hotspot: state not readable"), "unreadable: nothing");
+        // known off: combined role, WLAN off -> switched (at most the limit)
+        Env n = new Env();
+        n.rt.attach(false);
+        n.cp.hs = new int[] {0, 4, 0};
+        n.write(UP_B + "hotspot=want\n");
+        n.run(60000);
+        check(n.cp.toggles == CpRuntime.HOTSPOT_MAX_TOGGLES, "combined role, off: switched, at most the limit (" + n.cp.toggles + ")");
+        // Wi-Fi client (WLAN activated in client role): never switched
+        Env c = new Env();
+        c.rt.attach(false);
+        c.cp.hs = new int[] {1, 2, 0};
+        c.write(UP_B + "hotspot=want\n");
+        c.run(60000);
+        check(c.cp.toggles == 0 && c.cp.hsReads > 1, "client role with WLAN active: no switch");
+        // unknown roles / WLAN states: never switched, logged once
+        int[][] unknown = {{0, 0, 0}, {0, 3, 0}, {0, 5, 0}, {0, -1, 0}, {0, 1, 0}, {2, 4, 0}, {-1, 2, 0}, {0, 2, 2}};
+        for (int i = 0; i < unknown.length; i++) {
+            Env u = new Env();
+            u.rt.attach(false);
+            u.cp.hs = unknown[i];
+            u.write(UP_B + "hotspot=want\n");
+            u.run(30000);
+            String lg = u.logText();
+            int first = lg.indexOf("not switchable");
+            check(u.cp.toggles == 0 && u.cp.hsReads > 1, "unknown state " + RuntimeDump.of(unknown[i]) + ": no switch");
+            check(first >= 0 && lg.indexOf("not switchable", first + 1) < 0, "unknown state " + RuntimeDump.of(unknown[i]) + ": logged once");
+        }
+        // short or missing state array: no switch, no exception, phase 2 keeps running
+        int[][] shorts = {new int[0], new int[] {0}, new int[] {0, 4}};
+        for (int i = 0; i < shorts.length; i++) {
+            Env x = new Env();
+            x.rt.attach(false);
+            x.cp.hs = shorts[i];
+            x.write(UP_B + "hotspot=want\n");
+            x.run(30000);
+            check(x.cp.toggles == 0 && x.cp.hsReads > 1 && !x.cpr.isOff() && x.logText().contains("unexpected shape"),
+                    "short state array (" + shorts[i].length + "): no switch, no exception, still running");
+        }
+    }
+
+    static final class RuntimeDump {
+        static String of(int[] a) {
+            return java.util.Arrays.toString(a);
+        }
+    }
+
+    static void killSwitch() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.start();
+        e.ev();
+        e.kill.createNewFile();
+        e.step();
+        String ev = e.ev();
+        check(e.rt.isOff() && e.cpr.isOff() && ev.equals("state 22348 0 4; list []; uninstall; cp unregister"),
+                "kill switch: stand-in withdrawn, SI ended (" + ev + ")");
+        e.kill.delete();
+        e.write(UP_B);
+        e.run(2000);
+        check(!e.ev().contains("cp register"), "off until the next start");
+        Env f = new Env();
+        f.kill.createNewFile();
+        f.rt.attach(false);
+        f.write(UP_B);
+        f.run(2000);
+        check(f.ev().isEmpty(), "kill switch at attach: nothing at all");
+    }
+
+    static void guards() throws Exception {
+        // our code throws on the ASL thread: the factory call returns normally
+        StandIn dead = new StandIn(null);
+        dead.startService(null);
+        dead.postButtonEvent(1, 0);
+        dead.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(1, 2)});
+        dead.postRotaryEvent(1);
+        dead.postCharacterEvent(0, null);
+        dead.requestModeChange(null, null, null);
+        dead.responseUpdateMode(null, null);
+        dead.responseBTDeactivation();
+        dead.requestUI(1);
+        dead.requestNightMode(true);
+        dead.requestSIRIAction(1);
+        dead.responseUpdateMainAudioType(2);
+        dead.requestUI2("x");
+        dead.setNotification(GIVEN);
+        dead.setNotification(1, GIVEN);
+        dead.setNotification(new int[] {1}, GIVEN);
+        check(true, "a broken stand-in never throws into the factory (19 methods)");
+        // a Throwable of our own code: phase 2 off, phase 1 goes on
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        e.cpr.fault("test", new RuntimeException("boom"));
+        e.step();
+        check(e.cpr.isOff() && !e.rt.isOff() && e.ev().equals("cp unregister"), "phase 2 fault: withdrawn, phase 1 on");
+        check(e.logText().contains("phase 2 OFF: fault in test"), "logged");
+        e.write(UP_B.replace("state=up", "state=offered"));
+        e.step();
+        checkEq(e.ev(), "state 22348 0 4", "phase 1 still reacts");
+        // the SI service goes away: the stand-in is withdrawn by the poll thread
+        Env f = new Env();
+        f.rt.attach(false);
+        f.write(UP_B);
+        f.step();
+        f.ev();
+        f.rt.detach();
+        f.step();
+        check(f.ev().equals("uninstall; cp unregister"), "SI detach: interceptors removed, stand-in withdrawn");
+    }
+}

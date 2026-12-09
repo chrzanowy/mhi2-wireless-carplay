@@ -1,0 +1,77 @@
+# wlcp-bonjour.conf.example: placeholder values only. Copy to /mnt/app/wlcp/wlcp-bonjour.conf and fill in the unit's real
+# values there; the real file never goes into the repository. "key = value"; strings are taken literally after the first '=';
+# surround with double quotes to keep leading or trailing blanks. Unknown keys are errors. Check with: wlcp-bonjour -n -c FILE
+# Phone addresses and names are masked in the log (last octet, first 3 characters); identifiers are never logged.
+
+# ---- advertisement (_airplay._tcp) ----
+# instance name the phone shows (required)
+name = Example Car
+#service_type = _airplay._tcp
+#interface = uap0
+# port of the AirPlay receiver (SRV record)
+#port = 5000
+# receiver device ID: auto = MAC address of the interface; or aa:bb:cc:dd:ee:ff. It should equal what the receiver itself
+# reports in /info (deviceID), see README.md
+device_id = 00:11:22:33:44:55
+# own A record <host_name>.local. -> host_addr (auto = IPv4 of the interface). Empty: mdnsd's own host name is used.
+#host_name = example-car
+#host_addr = auto
+# pairing identifier (UUID, created once, then kept) and Ed25519 public key (64 hex chars or 32 bytes, written by the
+# pairing code; pk is left out while the file is missing; the file is re-read every pk_poll_s seconds, 0 = never)
+#pi_file = /mnt/app/wlcp/pairing/pi
+#pk_file = /mnt/app/wlcp/pairing/pk.hex
+#pk_poll_s = 5
+# state file written by airplayd (key=value lines: v=1, state=listening|yielded|idle, pid=, addr=, port=). The service is
+# registered (and phones are contacted) only while it exists, says v=1 and state=listening, and the pid is alive; otherwise
+# the registration is withdrawn (a wired iPhone wins). Checked every second. Empty = off: always advertise.
+#receiver_state_path = /ramdisk/wlcp/receiver-state
+
+# ---- TXT record ----
+# txt.<key> = <value> sets or adds a key; "-" removes a default key; "auto" only for deviceid, pi, pk.
+# Defaults (in this order): deviceid=auto features=0x44440B80,0x21 flags=0x4 model=AirPlayGeneric1,1 srcvers=210.81
+# pi=auto pk=auto. A variant derived from the luka-dev notes for a receiver with pairing (bit 22 cleared, bits 37/38
+# set; unverified): txt.features = 0x44040B80,0x61
+#txt.features = 0x00000000,0x0
+#txt.model = ExampleModel1,1
+#txt.srcvers = 0.0
+# format of the TXT deviceid: colon_upper (AA:BB:..) | colon_lower | hex_upper | decimal
+#txt_id_format = colon_upper
+
+# ---- CarPlay Control connect ----
+# browse the phone's _carplay-ctrl._tcp and send the connect command (no = advertise only)
+#connect = yes
+#ctrl_type = _carplay-ctrl._tcp
+#request_line = GET /ctrl-int/1/connect HTTP/1.1
+# headers, slots 1..8, "Name: value"; %d = device ID, %h = phone IPv4, %p = phone port, %% = %. "-" removes a slot.
+# Defaults (slot 1..3): Host: %h:%p | AirPlay-Receiver-Device-ID: %d | Content-Length: 0  (layout unverified)
+#header.1 = Host: %h:%p
+#header.2 = AirPlay-Receiver-Device-ID: %d
+#header.3 = Content-Length: 0
+#header.4 = Example-Header: value
+# format of %d: colon_upper | colon_lower | hex_upper | decimal
+#id_format = colon_upper
+# one attempt runs inline in the loop: connect_timeout_ms + io_timeout_ms (each 100..4000); at most one attempt per loop round
+#connect_timeout_ms = 3000
+#io_timeout_ms = 3000
+#retries = 2
+#retry_gap_ms = 1000
+#resolve_timeout_ms = 10000
+
+# ---- daemon ----
+# DNS-SD library; empty = libdns_sd.so.1, then libdns_sd.so (macOS: the system library)
+#dnssd_lib =
+#log_path = /mnt/ota/wlcp/logs/wlcp-bonjour.log
+# cap of the log and its .old predecessor together, 8..128; nothing is logged while the log directory has less than 1024 KB free
+#log_cap_kb = 32
+#pid_path = /ramdisk/wlcp/wlcp-bonjour.pid
+# hang watchdog: a counter ("<n>" LF) rewritten every 2 s from the select loop through <path>.new + rename (as airplayd and
+# wlcpd); removed at exit; the guard restarts wlcp-bonjour when it stops moving. Longest legitimate stall of one round: one
+# connect attempt (connect_timeout_ms + io_timeout_ms, 6 s by default, 8 s at most) plus the DNS-SD calls, which are
+# synchronous requests to mdnsd without a timeout of their own (a hung mdnsd stalls the loop; the heartbeat lets the guard
+# recover). Empty = off.
+#heartbeat_path = /ramdisk/wlcp/wlcp-bonjour.hb
+# re-registration backoff after the mdnsd connection drops: 1, 2, 4 .. this many seconds
+#backoff_max_s = 30
+#verbose = no
+# tests only: SIGUSR1 closes the DNS-SD register connection (simulated mdnsd restart)
+#test_hooks = no

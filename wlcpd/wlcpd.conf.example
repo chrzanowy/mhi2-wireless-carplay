@@ -1,0 +1,255 @@
+# wlcpd.conf.example: placeholder values only. Copy to /mnt/app/wlcp/wlcpd.conf and fill in the unit's real values there;
+# the real file never goes into the repository. Strings are taken literally after the first '='; surround with double quotes to
+# keep leading or trailing blanks. Values of names, identifiers, addresses and the passphrase are never written to the log.
+
+# ---- identification (IdentificationInformation, sent to the phone) ----
+name = Example Head Unit
+model = EXAMPLE-MODEL-1
+manufacturer = Example Maker
+serial = EXAMPLE0000000001
+firmware = 0.0.1
+hardware = 0.0.1
+language = en
+# Bluetooth address of the unit as the phone knows it (must equal the paired one)
+bt_addr = 00:11:22:33:44:55
+# transport component ids and names (BluetoothTransportComponent, wireless CarPlay component)
+#bt_component_id = 1
+#bt_component_name = Bluetooth
+#wifi_component_id = 2
+#wifi_component_name = Wi-Fi
+# @ssid: named after the hotspot SSID (uaputl: read at identification, never logged; failure: the literal name, warning)
+#wifi_component_name = @ssid
+# sub-parameter id of the CarPlay flag in the wireless component: 4 as in the unit's own driver, 3 in some public descriptions
+#carplay_sub_id = 4
+# iAP2 flag in the wireless component: default yes (both references)
+#ident_wifi_iap2 = yes
+# sub-parameters 3..5 repeated in both transport components (both references). Default yes; no = the unit driver's shape
+#ident_dup_params = yes
+# power capability (param 8) and maximum current (param 9): both references send 0 and 20 for a wireless accessory
+#power_source = 0
+#max_current = 20
+# SupportedExternalAccessoryProtocol group (param 10), off unless a name is given. ea_match: 4 as LIVI, 0 as xcertplay
+#ea_protocol = example.ea
+#ea_match = 4
+# theme asset identifier in the wireless component (sub-parameter 6, LIVI only), off when empty
+#ident_theme_asset = theme
+# message id lists (hex or decimal, comma separated). Default sent: 0x5703, 0x4301 (+ the ten subscription ids with
+# send_subscriptions); default received: availability id, 0x5702, 0x4E09..0x4E0E (+ the five update ids)
+#msgs_sent = 0x5703
+#msgs_recv = 0x4300,0x5702,0x4E09,0x4E0A,0x4E0B,0x4E0C,0x4E0D,0x4E0E
+
+# ---- Wi-Fi reply (message 0x5703) ----
+# config (the wifi_* keys) | uaputl (read from the hotspot at every 0x5702: SSID, passphrase, channel, security; the wifi_*
+# keys are then unused). A failed read sends nothing.
+#wifi_source = config
+# uaputl is run without a shell: absolute path, letters, digits and . _ / + - only
+#uaputl_path = /mnt/app/armle/sbin/uaputl
+# label before " = " in the sys_cfg_ssid / sys_cfg_wpa_passphrase output (else the single " = " line)
+#uaputl_ssid_label = SSID
+#uaputl_pass_label = WPA passphrase
+# OVERALL time limit of the uaputl calls of one request (up to four calls share it; they block the daemon). A child that
+# outlives it gets SIGKILL and is waited for at most 500 ms, then abandoned (logged) and collected later; while it is alive no
+# new uaputl runs (requests fail as busy). All uaputl runs of one main-loop round share this one limit too, and the phone-gone,
+# channel and join watches run at most one uaputl per round (unreadable results back off, 8 in a row end the watch). 100..5000.
+#uaputl_timeout_ms = 2000
+wifi_ssid = ExampleNetwork
+wifi_passphrase = example-passphrase
+# none | wep | wpa | wpa2 (all as 0x5703 numbers them in LIVI and xcertplay: 0, 1, 2, 2) | wpa3t (3) | wpa3 (4) |
+# wpa2_driver (3, the unit driver's own number for WPA2) | any number 0..255
+wifi_security = wpa2
+wifi_channel = 6
+# optional BSSID (parameter 0 of 0x5703, xcertplay only)
+#wifi_bssid = 00:11:22:33:44:77
+# xcertplay only: send 0x5703 again after each 0x4E0E (at most twice). Default off.
+#wifi_resend_on_transport_id = no
+# the five update subscriptions after AuthenticationSucceeded (both references). Default off. wlcpd -m turns it on (the guard does
+# that while /mnt/persist/wlcp/METADATA_TRIAL exists); the answers are logged as structure only, never values.
+#send_subscriptions = no
+# RouteGuidanceDisplayComponent (identification param 30: id, the accessory name, LIVI's limits 128/50) with the route guidance
+# ids (sent 0x5200, 0x5203; received 0x5201, 0x5202, 0x5204), per transport: ident_route_guidance on the session link (the iAP2
+# link inside the AirPlay session, session_port), ident_route_guidance_bt on Bluetooth. Both default no; the Bluetooth
+# identification stays byte for byte the one the phone has accepted until now unless ident_route_guidance_bt = yes. Where it is
+# on, 0x5200 (component id as parameter 0, flags 1..3) is sent after AuthenticationSucceeded, with or without send_subscriptions;
+# 0x5201/0x5202/0x5204 are logged as structure and component id only, never values. A rejection sends the identification once
+# more without the component and without the subscription ids (and no 0x5200 follows on that link).
+#ident_route_guidance = no
+#ident_route_guidance_bt = no
+#route_guidance_component_id = 3
+# AID cluster (session link, ident_route_guidance = yes; wlcp_rg.h): 0x5201/0x5202/0x5204 as sent into an RGM1 mailbox, the
+# component shown as rg_mailbox_component (16 = wired; 0 = as sent); empty path = off. Sample: while rg_sample_flag exists.
+#rg_mailbox_path = /ramdisk/pmcp-wl-rg/latest.bin
+#rg_mailbox_component = 16
+#rg_sample_flag = /mnt/persist/wlcp/RG_SAMPLE_ON
+#rg_sample_path = /ramdisk/wlcp/rg-sample.txt
+#rg_sample_cap_kb = 256
+
+# ---- CarPlayStartSession (0x4301; layout from LIVI and xcertplay, not verified against a phone or the car) ----
+# Sent only when this is on AND the gate file exists (default off: a factory unit is reported not to send it).
+send_start_session = no
+# structured layout (no start_param lines): wireless group, port, device id, key, source version, optional SDK version,
+# theme asset, mutual auth
+#start_port = 7000
+#start_ip = fe80::1234
+# auto: IPv4 of start_ip_interface at send time (none: not sent, warning, retried); not mixed with literal lines
+#start_ip = auto
+#start_ip_interface = uap0
+#start_device_id = 00:11:22:33:44:66
+# xcertplay puts the Ed25519 public key (hex) here, LIVI its pairing id string: they disagree, so the value is yours to choose
+#start_public_key = 0000000000000000000000000000000000000000000000000000000000000000
+# or 64 hex digits read from a file at send time (replaces start_public_key; missing/invalid: parameter 4 left out, warning)
+#start_public_key_file = /path/to/pk.txt
+#start_source_version = 1.0
+#start_sdk_version = 2.0
+#start_asset_id = theme
+#start_asset_version = 1
+#start_mutual_auth = yes
+# parameter 4 of the wireless group: auto (the 0x5703 value), never, or a number. start_security_always: yes = always (xcertplay,
+# observed: 2), no = only 3/4 (WPA3, LIVI)
+#start_security = auto
+#start_security_always = yes
+#start_wireless_group = yes
+# uaputl: a channel move after 0x4301 sends it once more (through the channel gate)
+#start_resend_on_channel_change = yes
+# no 0x4301 while a wired iPhone shows (device node, ipod-* in wired_fs_dir, PPS object with vendor_id::0x05ac) or was seen
+# within start_wired_quiet_ms. auto | no. Paths: wired_ipod_dev, wired_fs_dir, wired_pps_dir
+#start_block_wired = auto
+#start_wired_quiet_ms = 6000
+#receiver_gate = /ramdisk/wlcp/receiver-ready
+#avail_msg_id = 0x4300
+#start_msg_id = 0x4301
+# parameters of the start message, nothing is invented: ID:type:value, type none|u8|u16|u32|str|hex, up to 8 lines
+#start_param = 0:str:example
+#start_param = 1:hex:0a0b
+
+# ---- observed working profile (another working implementation; <...> = placeholders; other start_* keys at defaults) ----
+#wifi_source = uaputl
+#wifi_component_id = 1235
+#wifi_component_name = @ssid
+#ea_protocol = <name>
+#ea_match = 0
+#msgs_sent = 0xAA01,0xAA03,0x5000,0x5002,0x5003,0x5200,0x5203,0xAE00,0xAE02,0x4157,0x4159,0x4154,0x4156,0x4301,0x5703
+#msgs_recv = 0xAA00,0xAA02,0xAA04,0xAA05,0xEA00,0xEA01,0x5001,0x5201,0x5202,0xAE01,0x4158,0x4155,0x4300,0x4E0D,0x4E0E,0x5702
+#send_start_session = yes
+#start_ip = auto
+#start_port = 5000
+#start_device_id = <AP MAC>
+#start_public_key_file = <path>
+#start_source_version = 320.17
+
+# ---- link and timers ----
+# who sends the first SYN: auto (phone first; after link_wait_ms we send ours), phone, accessory
+link_start = auto
+# detect bytes first, repeated every second (both references); no: only echo the phone's. Ignored with link_start = phone
+#link_detect = yes
+# bt: SYN values of the two references; driver: the unit's own USB values. The single values below override either.
+#link_profile = bt
+#max_cumack = 3
+#link_wait_ms = 2000
+#link_sync_timeout_ms = 20000
+# identification and authentication phases
+#phase_timeout_ms = 30000
+# waiting for the phone's Wi-Fi request (0x5702): on a first pairing it comes only after the user accepted the car on the phone
+#wifi_wait_timeout_ms = 180000
+# after the Wi-Fi reply: 0 = no limit (the phone keeps the Bluetooth link during the Wi-Fi start and may ask again)
+#keep_timeout_ms = 0
+# wifi_source=uaputl: the hotspot channel can move after start. It is read every wifi_chan_poll_ms; 0x5702 and 0x4301 are
+# answered once it was unchanged for wifi_chan_settle_ms (0 = at once), at the latest after wifi_chan_max_wait_ms. The
+# Bluetooth link is never dropped for a move.
+#wifi_chan_settle_ms = 8000
+#wifi_chan_poll_ms = 2000
+#wifi_chan_max_wait_ms = 20000
+# also hold 0x5702 and 0x4301 until the SYSTEM uptime (CLOCK_MONOTONIC, counts from boot on QNX) reached this many ms: the
+# hotspot follows the radio's Wi-Fi uplink and can move ~15 s after the unit start, whenever the phone connected. Both rules
+# must hold, still bounded by wifi_chan_max_wait_ms (one log line says why it waits). 0 = off. wifi_source=uaputl only.
+#wifi_chan_min_uptime_ms = 25000
+# wifi_source=uaputl: after the Wi-Fi reply the hotspot station count (sta_list, no address logged) is read every
+# wifi_chan_poll_ms for up to wifi_join_watch_ms (0 = off); no new station: a warning to check that the hotspot is on
+#wifi_join_watch_ms = 30000
+#handover_close_ms = 0
+# visit 5: no new hotspot station this long after CarPlayStartSession (Bluetooth link; wifi_source = uaputl with the join
+# watch on) -> it is sent again, the Bluetooth link kept, through the same gates (receiver listening, wired iPhone, channel);
+# at most start_join_retries times per link (0 = off)
+#start_join_retry_ms = 20000
+#start_join_retries = 3
+#retrans_ms = 4000
+#cumack_ms = 500
+#max_retrans = 4
+#max_outstanding = 4
+#ident_retries = 6
+
+# ---- bridge ----
+# loopback only: an address outside 127.0.0.0/8 is a configuration error (the bridge carries the MFi signing oracle and, with
+# wifi_source=uaputl, the Wi-Fi credentials)
+#bridge_addr = 127.0.0.1
+#bridge_port = 57342
+# iAP2 link inside the AirPlay session: airplayd connects to bridge_addr:session_port after RECORD (event channel up) and
+# closes the connection when the AirPlay session ends; raw iAP2 bytes, one connection = one link, a new connection replaces
+# the old one, loopback peers only. 0 = off (the default): the card overlay sets 57343 together with airplayd's
+# iap2_session = yes (airplayd.conf iap2_session_port must match). Runs next to the Bluetooth link, which it does not
+# touch. We start the link (detect bytes + SYN at once, SYN every 500 ms, link_sync_timeout_ms limit), send the same
+# identification, answer MFi authentication and every 0x5702 with 0x5703 (no channel gate). No bt-phone file, no pairing
+# window, no join or phone-gone watch, no 0x4301 there. Log lines carry "session link: ".
+#session_port = 0
+# link values in our SYN: wifi = zero-ack as LIVI and xcertplay on this transport (4 outstanding, 65535, no retransmission or
+# cumulative-ack timers); bt = the Bluetooth values above. The phone's SYN / SYN+ACK values are taken either way; with wifi our
+# side stays fire-and-forget (nothing kept for retransmission) even if the phone asks for retransmission values, as TCP below is
+# reliable; with bt the classic window with retransmission is used.
+#session_link_profile = wifi
+# answer 0x4300 on the session link with 0x4301 (same rules and gate as Bluetooth). Default no: xcertplay does, other receivers and the
+# Carlinkit adapter never send a second 0x4301 inside the session.
+#session_start_on_avail = no
+# state of the session link for airplayd and the HMI: "v=1", "state=identified|authenticated|restarting|closed" (restarting:
+# the phone sent a detect sequence on the live link, a new link starts on the same connection), "ts_ms=<uptime ms>",
+# one per line, written through <path>.new + rename (0644, no identifier in it), removed at start. Empty = off.
+#session_state_path = /ramdisk/wlcp/session-iap2
+# hang watchdog: a counter ("<n>" LF) rewritten every 2 s from the main loop through <path>.new + rename (as airplayd's
+# heartbeat), removed at exit; the guard restarts wlcpd when it stops moving. The longest legitimate stall of one loop round
+# with the defaults is about 7.5 s (one round's uaputl budget 2 s + 0.5 s reap, plus one MFi signing 4 s + bounds). Empty = off.
+#heartbeat_path = /ramdisk/wlcp/wlcpd.hb
+# fallback release: when the phone still holds its Bluetooth iAP2 link this long after the session link authenticated,
+# wlcpd writes the same release request airplayd writes on disableBluetooth (the bridge library in btstack acts only when
+# /mnt/persist/wlcp/BT_RELEASE_ON exists). 0 = off; empty path = off.
+#bt_release_after_auth_ms = 5000
+#bt_release_path = /ramdisk/wlcp/bt-release
+
+# ---- MFi coprocessor (QNX only) ----
+#mfi_device = /dev/i2c8
+#mfi_addr = 0x11
+#mfi_retries = 3
+# total time of one signing or certificate read including retries: no transaction, lock wait or pause goes past it; every
+# I2C devctl runs under a kernel timeout of what is left, so the call ends by budget + 50 ms + retries x 250 ms (unlock) even
+# when another client holds the bus. 500..6000 (the main loop runs this inline and its heartbeat must keep beating)
+#mfi_budget_ms = 4000
+
+# ---- bt-phone identity file for airplayd ----
+# After iAP2 authentication of the phone: ONE line "v=1 bt=<AA:BB:CC:DD:EE:FF> id=<id> ts_ms=<CLOCK_MONOTONIC ms>", written
+# atomically (<path>.tmp then rename, mode 0600), rewritten when 0x4E0E arrives, refreshed every 5 s while the Bluetooth link
+# is up, removed at start and at a clean exit, left as it is when the link closes. bt and id are "-" while unknown. Empty = off.
+# Tail keys: " wifi_ts_ms=<ms>" from the first Wi-Fi reply on the link (airplayd's pairing window), " mac=<..>" the phone's
+# hotspot MAC when exactly one new station joined after the reply (needs wifi_source = uaputl and wifi_join_watch_ms > 0).
+# Command line: wlcpd -c main.conf -o overlay.conf (Mac test mode): the overlay is read after the main file and may contain only
+# send_start_session, start_ip and start_port; its start_ip replaces the main file's start_ip list or "auto".
+#bt_phone_path = /ramdisk/wlcp/bt-phone
+# phone-gone watch (wifi_source = uaputl): once the pairing window is bound to the phone's hotspot MAC, the station list is read
+# every 2 x wifi_chan_poll_ms, counted from the end of the previous run (also after the Bluetooth link closed); the MAC missing in
+# phone_gone_misses readable lists in a row writes this file (v=1, ts_ms=<uptime>) once and airplayd ends its session at once
+# instead of after idle_timeout_s; the MAC seen again arms it again. Unreadable lists back off (up to 32 s) and 8 in a row end the
+# watch; a new Bluetooth link ends it too (a bind on that link starts it for that phone). Empty = off.
+#phone_gone_path = /ramdisk/wlcp/phone-gone
+#phone_gone_misses = 3
+
+# ---- settings app (wlcp_app.h, hmi/APP-DESIGN.md) ----
+# settings, phones, forget.pending, bt-last-phone and RECEIVER_DISABLED live in app_persist_dir; status, policy, bt-trusted,
+# peer-seen, receiver-state, hmi/session, airplayd.err and wlcp-guard.err in app_ram_dir (empty = the whole app layer off: no status
+# file, every phone allowed). Without a settings file and a bt-trusted file nothing changes (only the status file is written).
+# app_ctl_port: airplayd's ctl_port for "forget <pairing>" (0 = forget.pending only). The card relies on these values.
+#app_persist_dir = /mnt/persist/wlcp
+#app_ram_dir = /ramdisk/wlcp
+#app_ctl_port = 57344
+
+# ---- files and logging ----
+#log_path = /mnt/ota/wlcp/logs/wlcpd.log
+#pid_path = /ramdisk/wlcp/wlcpd.pid
+#log_cap_kb = 64
+# error | warn | info | debug
+log_level = info

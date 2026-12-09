@@ -1,0 +1,51 @@
+mhi2-wireless-carplay
+=====================
+
+Licence of this project
+-----------------------
+GPL-3.0-or-later; the full text is in LICENSE. Every source file carries an SPDX header.
+
+Additional term (GPL-3.0 section 7(b)): LIVI
+--------------------------------------------
+Parts of this project are based on LIVI by Lasse Heitgres. Under section 7(b) of the GPL-3.0 the following attribution must be
+preserved in the Appropriate Legal Notices of this work and of any work based on it:
+
+    Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI)
+
+LIVI is licensed GPL-3.0-or-later. The files based on it, each carrying that line in its header:
+
+    airplayd/src/info.c, info.h
+    airplayd/src/setup.c, setup.h
+    airplayd/src/events.c, events.h
+    airplayd/src/ctrl_conn.c, ctrl_conn.h
+    airplayd/src/hid.c, hid.h
+    airplayd/src/modes.c, modes.h
+    airplayd/src/media.c
+    airplayd/src/ctl.c, ctl.h
+    airplayd/test/test_media.c
+    pairing/src/authsetup.c, authsetup.h
+
+The WL settings app on the head unit shows the same attribution in its status page.
+
+UxPlay (LGPL-2.1-or-later)
+--------------------------
+airplayd/src/timing.c is ported from UxPlay lib/raop_ntp.c (https://github.com/FDH2/UxPlay; Copyright (c) 2019 dsafa22 and 2014
+Joakim Plate, modified by Florian Draschbacher) and stays under the LGPL-2.1-or-later. The licence text is airplayd/LICENSES/LGPL-2.1.txt.
+
+Bundled libraries
+-----------------
+    libsodium   ISC             pairing/vendor/libsodium-LICENSE
+    libopus     BSD-3-Clause    audio/vendor/opus-COPYING
+    FAAD2       GPL-2.0-or-later  audio/vendor/faad2-COPYING
+
+The prebuilt airplayd (prebuilt/airplayd) links all three statically and unmodified. The exact sources are the pinned release
+tarballs that pairing/fetch-libsodium.sh and audio/fetch-codecs.sh download and verify by sha256:
+
+    libsodium 1.0.20  https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz
+                      sha256 ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19
+    libopus 1.5.2     https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz
+                      sha256 65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+    FAAD2 2.11.4      https://github.com/knik0/faad2/archive/refs/tags/2.11.4.tar.gz
+                      sha256 ee479ccbae4a8387ab696e6f21a481bd83fe3881471cafa81b4ae59d7d3aed43
+
+The build configuration used for the codecs is in audio/codec-config/.

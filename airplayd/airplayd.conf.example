@@ -1,0 +1,371 @@
+# airplayd.conf.example: our own wireless CarPlay receiver (route B), milestones 1 and 2. Placeholder identity values only: copy to
+# /mnt/app/wlcp/airplayd.conf and fill in the unit's values there; the real file never goes into the repository.
+# "key = value", '#' starts a comment line, double quotes keep blanks, unknown keys are errors. Check: airplayd -n -c FILE
+# Every line below shows the built-in default. Marks: [V] verified in a capture or a working implementation, [LIVI] taken from
+# LIVI's defaults, [unverified] a guess that a car test must confirm.
+
+# ---- daemon ----
+#log_path = /mnt/ota/wlcp/logs/airplayd.log
+#pid_path = /ramdisk/wlcp/airplayd.pid
+# cap of one file, 8..128 KB: at the cap the log moves to PATH.1 (an older .1 goes) and a fresh one starts, also at start when the
+# log is above half the cap (the previous run survives a reboot); level 0 error .. 3 debug; free-space floor of the log directory
+# (also used for the stats log below; 0 = no check)
+#log_cap_kb = 64
+#log_level = 2
+#log_floor_kb = 1024
+#stats_interval_s = 30
+# per-session media statistics (src/media.h): one line every stats_log_interval_s while a session runs and a summary at its end:
+# screen frames received / decoded / dropped, decode time p50 / p95 / max, receive gap, bitrate, queue depth and wait, audio
+# packets / jitter depth / underruns / losses per stream, input commands and their delay, cluster frames and keyframes, pictures
+# and cluster frames dropped as stale (queue_max_age_ms), the longest loop round. The file moves to PATH.1 at stats_log_kb (two files at most). "" = off. Not written while its directory has less than
+# log_floor_kb free.
+#stats_log_path = /mnt/ota/wlcp/logs/airplayd-stats.log
+#stats_log_kb = 16
+#stats_log_interval_s = 10
+# tuning without a card: read at start after this file (not by airplayd -n); only prio_main, prio_video_thread, prio_cluster,
+# prio_audio, prio_audio_writer, prio_audio_reader (at most 30 there), audio_latency_ms, audio_jitter_ms, alt_audio_min_ms, music_servo_max_ppm, keyframe_min_ms,
+# alt_keyframe_frames, queue_max_age_ms, main_keyframe_frames, main_fps, alt_fps, cluster_owner_idle_ms and wired_probe are taken (other keys: one log line, ignored; each applied key=value is logged); only a regular file is read
+# (opened without blocking); a damaged file (bad value, a priority above 30, line without '=', more than 4 KB, not a regular
+# file) is ignored as a whole. "" = off.
+#tune_path = /mnt/persist/wlcp/airplayd-tune.conf
+# control port: must equal the SRV port of wlcp-bonjour and 0x4301 parameter 2 of wlcpd [V: 5000 in the Carlinkit capture]
+# The phone-facing sockets bind only the hotspot address (review A-K1; IPC.md "Receiver state"): listen_addr empty = the IPv4
+# address of listen_if, resolved at start and every 500 ms (nothing is bound while it has none, a change rebinds). A literal
+# address is for host tests; 0.0.0.0 is refused.
+#listen_addr =
+#listen_if = uap0
+# The cable wins: while a wired iPhone is present (the same checks as wlcpd's start_block_wired; "" turns one off) or, with
+# wired_probe, another process (the factory receiver) listens on listen_port, airplayd closes every session and listener and
+# comes back wired_quiet_s after the cable is gone (at least 2 x MSL after a yield, see IPC.md). The state goes to
+# receiver_state_path, which wlcp-bonjour reads to withdraw its advertisement ("" = not written).
+#wired_ipod_dev = /dev/ipod0
+#wired_fs_dir = /fs
+#wired_pps_dir = /ramdisk/pps/device
+#wired_probe = yes
+# The probe is a loopback connect + close to listen_port. Visit 6 (2026-12-04): the factory dio_manager faulted 0.5 s after such a
+# connect during its own tear-down (11 s black screen). wired_probe is also a tuning-overlay key; this file at start turns it off
+# (GEM "WL switch wired-probe"); "" = no switch file
+#wired_probe_off_path = /mnt/persist/wlcp/WIRED_PROBE_OFF
+#wired_quiet_s = 6
+# counted from the last check that saw a wired iPhone; when the factory receiver still held the port after that, also this long
+# after it let the port go
+#wired_port_quiet_ms = 1500
+#receiver_state_path = /ramdisk/wlcp/receiver-state
+# Heartbeat for the supervisor (unit/wlcp-guard.sh): a counter rewritten every 2 s from the main loop; the guard restarts airplayd
+# (SIGTERM, then SIGKILL; counted towards its crash latch) when the counter has not moved for 15 s. "" = off.
+#heartbeat_path = /ramdisk/wlcp/airplayd.hb
+# written by wlcpd when the phone bound to the pairing window left the hotspot (wlcpd phone_gone_path): read every second, a change
+# ends every session at once instead of after idle_timeout_s; what the file holds at the start counts as old. "" = off.
+#phone_gone_path = /ramdisk/wlcp/phone-gone
+# settings app (hmi/APP-DESIGN.md, IPC.md "Settings app files"); "" = that part off. peer_seen_path: written at each verified session
+# SETUP for wlcpd (which phone uses which pairing); policy_path: wlcpd's policy, a phone it does not allow is refused at SETUP (no
+# file = every phone); phones_path: wlcpd's map from Bluetooth address to pairing (read at SETUP for the policy); forget_pending_path:
+# pairings wlcpd removed while the receiver did not run, applied (and the file deleted) at start; err_path: the last error for the app
+#peer_seen_path = /ramdisk/wlcp/peer-seen
+#policy_path = /ramdisk/wlcp/policy
+#phones_path = /mnt/persist/wlcp/phones
+#forget_pending_path = /mnt/persist/wlcp/forget.pending
+#err_path = /ramdisk/wlcp/airplayd.err
+#listen_port = 5000
+#max_conns = 2
+# largest request body (bytes); one iAPSendMessage carries a whole iAP2 packet (up to 65 535 B) plus plist, so 64 KB is too small
+# (a phone with a long call list was dropped every 20-30 s at 64 KB [seen on another receiver]); two buffers of about this size
+# per control connection
+#body_max = 524288
+# SO_RCVBUF asked for each audio data socket (bytes, 0 = system default); the phone sends audio in bursts and default buffers lost
+# packets [seen on another receiver]. The granted size is logged once when it is lower (the stack caps it at kern.sbmax, which the
+# card start raises to 1 MB when lower).
+#udp_rcvbuf = 786432
+# close a control connection after this long without anything from the phone: control requests (it sends /feedback every ~2 s [V]),
+# keep-alive beacons, timing replies, stream data or event-channel traffic all count (with the screen taken by the car the phone may
+# send only keep-alive beacons every ~10 s [seen on another receiver]); 0 = never
+#idle_timeout_s = 30
+# the phone is gone (Wi-Fi off, out of range) when nothing came for gone_silence_s AND at least gone_timing_miss timing requests
+# (every ~3 s) in a row went unanswered; a recorded session then ends without waiting for idle_timeout_s (0 = rule off)
+#gone_silence_s = 15
+#gone_timing_miss = 3
+# faster: when the PHONE closed the event channel of a recorded session, it is gone after gone_after_events_s of silence and one
+# timing request unanswered since the close (visit 6: 15 s earlier than the rule above); 0..60, 0 = off (needs idle_timeout_s > 0)
+#gone_after_events_s = 3
+# loopback UDP command port for the HMI side and tests (127.0.0.1 only; 0 = off). One command per datagram, optional "WC " prefix;
+# the format is in IPC.md (touch, knob, button, siri, night, ui/showui, keyframe, modes, hid, audio, hmi, status, stats). It must differ from
+# hmi_nudge_port (57343, hmi/DESIGN.md) and listen_port.
+#ctl_port = 57344
+# fixed ports of the sockets the phone reaches (IPC.md "Ports"); the phone takes whatever the SETUP replies name [V]. The card's
+# hotspot firewall (card/wlcp.sh.in FW_TCP / FW_UDP) opens exactly TCP 5000 5001 6030 6031 7001 and UDP 5353 6020 7010 7070-7075:
+# the card builder refuses a config whose ports are not in that set. No two TCP (or UDP) sockets on one port.
+# TCP: event channel, main screen (110), alt screen (111), iAP2 data stream
+#event_port = 5001
+#screen_port = 6030
+#alt_screen_port = 6031
+#data_port = 7001
+# UDP: keep-alive beacons (with keepAliveLowPower), NTP timing (airplayd asks the phone; it also answers the phone's requests)
+#keepalive_port = 6020
+#timing_port = 7010
+# audio: data = base + 2 * (type - 100), control = data + 1: 100 -> 7070/7071, 101 -> 7072/7073, 102 -> 7074/7075
+#audio_port_base = 7070
+# 0 (any free port) for the ports above is refused unless this is yes: host tests only, the card builder refuses it
+#allow_ephemeral_ports = no
+# NTP client towards the phone: first requests at the burst gap, then every interval (UxPlay: 8 x 250 ms, then 3 s;
+# the Carlinkit adapter polled every ~2.5-3 s [V])
+#timing_burst = 8
+#timing_burst_gap_ms = 250
+#timing_interval_ms = 3000
+# thread priorities, QNX only (0 = leave unchanged, at most 63, at most 30 in the tuning overlay; on other systems ignored, one
+# log line at start says so). Factory values, MU1161 /eso/production/dio_manager.json object "airplay" [V backup]:
+# SCREEN_RECEIVER_THREAD_PRIO=17, AUDIO_RECEIVER_THREAD_PRIO=18, TIME_SYNC_CLIENT_THREAD_PRIO=19; the other factory threads run
+# at 10, the QNX default. airplayd's threads (src/media.h): the main loop (control, pairing, events and touch, HMI, iAP2 link,
+# heartbeat, the receive of the screen streams) at prio_main; the main screen decode at prio_video_thread; the cluster (alt
+# screen into the AID ring) at prio_cluster; audio receive, decrypt, jitter buffer and decode plus the microphone at prio_audio.
+# The defaults are the owner's choice (2026-11-22). dmdt (video_dmdt) starts at prio_main. prio_video is no longer used
+# (accepted for old files). A priority that cannot be set is logged; the daemon goes on.
+#prio_main = 13
+#prio_video_thread = 13
+#prio_cluster = 13
+#prio_audio = 18
+#prio_video = 0
+# the libnvaudio writer thread of every audio stream (AUDIO_RECEIVER_THREAD_PRIO) and the microphone reader thread; created at
+# that priority; 0 = prio_audio
+#prio_audio_writer = 18
+#prio_audio_reader = 18
+# stack of each media thread, 64..4096 KB
+#thread_stack_kb = 256
+# a media thread busy this long in one step (a decoder that hangs) is logged, the sessions on its path are ended and a new SETUP
+# of that stream type is refused at once (503); the main loop and its heartbeat go on. Still the same step thread_stuck_exit_s
+# later, or at the first such SETUP: airplayd exits with status 4 and the supervisor restarts it (IPC.md "Media threads")
+#thread_stuck_s = 5
+#thread_stuck_exit_s = 10
+# screen bytes waiting for the video / cluster thread; above it the stream socket is not read (TCP holds the phone back);
+# 128..16384 and 32..4096 KB
+#video_queue_kb = 512
+#cluster_queue_kb = 128
+# queued screen data older than this: its pictures are dropped (counted as stale) and a keyframe is requested; 0 = off, at most 10000
+#queue_max_age_ms = 250
+
+# ---- pairing ----
+# pi_file and pk_file are the files wlcp-bonjour reads for TXT pi / pk (whichever daemon starts first creates pi);
+# ltsk_file holds the Ed25519 secret seed (0600, never logged); peers_file the paired phones
+#pi_file = /mnt/app/wlcp/pairing/pi
+#pk_file = /mnt/app/wlcp/pairing/pk.hex
+#ltsk_file = /mnt/app/wlcp/pairing/ltsk
+#peers_file = /mnt/app/wlcp/pairing/peers
+# the phone ran pair-setup method 0 with 3939 without asking the user [V, iPhone on a Mac 2026-11-17]
+#setup_code = 3939
+# /auth-setup signer: mfi = the unit's MFi chip through wlcpd's signer (QNX build only; default there), none = answer 500
+# (default on other systems), fake = a test signer for host tests (needs test_hooks = yes; a real phone refuses it)
+#auth_signer = none
+#mfi_device = /dev/i2c8
+#mfi_addr = 0x11
+# Pairing guard (reviews A-W4, B-W3, B-R2; IPC.md "Bluetooth phone record"): pair-setup is accepted only within pair_window_s
+# after wlcpd's Wi-Fi reply on the Bluetooth link (wifi_ts_ms, once per handover), from the phone's hotspot MAC when wlcpd named
+# it; "" = no binding (host tests only, needs test_hooks). Pair-setup and pair-verify are rate limited per address, with only a
+# high ceiling in total (guard.h).
+#bt_phone_path = /ramdisk/wlcp/bt-phone
+#pair_window_s = 120
+# a control connection not verified within this time is closed (0 = never)
+#preverify_timeout_s = 10
+# /auth-setup asks the MFi chip (about 1.5 s, the loop waits) at most this often per phone address; only after pair-verify, once per connection
+#auth_setup_gap_s = 5
+
+# ---- session ----
+# enabledFeatures of the session SETUP reply: "altScreen" is added when alt_enable = yes [LIVI]; iAPChannel only once iAP2 over
+# AirPlay exists (milestone 2+; the phone then expects iAPSendMessage), viewAreas only with view areas in /info [LIVI]
+#feature_iap_channel = no
+# In-session iAP2 link (IPC.md "In-session iAP2 link"): for the active session, after RECORD with its event channel up, connect to
+# wlcpd on TCP 127.0.0.1:iap2_session_port and carry its iAP2 link bytes: wlcpd -> phone as one iAPSendMessage event per packet,
+# phone -> wlcpd from the control channel's iAPSendMessage. A refused connect is retried every 2 s while the session lives; links
+# that keep ending within 60 s are reconnected after 2, 4, 8, 16, then 30 s.
+# Off by default; the card switches it on with an overlay, together with wlcpd's session_port = 57343 (off there by default).
+# iAPChannel (stream 130) stays off either way.
+#iap2_session = no
+#iap2_session_port = 57343
+#feature_view_areas = no
+# send requestUI right after RECORD (another receiver: off by default)
+#request_ui_on_record = no
+
+# ---- /info ----
+# name the phone shows; model and manufacturer [unverified: any string seems accepted; another receiver reports AISIN / MIB2-WCP]
+name = Example Car
+#model = MHI2-WCP
+#manufacturer = airplayd
+# deviceID: must equal wlcp-bonjour's device_id (TXT deviceid) [V: the phone matched the Bonjour endpoint by it]
+device_id = 00:11:22:33:44:55
+# the unit's Bluetooth address for bluetoothIDs (left out when empty, as another receiver does without an address) [V on another receiver]
+#bt_id =
+# must equal TXT srcvers of wlcp-bonjour [LIVI 950.7.1; another receiver 320.17; stock 210.81] [unverified which the phone prefers]
+#source_version = 950.7.1
+#firmware_revision =
+#hardware_revision =
+# feature bits; TXT features of wlcp-bonjour must carry the same value ("0x44540380,0x61") [LIVI] [unverified on an iPhone]
+#features = 0x6144540380
+#status_flags = 4
+#night_mode = no
+#right_hand_drive = no
+#keepalive_low_power = yes
+#keepalive_stats_as_body = no
+# also send the Ed25519 public key as "pk" (data) in /info; another receiver does not [unverified]
+#info_pk = no
+#hevc = no
+# audioFormats / audioLatencies as LIVI: 102 media = AAC-LC, speech Opus; 44100 or 48000 for the entertainment rate
+#audio_rate = 48000
+#audio_disable = no
+# HID devices bound to the main display: two-finger touch, rotary knob (select/home/back, x, y, wheel), media keys, telephony [LIVI]
+#hid_touch = yes
+#hid_knob = yes
+#hid_media = yes
+#hid_telephony = yes
+# main display (type 110). Default 1264x640, 210x106 mm: what the working wireless receiver for this unit family announces
+# (the start script of that receiver: width, height and mm values) [V script, unverified on this unit]; the phone renders its UI for this size
+# and the decoder output is placed with video_rect_*. Set the unit's own values here once they are known. 30 fps as the phone
+# chose with the Carlinkit adapter [V]; primaryInputDevice 3 and features 0x0a (knobs + high-fidelity touch) [LIVI] [unverified]
+#main_uuid = 3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01
+#main_width = 1264
+#main_height = 640
+#main_width_mm = 210
+#main_height_mm = 106
+#main_fps = 30
+#main_primary_input = 3
+#main_features = 10
+# alt display (type 111) for the instrument cluster (AID): the defaults are what the wired path of this car declares (patched
+# core.so of the sister project, variant map-square-fps40): 800x480, 240x144 mm, maxFPS 40, the
+# full map URL. The phone draws the map at the scale these give, so keep them equal to the wired path. features [unverified]
+#alt_enable = yes
+#alt_uuid = 3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02
+#alt_url = maps:/car/instrumentcluster/map
+#alt_width = 800
+#alt_height = 480
+#alt_width_mm = 240
+#alt_height_mm = 144
+#alt_fps = 40
+#alt_primary_input = 3
+#alt_features = 2
+# safe area of the alt display (pixels of alt_width x alt_height; the wired path's 240/60/320/340, the middle the dials leave free).
+# /info then carries viewAreas = [{the whole display, safeArea {originXPixels, originYPixels, widthPixels, heightPixels}}] and
+# initialViewArea 0 as LIVI builds them (livi-cp info.rs). alt_safe_w = alt_safe_h = 0: no viewAreas. See feature_view_areas.
+#alt_safe_x = 240
+#alt_safe_y = 60
+#alt_safe_w = 320
+#alt_safe_h = 340
+# periodic keyframe of the alt screen: forceKeyFrame after this many alt frames without an IDR; 0 = off. The wired receiver has
+# the phone send an IDR every 5 frames; no /info or SETUP key for such an interval is known (not in LIVI, not in the factory
+# libairplay strings), so it is done here with forceKeyFrame. keyframe_min_ms still applies: with 5 and the default 1000 ms the
+# phone is asked at most once a second. Off by default: forced IDRs are large (13-76 KB against ~1.4 KB P frames) and the AID
+# path asks for one itself when it needs it.
+#alt_keyframe_frames = 0
+# the same for the main screen (the radio display): forceKeyFrame after this many decoded pictures without an IDR; 0 = off
+# (the main screen asks for an IDR itself after any loss). Tunable in the overlay file, as main_fps and alt_fps.
+#main_keyframe_frames = 0
+
+# ---- media (milestone 2) ----
+# main screen (stream 110): nvss = the unit's libKD + libnvss_video (default on QNX), file = the Annex B stream into video_file
+# (tests, diagnostics), none = data counted only (default elsewhere)
+#video_backend = nvss
+#video_file =
+# library paths; empty = the names and paths unit/nvsstest tries (libKD.so, /mnt/app/armle/usr/lib/libKD.so, ...)
+#video_kd_lib =
+#video_nvss_lib =
+# NvSSVideoOpen layer 59 and output device 0 as the reference implementation [unverified on MU1161]
+#video_layer = 59
+#video_output_device = 0
+# destination rectangle on the main screen; w or h 0 = the stream size at x, y
+#video_rect_x = 0
+#video_rect_y = 0
+#video_rect_w = 0
+#video_rect_h = 0
+# fps for NvSSVideoStreamConfigure and the decode call; 0 = main_fps
+#video_fps = 0
+# switch the display context ourselves (dmdt dc CTX LAYER, dmdt sc 0 CTX; restore at close). Default no: the HMI owns the
+# context and its CarPlay context contains layer 59 (pitfall P7: never two owners)
+#video_dmdt = no
+#video_dmdt_ctx = 95
+#video_dmdt_restore_ctx = 0
+# empty = /mnt/app/eso/bin/apps/dmdt when executable, else /eso/bin/apps/dmdt
+#video_dmdt_path =
+# largest screen record (KB); a decoder that cannot be opened (wired CarPlay holds it) is tried again after this many ms
+#video_max_record_kb = 2048
+#video_busy_retry_ms = 1000
+# forceKeyFrame to the phone at most once per this many ms (main and alt screen each)
+#keyframe_min_ms = 1000
+# alt screen (stream 111) into the AID ring as producer src=wireless; empty paths = the contract's defaults
+# (/ramdisk/most-src, /ramdisk/carplay-alt-ring.bin, /ramdisk/carplay-alt-force-idr.request)
+#cluster_enable = yes
+#cluster_src_dir =
+#cluster_ring_path =
+#cluster_idr_path =
+# while another source owns the ring: retry this often (200 .. 60000)
+#cluster_retake_ms = 1000
+# no cluster frame from the phone for this long (keep-alives only): the ring owner is given back so Android Auto can take the
+# cluster; the next frame takes it again (200 .. 600000)
+#cluster_owner_idle_ms = 30000
+# audio (streams 100, 101, 102): nvaudio = libnvaudio named connections (ABI from the K4525 firmware, to be confirmed on MU1161,
+# audio/src/nvaudio.h), wav = <audio_wav_dir>/audio-<type>-<audioType>.wav (tests), none = counted only.
+# Default none everywhere (review A-K2): the first car run takes video only. To enable sound afterwards: audio_sink = nvaudio
+# (and mic_source = nvaudio for calls and Siri); the threads sleep with a backoff on INACTIVE/errors, give a channel up after 50
+# errors per second, and a close waits at most 500 ms (audio/src/sink_nvaudio.c).
+#audio_sink = none
+#audio_wav_dir =
+# RTP clock of the phone's Opus timestamps (LIVI: 48000); 0 = the stream rate
+#audio_opus_rtp_clock = 48000
+# Audio packets whose RTP sequence number does not advance with the authenticated nonce counter: yes = drop them, no (default) =
+# count them and log at most once per second. Unverified against a real iPhone (IPC.md, check in the car); the anti-replay
+# window on the counter applies either way.
+#audio_strict_seq = no
+# the output latency announced in /info audioLatencies (outputLatencyMicros = this x 1000; 0 = 0 as before)
+#audio_latency_ms = 0
+# jitter buffer target of every audio stream; 0 = the stream's audioLatencyMs from the phone's SETUP (as before)
+#audio_jitter_ms = 0
+# stream 101 (navigation prompts, Siri; adaptive jitter buffer): its start target is at least this many ms instead of the 80 ms the
+# phone asks for (80 gave 6-33 underruns per prompt in the visit 6 drive); range 0..500, 0 = the phone's latency as before.
+# audio_jitter_ms, when set, takes precedence.
+#alt_audio_min_ms = 150
+# stream 102 (music; fixed 1000 ms jitter buffer): rate servo. The play-out clock and the PCM length follow the phone's rate within
+# +-this many ppm so the buffer holds its target instead of draining (the phone sent 0.18 % slow in the visit 6 drive, then refilled
+# in a burst the listener heard); a timestamp jump of under a second is played through without a gap. 0..10000, 0 = off
+#music_servo_max_ppm = 3000
+#nvaudio_lib = /mnt/app/armle/usr/lib/libnvaudio.so
+# connections as the factory CarPlay receiver (libairplay) picks them: 101 -> alert; 100 by audioType: telephony -> telephony,
+# speechRecognition -> speech, the rest -> media; 102 -> media
+#nvaudio_media = MPL5
+#nvaudio_alert = ANN3
+#nvaudio_telephony = TEL2
+#nvaudio_speech = ANN4
+#nvaudio_mic = MIC2
+# how our 16-bit PCM reaches a connection of another format (visit 5: MPL5 is 48 kHz 8 ch 4 B; our own spread + widening
+# played as static noise): lib = the library's converter, also at the same rate (auto); source = the stream's own 16-bit
+# samples described by the metadata; wide = our stereo spread, 32-bit left-justified; wide24 = the same, 24-bit right-justified
+#nvaudio_format = auto
+# V5-1: our own icon on the CarPlay home screen (/info oemIconVisible, oemIconLabel, oemIcons); empty label = none. The PNG comes
+# from oem_icon_file (at most 64 KB, read at each /info); missing or not a PNG = a built-in white 120 x 120 square (placeholder)
+#oem_icon_label =
+#oem_icon_file =
+# microphone uplink (stream 100 with the phone's dataPort, Opus): nvaudio = nvaudio_pcm_read on nvaudio_mic in its own format
+# wav = mic_wav (tests), none (default, see audio_sink)
+#mic_source = none
+#mic_wav =
+# ---- HMI IPC (hmi/DESIGN.md) ----
+#hmi_session_path = /ramdisk/wlcp/hmi/session
+#hmi_request_path = /ramdisk/wlcp/hmi/request
+# the supervisor's hint file (IPC.md "Hint file"): at most 256 bytes of key=value lines, only "hotspot=want" is taken. Read at
+# every session file refresh: with a session the session file gets "hotspot=want"; without one airplayd writes a file that is no
+# session ("v=1" + "hotspot=want") at hmi_session_path, removed when the hint goes away and at exit. Empty = off
+#hmi_hint_path = /ramdisk/wlcp/hmi-hint
+# wake-up datagrams from the HMI package (127.0.0.1 only; 0 = off, the request file is then read every 500 ms)
+#hmi_nudge_port = 57343
+# session file heartbeat (the HMI drops a file older than 15 s)
+#hmi_refresh_ms = 2000
+# after an HMI disconnect the phone's control connections are refused this long (0 = no hold) [unverified: how the phone reacts]
+#hmi_disconnect_hold_s = 30
+# Bluetooth reopen request (bt_reopen_path) this long after a wireless session ended (not after an HMI disconnect), after the phone
+# left the hotspot, and once after the first listen of a run, unless a phone connects first; 0 = only after the cable (as before)
+#bt_reopen_after_session_s = 5
+# the HMI package's audio source port (route B, IPC.md "Audio source"): airplayd tells it which main audio it wants
+# ("WLAUDIO 1 <seq> want media|alert|phone|speech on|off"), the HMI answers "audio granted ..." on ctl_port; 0 = off.
+# It must differ from ctl_port, hmi_nudge_port and listen_port.
+#hmi_audio_port = 57345
+
+# ---- tests only ----
+# also allows cluster_create_ring = yes (create the ring like the bridge would) and the stall below
+#test_hooks = no
+# that media thread (video, cluster, audio) sleeps test_stall_ms once in its first tick: the stuck-thread exit test
+#test_stall_thread =
+#test_stall_ms = 0

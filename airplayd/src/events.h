@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI), GPL-3.0-or-later */
+/* The event channel. The receiver opens a TCP port and returns it as eventPort in the session SETUP reply; the phone connects to
+ * it (iPhone + Carlinkit capture: "phone -> adapter, ephemeral port from the SETUP reply") and from then on the phone is the
+ * HTTP server and we are the client: we send "POST /command RTSP/1.0" with a binary plist body and our own CSeq, the phone
+ * answers "RTSP/1.0 200 OK". Every byte is framed and sealed like the control channel (frame.h) with the Events keys
+ * (pair_derive_events_keys: we read with "Events-Read-Encryption-Key", write with "Events-Write-Encryption-Key").
+ * Commands made before the phone connected wait in a bounded queue. Command shapes from LIVI stack/events.rs and commands.rs. */
+#ifndef AP_EVENTS_H
+#define AP_EVENTS_H
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ap_net.h"
+#include "frame.h"
+
+/* the queue holds one whole iAPSendMessage (an iAP2 packet of up to 65 535 B plus plist and request head) next to the small
+   commands; EV_PEND_RESERVE of it stays free for those (HID, keyframes, modes): iAP2 traffic never crowds them out */
+#define EV_PEND_CAP 98304u
+#define EV_PEND_RESERVE 8192u
+#define EV_OUT_CAP 81920u
+#define EV_IN_CAP 16384u
+#define EV_IAP_MAX 65535u
+/* fairness: iAPSendMessage requests waiting in pend (not yet sealed into out) may hold at most EV_IAP_PEND_MAX bytes, or one
+   request of any size up to the largest packet when none waits: a HID report, keyframe or modes command queued behind them
+   waits for at most that much iAP data, not for the whole queue */
+#define EV_IAP_PEND_MAX 16384u
+#define EV_IAP_RING 128u           /* iAP requests tracked in pend (more = no room) */
+#define EV_CSEQ_MAP 4096u          /* CSeq values remembered as iAPSendMessage or not (for the replies) */
+#define EV_IAP_BAD_LOG_MS 30000u   /* non-200 replies to iAPSendMessage: the first logged, then a summary at most this often */
+
+typedef struct {
+    int lfd, fd;
+    uint16_t port;
+    uint32_t peer_ip;
+    uint8_t shared[32];
+    int keyed;
+    int keyed_once; /* a connection was keyed with this pair-verify secret: no second one (kept across events_open) */
+    frame_dir rd, wr;
+    uint8_t pend[EV_PEND_CAP];
+    size_t plen;
+    uint8_t out[EV_OUT_CAP];
+    size_t olen;
+    uint8_t in[EV_IN_CAP], plain[EV_IN_CAP];
+    size_t ilen, plainlen;
+    unsigned long cseq, last_reply_cseq;
+    uint64_t closed_by_phone_ns; /* when the phone closed the event channel (0 = it did not, or a new connection came since) */
+    uint64_t last_rx_ns; /* last bytes from the phone on the event channel (counts as session activity) */
+    int last_status;
+    unsigned sent, replies, bad_replies, dropped, requests_in, connects, refused;
+    unsigned long iap_sent; /* iAPSendMessage commands queued (part of sent once sealed) */
+    /* iAP requests in pend: stream position (pend_out + plen right after it was queued) where each one ends, and its length */
+    uint64_t pend_out;      /* bytes moved from pend to out since the queue was emptied */
+    uint64_t iap_end[EV_IAP_RING];
+    size_t iap_len[EV_IAP_RING];
+    unsigned iap_head, iap_cnt;
+    size_t iap_pend;        /* bytes of iAP requests in pend */
+    uint8_t iap_cseq[EV_CSEQ_MAP / 8]; /* bit set = that CSeq (mod EV_CSEQ_MAP) was an iAPSendMessage */
+    unsigned long iap_bad, iap_bad_unlogged; /* non-200 replies to iAPSendMessage: all, not yet in a log line */
+    int iap_bad_last;
+    uint64_t iap_bad_log_ns;
+} ap_events;
+
+/* resource / transfer constants of changeModes (LIVI info.rs, video_playback.rs) */
+enum { EV_RES_SCREEN = 1, EV_RES_AUDIO = 2 };
+enum { EV_TAKE = 1, EV_UNTAKE = 2, EV_BORROW = 3, EV_UNBORROW = 4 };
+typedef struct {
+    unsigned resource_id, transfer_type, priority, take_c, borrow_c, unborrow_c;
+} ap_mode_req;
+
+void events_init(ap_events *e);
+/* Listen on port (0 = any free) for the phone at peer_ip; keys from the pair-verify secret. 0 ok. */
+int events_open(ap_events *e, const char *addr, unsigned port, uint32_t peer_ip, const uint8_t shared[32]);
+void events_close(ap_events *e);
+int events_connected(const ap_events *e);
+/* Queue POST /command with this plist body. 0 queued, -1 dropped (queue full). */
+int events_send_plist(ap_events *e, const uint8_t *plist, size_t n);
+int events_force_keyframe(ap_events *e, const char *display_uuid);   /* NULL = no params (the main screen) */
+int events_request_ui(ap_events *e, const char *url);                /* NULL = no url */
+int events_set_night_mode(ap_events *e, int night);
+int events_change_modes(ap_events *e, const ap_mode_req *r, unsigned n);
+int events_hid_report(ap_events *e, uint32_t hid_uid, const uint8_t *report, size_t n); /* hidSendReport (hid.h builds reports) */
+/* requestSiri with params.siriAction: 2 = button down, 3 = button up (LIVI sends 2 then 3 for a click) */
+enum { EV_SIRI_DOWN = 2, EV_SIRI_UP = 3 };
+int events_request_siri(ap_events *e, unsigned action);
+/* iAPSendMessage {type, params: {data: <one iAP2 link packet>}} (iaps.h). Only on a keyed channel. Never waits for the reply of the
+   previous one (the replies are read and discarded by the channel reader). 0 queued, 1 no room now (nothing queued: try again once
+   the channel drained), -1 not possible (channel not connected, packet too large, plist error). Not logged per packet. */
+int events_iap_send(ap_events *e, const uint8_t *pkt, size_t n);
+/* Log the non-200 replies to iAPSendMessage not logged yet (one summary line; nothing when there are none). The iAP2 session link
+   calls it when it closes; the channel itself does it at most every EV_IAP_BAD_LOG_MS. */
+void events_iap_report(ap_events *e, uint64_t now);
+void events_add_poll(ap_events *e, ap_pollset *ps);
+#endif

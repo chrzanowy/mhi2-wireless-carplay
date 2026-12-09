@@ -1,0 +1,30 @@
+# cluster.conf.example: test daemon of the wireless CarPlay cluster producer (src/cluster_main.c, binary wlcp-cluster).
+# key = value, a line starting with '#' is a comment; surround a value with double quotes to keep blanks.
+# The phone connects here for the alt-screen stream (SETUP stream type 111); the receiver must tell the phone this port.
+# A new connection replaces the current one (the phone's reconnect after a Wi-Fi drop must not wait for the idle timeout).
+listen = 0.0.0.0:7111
+# per-stream key (64 hex digits) = pair_derive_datastream_keys(verify secret, streamConnectionID).read_key; TEST USE ONLY,
+# on the unit the receiver hands the key over. Never logged.
+stream_key = 0000000000000000000000000000000000000000000000000000000000000000
+log_path = /ramdisk/wlcp/cluster.log
+log_cap_kb = 64
+log_level = 2
+# the log is not opened with less free space than this in its directory
+log_floor_kb = 1024
+pid_path = /ramdisk/wlcp/cluster.pid
+# contract paths (defaults = the unit paths of pmcp-most)
+most_src_dir = /ramdisk/most-src
+ring_path = /ramdisk/carplay-alt-ring.bin
+idr_path = /ramdisk/carplay-alt-force-idr.request
+# create_ring = yes is for host tests only: on the unit the bridge creates the ring
+create_ring = no
+# no bytes for this long ends the connection (reason phone-gone); 0 = never
+idle_timeout_ms = 10000
+# while another source owns the ring (or it is missing): retry this often (at least 200)
+retake_ms = 1000
+# no frame from the phone for this long (keep-alives only): session stop reason=idle and the owner is given back, so Android
+# Auto can take the cluster; the next frame takes it again (200 .. 600000)
+owner_idle_ms = 5000
+# at most one keyframe request per this many ms
+keyframe_min_ms = 1000
+stats_interval_s = 10

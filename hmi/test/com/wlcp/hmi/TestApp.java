@@ -1,0 +1,645 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later. Host test, never installed on the unit. */
+package com.wlcp.hmi;
+
+import com.pmcp.ui.ext.ChoiceListener;
+import com.pmcp.ui.ext.Entry;
+import com.pmcp.ui.ext.MenuHost;
+import com.pmcp.ui.ext.Page;
+import com.pmcp.ui.ext.Row;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarFile;
+
+/**
+ * Host tests of the settings app (hmi/APP-DESIGN.md phase B): the settings parser on the shared fixtures, the write rule,
+ * the status, phones and reset files, AppModel by table, SettingsEntry + AppRuntime against a fake pmcp-ui host that
+ * follows CP's API 1 semantics, and loading SettingsEntry without the rest of wl.
+ * Usage: TestApp <test/fixtures/settings> <wl jar> <ext classes dir> (class path: tests, wl jar, stock jar, ext classes).
+ */
+public final class TestApp {
+    static int checks;
+
+    static void check(boolean ok, String what) {
+        checks++;
+        if (!ok) throw new AssertionError("FAIL " + what);
+    }
+
+    static File tmp;
+
+    static File dir(String name) throws Exception {
+        File d = new File(tmp, name);
+        d.mkdirs();
+        return d;
+    }
+
+    static void put(File d, String name, String text) throws Exception {
+        File f = new File(d, name);
+        f.getParentFile().mkdirs();
+        Files.write(f.toPath(), text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String get(File d, String name) throws Exception {
+        return new String(Files.readAllBytes(new File(d, name).toPath()), StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] a) throws Exception {
+        tmp = Files.createTempDirectory("wlapp").toFile();
+        fixtures(new File(a[0]));
+        settingsWrite();
+        statusAndFiles();
+        model();
+        phonesView();
+        entryFlow();
+        failures();
+        classLoad(new File(a[1]), new File(a[2]));
+        System.out.println("TestApp OK " + checks + " checks");
+    }
+
+    // ---- the settings parser against the files shared with wlcpd and the guard
+    static void fixtures(File dir) throws Exception {
+        int n = 0;
+        for (String line : Files.readAllLines(new File(dir, "expect").toPath())) {
+            if (line.startsWith("#") || line.trim().isEmpty()) continue;
+            String[] f = line.trim().split("\\s+");
+            byte[] b = Files.readAllBytes(new File(dir, f[0]).toPath());
+            SettingsFile s = SettingsFile.parse(b);
+            if (f[1].equals("bad")) {
+                check(!s.ok && s.wireless && s.autoConnect == -1 && !s.phonesDefault && s.hotspotStart, f[0] + " bad");
+            } else {
+                check(s.ok, f[0] + " ok");
+                check(s.seq == Long.parseLong(f[2]), f[0] + " seq");
+                check(s.wireless == f[3].equals("on"), f[0] + " wireless");
+                check(s.autoConnect == (f[4].equals("-") ? -1 : f[4].equals("on") ? 1 : 0), f[0] + " auto_connect");
+                check(s.hotspotStart == f[5].equals("on"), f[0] + " hotspot_start");
+                check(s.phonesDefault == f[6].equals("default"), f[0] + " phones");
+            }
+            n++;
+        }
+        check(n >= 27, "all fixtures read");
+        SettingsFile none = SettingsFile.parse(null);
+        check(none.ok && !none.present && none.wireless, "no file = defaults, not damaged");
+    }
+
+    static void settingsWrite() throws Exception {
+        File d = dir("write");
+        long now = System.currentTimeMillis();
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_WIRELESS, 0, now), "first write");
+        check(get(d, "settings").equals("v=1\nseq=1\nwireless=off\nphones=all\nhotspot_start=on\n"), "first file: no auto_connect key");
+        check(!new File(d, "settings.lock").exists() && !new File(d, "settings.new").exists(), "lock and .new gone");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_AUTO, 1, now), "second write");
+        SettingsFile s = SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath()));
+        check(s.ok && s.seq == 2 && !s.wireless && s.autoConnect == 1, "seq + 1, earlier key kept");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_PHONES, 1, now)
+                && SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath())).phonesDefault, "phones=default");
+        // a fresh lock of another writer: not saved, file unchanged
+        String before = get(d, "settings");
+        put(d, "settings.lock", "");
+        check(!SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, System.currentTimeMillis()), "fresh lock: refused");
+        check(get(d, "settings").equals(before), "fresh lock: file unchanged");
+        // the same lock 6 s later is stale
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, System.currentTimeMillis() + 6000), "stale lock taken");
+        check(!new File(d, "settings.lock").exists(), "stale lock removed after the write");
+        // a damaged file is replaced by defaults + the change
+        put(d, "settings", "v=1\nwireless=maybe\n");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, now), "write over a damaged file");
+        check(get(d, "settings").equals("v=1\nseq=1\nwireless=on\nphones=all\nhotspot_start=off\n"), "damaged: defaults + change");
+        SettingsFile m = SettingsFile.parse(null);
+        check(m.value(SettingsFile.K_AUTO, true) == 1 && m.value(SettingsFile.K_AUTO, false) == 0, "no key: the marker decides");
+    }
+
+    static void statusAndFiles() throws Exception {
+        StatusFile st = StatusFile.parse(("v=1\nwriter=wlcpd\nhb=12\nver=wlcpd 2026-11-22 app-1\nstate=connected\n"
+                + "name=Jan%27s%20iPhone\napplied=3\nerr=E_PHONE_GONE\nerr_ts_ms=1000\nnow_ms=2000\n").getBytes());
+        check(st.present && !st.bad && st.hb == 12 && st.state.equals("connected") && "Jan's iPhone".equals(st.name), "status parsed");
+        check(st.errRecent(), "error 1 s old: recent");
+        st.nowMs = 1000 + 300000;
+        check(!st.errRecent(), "error 5 min old: not shown");
+        check(StatusFile.parse("v=1\nhb=1\nstate=flying\n".getBytes()).bad, "unknown state: bad");
+        check(!StatusFile.parse(null).present, "no file");
+        check(StatusFile.parse("x".getBytes()).bad, "garbage: bad");
+        File r = dir("reset");
+        check(ResetPort.request(r.getPath(), 42), "reset request written");
+        check(get(r, "reset.request").equals("v=1\nseq=42\nfrom=hmi\n"), "reset request content");
+        check(ResetPort.resultSeq("v=1\nseq=42\nresult=ok\n".getBytes()) == 42, "reset result seq");
+        check(ResetPort.resultSeq(null) == -1, "no reset result");
+        String id = "0123456789abcdef0123456789abcdef01234567";
+        String key = "a".repeat(64);
+        String[] peers = PhonesFile.peers((id + " " + key + "\nbad line\n" + "ABCD " + key + "\r\n").getBytes());
+        check(peers.length == 2 && peers[0].equals(id) && peers[1].equals("abcd"), "peers: two valid lines, lower case");
+        check(PhonesFile.peers(null).length == 0 && PhonesFile.peers(KvFile.IO_ERROR) == null, "peers: none / unknown");
+        String tr = "v=1\nhmi=77\nseq=1\ncomplete=1\ndefault=-\nn=2\nt0=02:00:00:00:10:e3\nt1=00:11:22:33:44:55\n";
+        String[] t = PhonesFile.trusted(tr.getBytes(), 77);
+        check(t != null && t.length == 2 && t[0].equals("02:00:00:00:10:E3"), "bt-trusted confirmed");
+        check(PhonesFile.trusted(tr.getBytes(), 78) == null, "bt-trusted of another HMI start: unknown");
+        check(PhonesFile.trusted(tr.getBytes(), 0) != null, "wl start unknown: any complete list");
+        check(PhonesFile.trusted(tr.replace("complete=1\n", "").getBytes(), 77) == null, "not complete: unknown");
+        check(PhonesFile.listed(t, "E3:10:00:00:00:02"), "either byte order");
+        check(KvFile.bt("0200000010e3").equals("02:00:00:00:10:E3") && KvFile.bt("02:00-00:00:10:e3") == null, "bt normalise");
+    }
+
+    static AppModel.Snapshot snap(String state, String name) {
+        AppModel.Snapshot s = new AppModel.Snapshot();
+        if (state != null) {
+            s.status = StatusFile.parse(("v=1\nhb=1\nstate=" + state + "\nname=" + (name == null ? "-" : name) + "\n").getBytes());
+        }
+        return s;
+    }
+
+    static List<String> texts(AppModel.RowSpec[] r) {
+        List<String> l = new ArrayList<>();
+        for (AppModel.RowSpec x : r) l.add(x.label + "=" + x.value);
+        return l;
+    }
+
+    // ---- AppModel by table: every state x view
+    static void model() {
+        AppModel.Ui ui = new AppModel.Ui();
+        long now = 1000000;
+        String[][] states = {
+            {null, null, "Off", "Off - Wireless CarPlay is not running."},
+            {"off", null, "Off", "Off"},
+            {"waiting", null, "Waiting for phone", "Waiting for phone"},
+            {"connecting", "iPhone", "Connecting: iPhone", "Connecting: iPhone"},
+            {"connecting", null, "Connecting", "Connecting"},
+            {"connected", "iPhone", "Connected: iPhone", "Connected: iPhone"},
+            {"cable", null, "iPhone on cable - wireless paused", "iPhone on cable - wireless paused"}};
+        for (String[] c : states) {
+            AppModel.Snapshot s = snap(c[0], c[1]);
+            check(AppModel.entryValue(s).equals(c[2]), "entry " + c[2]);
+            ui.view = AppModel.VIEW_MAIN;
+            AppModel.RowSpec[] m = AppModel.rows(s, ui, now);
+            check(m.length == 6 && m[0].value.equals(c[3]), "main status row " + c[3] + " got " + m[0].value);
+            check(m[1].label.equals("Wireless CarPlay") && m[1].kind == AppModel.CHOICE && m[1].value.equals("On"), "wireless On");
+            check(m[2].label.equals("Connect automatically") && m[2].value.equals("Off"), "auto: no key, no marker = Off");
+            check(m[3].value.equals("All phones") && m[4].value.equals("On"), "phones, hotspot defaults");
+            check(m[5].label.equals("Paired phones") && m[5].value.equals("CarPlay 0, Bluetooth ?"), "paired row");
+            ui.view = AppModel.VIEW_STATUS;
+            AppModel.RowSpec[] st = AppModel.rows(s, ui, now);
+            check(texts(st).get(0).equals("State=" + c[2]), "status view state " + c[2]);
+            check(st.length == 6 && st[5].kind == AppModel.BUTTON && st[5].label.equals("Restart wireless CarPlay"), "restart row");
+            check(st[4].kind == AppModel.TEXT && st[4].label.equals("Licence") && st[4].value.equals("GPL-3.0-or-later. Based on LIVI by Lasse Heitgres (github.com/f-io/LIVI)"), "licence row (LIVI 7(b) notice)");
+            check(st[1].value.equals(c[1] == null ? "-" : c[1]), "phone row");
+            ui.view = AppModel.VIEW_PHONES;
+            check(texts(AppModel.rows(s, ui, now)).equals(List.of("No phones known yet=")), "phones view empty");
+        }
+        ui.view = AppModel.VIEW_MAIN;
+        // errors and app reasons
+        AppModel.Snapshot e = snap("waiting", null);
+        e.status.err = "E_NO_HOTSPOT";
+        check(AppModel.rows(e, ui, now)[0].value.equals("Waiting for phone - Car Wi-Fi hotspot is off."), "error after state");
+        e.stale = true;
+        check(AppModel.reason(e, ui, now).equals("Status not updated (service stopped?)."), "stale wins");
+        AppModel.Snapshot d = snap("waiting", null);
+        d.settings = SettingsFile.parse("v=1\nwireless=maybe\n".getBytes());
+        check(AppModel.reason(d, ui, now).equals("Settings file damaged - defaults used."), "damaged settings");
+        AppModel.Snapshot p = snap("waiting", null);
+        p.status.err = "E_POLICY";
+        p.status.name = "Anna";
+        check(AppModel.reason(p, ui, now).equals("Anna is not the default phone."), "policy text with name");
+        // pending vs applied
+        AppModel.Snapshot s = snap("waiting", null);
+        s.btClientOn = true;
+        check(AppModel.rows(s, ui, now)[2].value.equals("On"), "auto: marker = On");
+        ui.pending[SettingsFile.K_WIRELESS] = 0;
+        ui.pendingId[SettingsFile.K_WIRELESS] = 5;
+        check(AppModel.rows(s, ui, now)[1].value.equals("Off") && AppModel.rows(s, ui, now)[1].selected == 1, "pending shown");
+        s.writeDone = 4;
+        AppModel.reconcile(s, ui, now);
+        check(ui.pending[SettingsFile.K_WIRELESS] == 0, "older write done: still pending");
+        s.writeDone = 5;
+        s.writeFailed[SettingsFile.K_WIRELESS] = 5;
+        AppModel.reconcile(s, ui, now);
+        check(ui.pending[SettingsFile.K_WIRELESS] == -1 && AppModel.rows(s, ui, now)[1].value.equals("On"), "failed: old value");
+        check(AppModel.rows(s, ui, now)[0].value.equals("Waiting for phone - Settings could not be saved."), "save failed shown");
+        check(AppModel.reason(s, ui, now + 61000) == null, "save failed gone after a minute");
+        ui.saveFailedAt = -1;
+        // restart
+        ui.restartSeq = 9;
+        ui.restartAt = now;
+        check(AppModel.reason(s, ui, now + 1000).equals("Restarting..."), "restarting");
+        check(AppModel.reason(s, ui, now + 31000).equals("No answer from the service."), "no answer after 30 s");
+        s.resetDone = 9;
+        AppModel.reconcile(s, ui, now);
+        check(ui.restartSeq == 0 && AppModel.reason(s, ui, now) == null, "answer ends the restart");
+        check(AppModel.valueOf(SettingsFile.K_PHONES, 1) == 1 && AppModel.valueOf(SettingsFile.K_WIRELESS, 1) == 0
+                && AppModel.index(SettingsFile.K_HOTSPOT, 1) == 0, "choice index mapping");
+    }
+
+    static void phonesView() {
+        AppModel.Ui ui = new AppModel.Ui();
+        ui.view = AppModel.VIEW_PHONES;
+        String key = "a".repeat(64);
+        AppModel.Snapshot s = snap("connected", "My%20iPhone");
+        s.phones = PhonesFile.parse(("v=1\nn=3\np0.bt=00:11:22:33:44:55\np0.peer=aa\np0.miss=1\n"
+                + "p1.bt=66:77:88:99:AA:BB\np1.peer=-\np1.del=1\n"
+                + "p2.bt=02:00:00:00:10:E3\np2.peer=bb\np2.name=My%20iPhone\n").getBytes());
+        s.peers = PhonesFile.peers(("aa " + key + "\nbb " + key + "\ncc " + key + "\n").getBytes());
+        s.trusted = new String[] {"02:00:00:00:10:E3", "55:44:33:22:11:00"};
+        List<String> t = texts(AppModel.rows(s, ui, 0));
+        check(t.equals(List.of("My iPhone=CP yes  BT yes  connected", "Phone ..:BB=CP no  BT no  forget now",
+                "Phone ..:55=CP yes  BT yes  forget 1/3", "Other CarPlay pairings: 1=")), "phones view rows " + t);
+        ui.view = AppModel.VIEW_MAIN;
+        check(AppModel.rows(s, ui, 0)[5].value.equals("CarPlay 3, Bluetooth 2"), "paired counts");
+        // more than 6 rows: 5 and "+K more"
+        StringBuilder b = new StringBuilder("v=1\nn=8\n");
+        for (int i = 0; i < 8; i++) b.append("p").append(i).append(".bt=00:00:00:00:00:0").append(i).append("\n");
+        s.phones = PhonesFile.parse(b.toString().getBytes());
+        ui.view = AppModel.VIEW_PHONES;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 6 && t.get(0).startsWith("Phone ..:07=") && t.get(5).equals("+6 more (see GEM status)="),
+                "6-row limit " + t);
+        s.phones = new PhonesFile();
+        check(texts(AppModel.rows(s, ui, 0)).equals(List.of("Phone ..:E3=CP no  BT yes", "Phone ..:00=CP no  BT yes",
+                "Other CarPlay pairings: 3=")), "pairings without phones entries " + texts(AppModel.rows(s, ui, 0)));
+        // car 2026-12-04: iPhone known to wlcpd, an Android paired by Bluetooth only: both rows
+        s.phones = PhonesFile.parse("v=1\nn=1\np0.bt=02:00:00:00:10:E3\np0.peer=bb\np0.name=My%20iPhone\n".getBytes());
+        s.peers = PhonesFile.peers(("bb " + key + "\n").getBytes());
+        s.trusted = new String[] {"02:00:00:00:20:56", "02:00:00:00:10:E3"};
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.equals(List.of("My iPhone=CP yes  BT yes  connected", "Phone ..:56=CP no  BT yes")), "bluetooth-only phone row " + t);
+        s.trusted = null;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.equals(List.of("My iPhone=CP yes  BT ?  connected")), "trusted unknown: no extra rows " + t);
+        s.trusted = new String[] {"02:00:00:00:10:E3", "55:44:33:22:11:00"};
+        s.peers = null;
+        ui.view = AppModel.VIEW_MAIN;
+        check(AppModel.rows(s, ui, 0)[5].value.equals("CarPlay ?, Bluetooth 2"), "peers unreadable: ?");
+    }
+
+    // ---- a fake pmcp-ui host with CP's API 1 semantics; widgets may only be touched inside a callback on the HMI thread
+    static final class FakeHost implements MenuHost {
+        boolean inCallback;
+        Thread hmi = Thread.currentThread();
+        int entries, pagesOpened, closes;
+        String entryLabel;
+        Runnable entryOpen;
+        FakePage page;
+        boolean noPage;
+        RuntimeException throwOnAddRow;
+        final List<String> log = new ArrayList<>();
+
+        void widget() {
+            check(inCallback && Thread.currentThread() == hmi, "widget touched outside a callback");
+        }
+
+        void cb(Runnable r) {
+            inCallback = true;
+            try {
+                r.run();
+            } finally {
+                inCallback = false;
+            }
+        }
+
+        public Entry addEntry(String label, String value, Runnable onOpen) {
+            widget();
+            if (entries++ > 0) return null;
+            entryLabel = label;
+            entryOpen = onOpen;
+            return new Entry() {
+                public void setValue(String v) {
+                    widget();
+                }
+
+                public void setEnabled(boolean on) {
+                    widget();
+                }
+            };
+        }
+
+        public Page openPage(String title) {
+            widget();
+            if (noPage) return null;
+            pagesOpened++;
+            if (page == null || !page.open) page = new FakePage(this);
+            page.title = title;
+            page.rows.clear();
+            page.back = null;
+            page.note = null;
+            return page;
+        }
+
+        public boolean canPost() {
+            return false;
+        }
+
+        public void post(Runnable r) {
+        }
+
+        public void log(String line) {
+            log.add(line);
+        }
+    }
+
+    static final class FakeRow implements Row {
+        final FakeHost h;
+        String label, value;
+        Runnable press;
+        int kind;
+
+        FakeRow(FakeHost h) {
+            this.h = h;
+        }
+
+        public void setLabel(String s) {
+            h.widget();
+            label = s;
+        }
+
+        public void setValue(String s) {
+            h.widget();
+            value = s;
+        }
+
+        public void setEnabled(boolean on) {
+            h.widget();
+        }
+    }
+
+    static final class FakePage implements Page {
+        final FakeHost h;
+        String title, note;
+        boolean open = true;
+        final List<FakeRow> rows = new ArrayList<>();
+        Runnable back, ok;
+        ChoiceListener choice;
+        String[] items;
+        int selected = -2;
+
+        FakePage(FakeHost h) {
+            this.h = h;
+        }
+
+        public Row addRow(int kind, String label, String value, Runnable onPress) {
+            h.widget();
+            if (h.throwOnAddRow != null) throw h.throwOnAddRow;
+            if (rows.size() >= MAX_ROWS) return null;
+            FakeRow r = new FakeRow(h);
+            r.kind = kind;
+            r.label = label;
+            r.value = value;
+            r.press = onPress;
+            rows.add(r);
+            return r;
+        }
+
+        public void setChoices(Row r, String[] its, int sel, ChoiceListener l) {
+            h.widget();
+            check(rows.contains(r), "setChoices on a row of this page");
+            items = its;
+            selected = sel;
+            choice = l;
+        }
+
+        public void confirm(String text, String okText, String cancel, Runnable onOk) {
+            h.widget();
+            note = text;
+            ok = onOk;
+        }
+
+        public void onBack(Runnable r) {
+            h.widget();
+            back = r;
+        }
+
+        public void close() {
+            h.widget();
+            open = false;
+            h.closes++;
+        }
+
+        public boolean isOpen() {
+            return open;
+        }
+
+        // the driver's actions (the host calls our callbacks like pmcp-ui does)
+        void tap(int i) {
+            h.cb(rows.get(i).press);
+        }
+
+        void pick(int i) {
+            ChoiceListener l = choice;
+            choice = null;
+            h.cb(() -> l.chosen(i));
+        }
+
+        void okay() {
+            Runnable r = ok;
+            ok = null;
+            h.cb(r);
+        }
+
+        void goBack() {
+            if (back == null) {
+                close();
+                return;
+            }
+            h.cb(back);
+        }
+
+        List<String> texts() {
+            List<String> l = new ArrayList<>();
+            for (FakeRow r : rows) l.add(r.label + "=" + r.value);
+            return l;
+        }
+    }
+
+    static File[] appDirs(String name) throws Exception {
+        File p = dir(name + "/persist");
+        File r = dir(name + "/ram");
+        AppRuntime.persistDir = p.getPath();
+        AppRuntime.ramDir = r.getPath();
+        AppRuntime.logPath = new File(dir(name + "/logs"), "hmi.log").getPath();
+        AppRuntime.logOkPath = null;
+        AppRuntime.resetForTests();
+        return new File[] {p, r};
+    }
+
+    static AppRuntime runtime(SettingsEntry e) throws Exception {
+        java.lang.reflect.Field v = SettingsEntry.class.getDeclaredField("view");
+        v.setAccessible(true);
+        java.lang.reflect.Field f = AppView.class.getDeclaredField("rt");
+        f.setAccessible(true);
+        return (AppRuntime) f.get(v.get(e));
+    }
+
+    static void waitFor(java.util.function.BooleanSupplier c, String what) throws Exception {
+        for (int i = 0; i < 300 && !c.getAsBoolean(); i++) Thread.sleep(10);
+        check(c.getAsBoolean(), what);
+    }
+
+    static void entryFlow() throws Exception {
+        File[] d = appDirs("flow");
+        put(d[1], "status", "v=1\nwriter=wlcpd\nhb=1\nver=wlcpd x\nstate=connected\nname=iPhone\napplied=0\nerr=-\n");
+        FakeHost h = new FakeHost();
+        SettingsEntry e = new SettingsEntry();
+        check(e.apiVersion() == MenuHost.API && e.id().equals("wlcp"), "api and id");
+        h.cb(() -> e.attach(h));
+        check(h.entries == 1 && h.entryLabel.equals("Wireless CarPlay"), "entry added");
+        AppRuntime rt = runtime(e);
+        waitFor(() -> rt.snapshot().status.present, "worker read the status");
+        check(AppRuntime.liveWorkers() == 1, "one worker");
+        // deinit -> init without setup: attach again, still one worker, the host refuses a second entry (null handled)
+        h.cb(e::detach);
+        h.cb(() -> e.attach(h));
+        AppRuntime rt2 = runtime(e);
+        check(rt2 != rt && rt2.generation() > rt.generation(), "new generation");
+        waitFor(() -> AppRuntime.liveWorkers() == 1 && rt2.snapshot().status.present, "still one worker after re-attach");
+        h.entries = 0;
+        h.cb(e::detach);
+        h.cb(() -> e.attach(h));
+        AppRuntime rt3 = runtime(e);
+        waitFor(() -> rt3.snapshot().status.present, "third worker read");
+        // open the page
+        h.cb(h.entryOpen);
+        FakePage p = h.page;
+        check(p.title.equals("Wireless CarPlay") && p.rows.size() == 6, "main page 6 rows");
+        check(p.rows.get(0).value.equals("Connected: iPhone"), "status row");
+        // Status view replaces the content, back returns
+        p.tap(0);
+        check(h.page == p && p.title.equals("Wireless CarPlay status") && p.rows.size() == 6, "status view");
+        check(p.texts().get(3).startsWith("Version=wl ") && p.texts().get(3).endsWith(" / wlcpd x"), "version row");
+        p.goBack();
+        check(p.title.equals("Wireless CarPlay") && p.rows.size() == 6 && p.open, "back to main");
+        // phones view
+        p.tap(5);
+        check(p.title.equals("Paired phones") && p.texts().equals(List.of("No phones known yet=")), "phones view");
+        p.goBack();
+        // choice: Off while connected asks first
+        p.tap(1);
+        check(p.items != null && p.items.length == 2 && p.selected == 0, "drop-down opened from onPress");
+        p.pick(1);
+        check(p.note.equals("This ends the running CarPlay.") && p.ok != null, "confirm before ending the session");
+        check(p.rows.size() <= 4 && p.texts().get(0).equals("This ends the running CarPlay.="), "question on a page of <= 4 rows");
+        check(!new File(d[0], "settings").exists(), "nothing written before OK");
+        p.okay();
+        check(p.rows.get(1).value.equals("Off"), "pending value shown at once");
+        waitFor(() -> new File(d[0], "settings").exists(), "settings written by the worker");
+        check(SettingsFile.parse(Files.readAllBytes(new File(d[0], "settings").toPath())).wireless == false, "wireless=off saved");
+        waitFor(() -> rt3.snapshot().writeDone == 1, "write done in the snapshot");
+        h.cb(e::refresh);
+        check(p.rows.get(1).value.equals("Off"), "applied value after refresh");
+        // the phones setting without a question
+        p.tap(3);
+        p.pick(1);
+        check(p.note == null && p.rows.get(3).value.equals("Default phone only"), "phones choice pending");
+        waitFor(() -> rt3.snapshot().writeDone == 2, "second write");
+        // a tap outside the popup: no call, nothing changes
+        p.tap(4);
+        p.choice = null;
+        // restart
+        p.tap(0);
+        p.tap(5);
+        check(p.note.equals("Restart wireless CarPlay? A running CarPlay ends.") && p.rows.size() == 2, "restart question");
+        p.ok = null;          // the popup closed by Cancel (no call); the Cancel row returns
+        p.tap(1);
+        check(p.title.equals("Wireless CarPlay status") && p.rows.size() == 6 && p.note == null, "cancel row returns");
+        check(!new File(d[1], "reset.request").exists(), "cancel: no request");
+        p.tap(5);
+        p.goBack();
+        check(p.title.equals("Wireless CarPlay status"), "back from the question returns");
+        p.tap(5);
+        p.okay();
+        check(p.texts().get(2).equals("Reason=Restarting..."), "restarting shown");
+        waitFor(() -> new File(d[1], "reset.request").exists(), "reset.request written");
+        String req = get(d[1], "reset.request");
+        String seq = req.substring(req.indexOf("seq=") + 4, req.indexOf("\nfrom"));
+        put(d[1], "reset.result", "v=1\nseq=" + seq + "\nresult=ok\n");
+        put(d[1], "status", "v=1\nwriter=wlcpd\nhb=2\nver=wlcpd x\nstate=connected\nname=iPhone\napplied=2\nerr=-\n");
+        waitFor(() -> rt3.snapshot().resetDone == Long.parseLong(seq) && rt3.snapshot().status.hb == 2, "reset.result read");
+        h.cb(e::refresh);
+        check(p.texts().get(2).equals("Reason=-"), "restart answered");
+        p.goBack();
+        p.goBack();
+        check(!p.open && h.closes == 1, "back on main closes the page");
+        // no page can be shown: handled
+        h.noPage = true;
+        h.cb(h.entryOpen);
+        check(AppRuntime.liveWorkers() == 1 && !AppRuntime.isOff(), "null page: still on");
+        h.noPage = false;
+        // the log
+        waitFor(() -> new File(AppRuntime.logPath).exists(), "hmi.log written");
+        check(get(new File(AppRuntime.logPath).getParentFile(), "hmi.log").contains(" | app setting 0=0 saved"), "log line");
+        h.cb(e::detach);
+        waitFor(() -> AppRuntime.liveWorkers() == 0, "detach stops the worker");
+    }
+
+    static void failures() throws Exception {
+        // HMI_APP_DISABLED: no entry
+        File[] d = appDirs("killed");
+        put(d[0], "HMI_APP_DISABLED", "");
+        FakeHost h = new FakeHost();
+        SettingsEntry e = new SettingsEntry();
+        h.cb(() -> e.attach(h));
+        check(h.entries == 0 && AppRuntime.liveWorkers() == 0, "HMI_APP_DISABLED: no entry, no worker");
+        // a Throwable from the host: off for this HMI start, nothing touched again
+        d = appDirs("throw");
+        FakeHost h2 = new FakeHost();
+        SettingsEntry e2 = new SettingsEntry();
+        h2.cb(() -> e2.attach(h2));
+        h2.throwOnAddRow = new IllegalStateException("boom");
+        h2.cb(h2.entryOpen);
+        check(AppRuntime.isOff() && h2.log.size() == 1 && h2.log.get(0).startsWith("app off: "), "Throwable: off, logged");
+        waitFor(() -> AppRuntime.liveWorkers() == 0, "Throwable: worker stopped");
+        h2.throwOnAddRow = null;
+        int opened = h2.pagesOpened;
+        h2.cb(h2.entryOpen);
+        h2.cb(e2::refresh);
+        check(h2.pagesOpened == opened, "off: no widget touched any more");
+        h2.entries = 0;
+        h2.cb(() -> e2.attach(h2));
+        check(h2.entries == 0, "off: no entry until the next HMI start");
+        AppRuntime.resetForTests();
+    }
+
+    // ---- SettingsEntry loads and fails closed without the rest of wl
+    static void classLoad(File jar, File ext) throws Exception {
+        File only = dir("classload");
+        try (JarFile j = new JarFile(jar)) {
+            for (Enumeration<JarEntry> en = j.entries(); en.hasMoreElements();) {
+                JarEntry x = en.nextElement();
+                if (!x.getName().startsWith("com/wlcp/hmi/SettingsEntry")) continue;
+                File f = new File(only, x.getName());
+                f.getParentFile().mkdirs();
+                try (InputStream in = j.getInputStream(x); FileOutputStream out = new FileOutputStream(f)) {
+                    in.transferTo(out);
+                }
+            }
+        }
+        check(new File(only, "com/wlcp/hmi/SettingsEntry.class").exists(), "SettingsEntry in the JAR");
+        try (URLClassLoader cl = new URLClassLoader(new URL[] {only.toURI().toURL(), ext.toURI().toURL()},
+                ClassLoader.getPlatformClassLoader())) {
+            Class<?> c = Class.forName("com.wlcp.hmi.SettingsEntry", true, cl);
+            Object o = c.getDeclaredConstructor().newInstance();
+            Class<?> me = cl.loadClass("com.pmcp.ui.ext.MenuExtension");
+            check(me.isInstance(o), "a MenuExtension");
+            check(((Integer) me.getMethod("apiVersion").invoke(o)) == 1, "apiVersion without wl internals");
+            check("wlcp".equals(me.getMethod("id").invoke(o)), "id without wl internals");
+            Class<?> hostType = cl.loadClass("com.pmcp.ui.ext.MenuHost");
+            final List<String> calls = new ArrayList<>();
+            Object host = Proxy.newProxyInstance(cl, new Class<?>[] {hostType}, new InvocationHandler() {
+                public Object invoke(Object proxy, Method m, Object[] args) {
+                    calls.add(m.getName() + (args != null && args.length > 0 ? ":" + args[0] : ""));
+                    return m.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                }
+            });
+            me.getMethod("attach", hostType).invoke(o, host);
+            me.getMethod("refresh").invoke(o);
+            me.getMethod("detach").invoke(o);
+            check(calls.size() == 1 && calls.get(0).startsWith("log:app off: java.lang.ClassNotFoundException: com.wlcp.hmi.AppView"),
+                    "wl internals missing: no entry, one log line, no exception " + calls);
+        }
+    }
+}

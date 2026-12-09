@@ -1,0 +1,29 @@
+# settings fixtures shared by the C parser (wlcpd/tests/test_app.c) and the guard's (test/test_wlcp.sh):
+# NAME bad | NAME ok SEQ WIRELESS AUTO_CONNECT(-=no key) HOTSPOT_START PHONES
+bad-case bad
+bad-cr-first bad
+bad-cr-later bad
+bad-ctl bad
+bad-empty bad
+bad-emptykey bad
+bad-first-blank bad
+bad-first-not-v bad
+bad-noeq bad
+bad-oversize bad
+bad-phones bad
+bad-second-v bad
+bad-seq bad
+bad-seq-long bad
+bad-tab-unknown bad
+bad-tab-value bad
+bad-trailing-space bad
+bad-v1-space bad
+bad-v2 bad
+bad-value bad
+ok-blank-lines ok 2 on - on default
+ok-defaults ok 0 on - on all
+ok-exact-1024 ok 0 off - on all
+ok-full ok 5 off off off default
+ok-no-final-lf ok 0 off - on all
+ok-spaced-key ok 0 on - on all
+ok-unknown-key ok 7 on on on all

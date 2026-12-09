@@ -1,0 +1,53 @@
+# audio_relay.conf.example: test daemon of the audio relay (src/audio_relay_main.c). key = value, a line starting with '#' is a comment (no comments after a value);
+# surround a value with double quotes to keep blanks. Keys are read from files (64 hex digits) and never logged; addresses are
+# logged with the last octet only.
+log_path = /ramdisk/wlcp/audio_relay.log
+log_cap_kb = 64
+log_level = 2
+pid_path = /ramdisk/wlcp/audio_relay.pid
+stats_interval_s = 10
+
+# ---- up to four streams: stream0. .. stream3.
+# media (SETUP type 102): AAC-LC 48 kHz stereo, 1024 frames per packet, 1000 ms fixed latency
+stream0.type = 102
+stream0.listen = 127.0.0.1:7070
+stream0.key_file = /ramdisk/wlcp/key-102.hex
+stream0.codec = aac
+stream0.rate = 48000
+stream0.channels = 2
+stream0.asc = 11 90
+# AAC decoder: auto | faad2 | nvmedia (nvmedia is a stub for now; auto falls back to faad2)
+#stream0.aac_decoder = auto
+#stream0.latency_ms = 1000
+# sinks: a WAV file and/or route A (the factory receiver's audio socket, 16-bit big-endian PCM in RTP)
+#stream0.wav = /ramdisk/wlcp/media.wav
+stream0.udp = 127.0.0.1:7072
+stream0.udp_rate = 48000
+stream0.udp_channels = 2
+#stream0.udp_frames = 352
+#stream0.udp_pt = 96
+
+# speech/Siri/telephony (type 100): Opus mono, 20 ms, small adaptive buffer
+#stream1.type = 100
+#stream1.listen = 127.0.0.1:7071
+#stream1.key_file = /ramdisk/wlcp/key-100.hex
+#stream1.codec = opus
+#stream1.rate = 16000
+#stream1.channels = 1
+# RTP clock of the Opus stream: 48000 if the phone counts Opus timestamps at 48 kHz
+#stream1.rtp_clock = 16000
+#stream1.adaptive = auto
+#stream1.latency_ms = 60
+#stream1.min_latency_ms = 40
+#stream1.max_latency_ms = 300
+#stream1.udp = 127.0.0.1:7073
+#stream1.udp_rate = 16000
+#stream1.udp_channels = 1
+
+# ---- microphone uplink: Opus 16 kHz mono 20 ms to the phone's dataPort (host: from a WAV file)
+#mic.dest = 192.168.1.20:50000
+#mic.key_file = /ramdisk/wlcp/key-mic.hex
+#mic.source = /ramdisk/wlcp/mic.wav
+#mic.loop = no
+#mic.bitrate = 24000
+#mic.pt = 100

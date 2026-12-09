@@ -1,0 +1,24 @@
+    1038:	e59fc054 	ldr	ip, [pc, #84]	; 1094 <_ZN7tracing7Channel5logCVEsPKcz+0x5c>
+    103c:	e08fc00c 	add	ip, pc, ip
+    1040:	e24ee811 	sub	lr, lr, #1114112	; 0x110000
+    1044:	e24eeced 	sub	lr, lr, #60672	; 0xed00
+    1048:	e35e0014 	cmp	lr, #20	; 0x14
+    104c:	058ce008 	streq	lr, [ip, #8]
+    1050:	e35e00b0 	cmp	lr, #176	; 0xb0
+    1054:	058ce00c 	streq	lr, [ip, #12]
+    1058:	e35e0f45 	cmp	lr, #276	; 0x114
+    105c:	058ce010 	streq	lr, [ip, #16]
+    1060:	e28eeced 	add	lr, lr, #60672	; 0xed00
+    1064:	e28ee811 	add	lr, lr, #1114112	; 0x110000
+    1068:	e59cc000 	ldr	ip, [ip]
+    106c:	e35c0000 	cmp	ip, #0	; 0x0
+    1070:	112fff1c 	bxne	ip
+    1074:	e92d401f 	push	{r0, r1, r2, r3, r4, lr}
+    1078:	eb0008c1 	bl	3384 <wlcp_resolve_real>
+    107c:	e1a0c000 	mov	ip, r0
+    1080:	e8bd401f 	pop	{r0, r1, r2, r3, r4, lr}
+    1084:	e35c0000 	cmp	ip, #0	; 0x0
+    1088:	112fff1c 	bxne	ip
+    108c:	e3a00000 	mov	r0, #0	; 0x0
+    1090:	e12fff1e 	bx	lr
+    1094:	0000a82c 	.word	0x0000a82c

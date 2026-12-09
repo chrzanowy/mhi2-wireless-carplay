@@ -1,0 +1,1227 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# wlcp-guard: supervisor of the wireless CarPlay daemons. Installed as /mnt/app/wlcp/bt/wlcp-guard.sh by the GEM button WL install;
+# started ONLY by the btstack wrapper, on every start of btstack with the bridge library (all kill switches, ENABLED and the crash
+# guard of the wrapper said yes), detached (its parent is not btstack, whose exec never waits for it)
+# and with LD_PRELOAD and WLCP_BTHOOK removed (a library meant for btstack crashes other processes).
+#
+# It starts and watches, in this order:
+#   wlcpd         /mnt/app/wlcp/bt/wlcpd -c bt/wlcpd.conf                (the wrapper waits at most about 3 s for it to listen)
+#   airplayd      /mnt/app/wlcp/bt/airplayd -c bt/airplayd.conf          (the receiver)
+#   wlcp-bonjour  /mnt/app/wlcp/bt/wlcp-bonjour -c bt/wlcp-bonjour.conf  (the _airplay._tcp advertisement)
+# every one with an empty environment preload, stdin/stdout/stderr on /dev/null. Identity of a process = the pid this script got
+# from "$!" (recorded in /ramdisk/wlcp/<name>.started); never a pidin name (pidin cuts names to 18 characters). The daemons write
+# their own pid files (<name>.pid) and logs.
+#
+#   restart   a daemon that ends is started again after 1, 2, 4 ... 60 s (doubling; back to 1 s after a run of 60 s)
+#   latch     5 ends within 10 minutes: that daemon stays stopped until the reset (button "WL Reset Wireless CarPlay" or the HMI
+#             package's request file) or the next boot; one log line says so
+#   stop      the stop file /ramdisk/wlcp/wlcp-guard.stop, SIGTERM, no /mnt/persist/wlcp/ENABLED, /mnt/persist/wlcp/BT_DISABLED or
+#             /mnt/persist/pmcp/DISABLED (read only): every daemon gets SIGTERM, after 5 s SIGKILL, then the guard ends
+#   kill switch /mnt/persist/wlcp/RECEIVER_DISABLED (made by hand): airplayd and wlcp-bonjour do not run; wlcpd keeps running
+#   settings  /mnt/persist/wlcp/settings (the settings app, hmi/APP-DESIGN.md 2.1; read every round; missing = defaults = the behaviour
+#             without the app; damaged = defaults, one log line). The parser is the twin of the C one in wlcpd (the shared fixtures in
+#             test/fixtures/settings): the FIRST physical line is exactly v=1 (no blank line or CR before it); any line with a control
+#             byte other than the LF (0x01-0x1f, 0x7f) = damaged; empty lines after the first are skipped; a line without = or with an
+#             empty key, or a second v= = damaged; known keys with a bad value = damaged (wireless, auto_connect, hotspot_start on|off,
+#             phones all|default, seq 1-9 digits); unknown keys are ignored (a key with a leading space is just an unknown key); a last
+#             line without LF is read; an empty file = damaged; more than 1024 bytes (counted while reading, no ls) = damaged:
+#             wireless=off   the receiver is off as with RECEIVER_DISABLED (G1); both together are named together in the log and the
+#                            state file ("RECEIVER_DISABLED and settings wireless=off"); when the receiver stays off but the reason
+#                            changes, one log line says the new one
+#             hotspot_start=off  no hmi-hint hotspot=want (G3); on (default) as before
+#             auto_connect=on|off  the guard keeps /mnt/persist/wlcp/BT_CLIENT_ON in step with it (G4); without the key the marker
+#                            stays GEM-managed as before
+#   app-state /ramdisk/wlcp/app-state (a RAM copy for wlcpd, which then does not read /mnt/persist every second): lines v=1, pid=<this
+#             guard>, wireless=on|off (the settings as parsed; on without a file or with a damaged one), receiver=on|off (off while
+#             RECEIVER_DISABLED exists), settings=absent|ok|bad, sig=<seq>/<wireless>/<auto_connect or ->/<hotspot_start>/<phones>/<bytes
+#             counted> (seq 0 without the key; for bad: seq - and the defaults; sig=- while the file is absent). Written .new + mv
+#             only when its content differs from the last one written (and at the first round); removed when the guard ends. wlcpd
+#             reads the settings file again only when sig changes (or every 30 s while settings is not absent).
+#   status    /ramdisk/wlcp/status (G2): wlcpd writes it; while wlcpd does not run (not started, restart backoff, latched, stuck)
+#             the guard writes it (writer=guard, state=off, err=E_LATCHED|E_STUCK|-, hb = its round); removed when the guard ends.
+#             While wlcpd does not run the guard also removes /ramdisk/wlcp/policy (wlcpd's policy file for airplayd must not outlive
+#             wlcpd; one test, no fork per round).
+#             /ramdisk/wlcp/wlcp-guard.err (v=1, code=E_LATCHED|E_STUCK, detail=<daemon>) while airplayd or wlcp-bonjour is
+#             latched or stuck, for wlcpd's status file; removed when that is over
+#   metadata  /mnt/persist/wlcp/METADATA_TRIAL (button "WL switch metadata", default absent = off): every start of wlcpd gets -m (the
+#             subscription requests for now playing, route guidance, calls; the answers logged as structure only, never values)
+#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi; written .new + rename): stop the three daemons
+#             (SIGTERM, wait, SIGKILL), clear every latch and backoff, delete the HMI session file (airplayd is not running then),
+#             start them again; the answer is /ramdisk/wlcp/reset.result (v=1, seq, result=ok, started=...). Bluetooth and btstack
+#             are never touched: the bridge library reconnects to wlcpd at the next RFCOMM open of the phone.
+#   hint      while the receiver may run: /ramdisk/wlcp/hmi-hint holds "hotspot=want"; airplayd (the only writer of the HMI
+#             session file /ramdisk/wlcp/hmi/session) carries it into that file. Removed when the receiver is off or the guard ends.
+#   gate      /ramdisk/wlcp/receiver-ready (wlcpd sends CarPlayStartSession 0x4301 only while it exists): present exactly while
+#             airplayd's receiver state file /ramdisk/wlcp/receiver-state says state=listening with pid= the airplayd this guard
+#             started and that pid is alive, checked every round for the whole run (a hotspot that comes up late opens it then;
+#             state=yielded, when airplayd gives way to the cable, or idle closes it); in the Mac test mode at once (no airplayd).
+#             Removed when airplayd ends or stops, the receiver is switched off, the mode changes or the guard ends.
+#   heartbeat every daemon rewrites /ramdisk/wlcp/<name>.hb (a counter) every 2 s from its main loop (airplayd.hb, wlcpd.hb,
+#             wlcp-bonjour.hb). When the counter has not moved for HB_MAX rounds (HB_FIRST after a start), its main loop hangs:
+#             SIGTERM, SIGKILL after STOPW rounds, and the end counts towards the latch like a crash. airplayd is watched from its
+#             start; wlcpd and wlcp-bonjour only once their heartbeat file was seen after that start (an older binary writes none).
+#   stuck     a process that does not end even after SIGKILL (on QNX: blocked in a hung resource manager) is never waited for: one
+#             log line, its name is held (not started again) until that pid is gone, then it is reaped; the guard goes on.
+#   firewall  bt/wlcp-fw.sh (only on a card built with the automatic firewall, card option auto_fw): started at the guard's start as
+#             "wlcp-fw.sh watch <guard pid> auto" (the checked open on the live base, then the watcher; every refusal is one
+#             line in fw-watch.log, the guard goes on without it); when the guard ends: "wlcp-fw.sh close" (the watcher stopped,
+#             the base loaded again and checked). The guard never waits on a live watcher: it polls it for FWW_MAX rounds, then
+#             SIGTERM, SIGKILL; a close that cannot run (exit status 126/127: the script or the shell gone) -> the guard writes
+#             fw-watch.stop itself. Kill switches: /mnt/persist/wlcp/AUTO_FW_DISABLED, FW_WATCH_DISABLED.
+#   Mac test  /ramdisk/wlcp/mac-test (button "WL Mac test", until the next restart) and bt/wlcpd-mac.conf (card option start_target):
+#             airplayd and wlcp-bonjour stop, wlcpd is started again as "wlcpd -c wlcpd.conf -o wlcpd-mac.conf" (CarPlayStartSession
+#             names the Mac on the hotspot), receiver-ready is created without airplayd; the state file says mode=mac.
+#   orphans   a small background watch of this guard's pid: if the guard disappears without its own stop (SIGKILL, no memory), it
+#             ends the three daemons by their two pid files (<name>.pid and <name>.started agree), removes hint and gate and closes
+#             the firewall it opened. The wrapper does the same for the daemons at the next start of btstack.
+#   descriptors 3..9 inherited from the launcher are closed at the start (the daemons close their own above 2).
+#   pidin     the process list (mdnsd rules below) comes from pidin -f an, run in the background with its output in
+#             wlcp-guard.pidin and ended after PIDIN_MAX rounds; a list that cannot be read (no pidin, a failure, no answer, or a
+#             list without this guard's own pid) is UNKNOWN: nothing is started on it, one log line.
+# Files (all in /ramdisk/wlcp): wlcp-guard.pid (one instance), wlcp-guard.state (one line per daemon: pid, starts, latched),
+# wlcp-guard.stop, <name>.started, reset.request,
+# reset.result, hmi-hint, wlcp-guard.pidin, app-state. Unit shell: no printf, tr, cut, rmdir; time is counted in rounds of one "sleep 1" (a
+# round is at least one second, so the 10-minute window of the latch is at least 10 minutes; a sleep that fails is retried and the
+# guard then waits longer, so a failing fork cannot make it spin).
+BT=/mnt/app/wlcp/bt
+P=/mnt/persist/wlcp
+AID_OFF=/mnt/persist/pmcp/DISABLED
+R=/ramdisk/wlcp
+TICK=1
+STOPW=5
+BMAX=60
+LATCH_N=5
+LATCH_T=600
+STABLE_T=60
+# Logs (user decision 2026-11-28: no logs in /ramdisk): /mnt/ota/wlcp/logs, every WL log together at most 512 KB, nothing
+# written while /mnt/ota (the eMMC file system the factory logs to as well) has less than LFLOOR KB free. The guard checks that at its start and every LSPACE_T rounds and keeps
+# the marker LOGOK (in /ramdisk) exactly while there is room: the shell scripts and the HMI package (no free-space call in its
+# Java) log only while it exists. wlcp-guard.log: 32 KB, then it becomes wlcp-guard.log.1 (64 KB in all).
+LOGD=/mnt/ota/wlcp/logs
+LOGOK=$R/log-space-ok
+LFLOOR=1024
+LSPACE_T=30
+DFB=df
+GCAP=32768
+GL=$LOGD/wlcp-guard.log
+GPID=$R/wlcp-guard.pid
+GSTATE=$R/wlcp-guard.state
+GSTOP=$R/wlcp-guard.stop
+RESETF=$R/reset.request
+RESULTF=$R/reset.result
+HINT=$R/hmi-hint
+SESS=$R/hmi/session
+RX_OFF=$P/RECEIVER_DISABLED
+META_ON=$P/METADATA_TRIAL
+GATE=$R/receiver-ready
+MACF=$R/mac-test
+MAC_CONF=$BT/wlcpd-mac.conf
+FWS=$BT/wlcp-fw.sh
+FW_SH=/bin/ksh
+AUTOFW_OFF=$P/AUTO_FW_DISABLED
+FWW_OFF=$P/FW_WATCH_DISABLED
+RSTATE=$R/receiver-state
+HB_MAX=15
+PAIRD=$P/pairing
+SBMAX=1048576
+SYSCTL=sysctl
+MDNSD_BIN=/mnt/app/armle/usr/sbin/mdnsd
+MDNSD_DIR=/var/run/mdnsd
+MDNSD_OFF=$P/MDNSD_DISABLED
+MDNSD_QUIET=3
+PIDIN=pidin
+PIDIN_MAX=10
+PIF=$R/wlcp-guard.pidin
+FWW_MAX=15
+FWSTOP=$R/fw-watch.stop
+HB_FIRST=30
+SETF=$P/settings
+WPA_CLI=/mnt/app/armle/usr/sbin/wpa_cli
+WPA_CTL=/var/run/wpa_supplicant
+CP_OFF=$P/CLIENT_PAUSE_DISABLED
+CPM=$R/client-paused
+SETMAX=1024
+BTC=$P/BT_CLIENT_ON
+STATUSF=$R/status
+GERR=$R/wlcp-guard.err
+APPF=$R/app-state
+POLICYF=$R/policy
+LD_PRELOAD=
+unset LD_PRELOAD WLCP_BTHOOK
+LC_ALL=C   # ${#var} in the settings parser counts bytes (the unit is C locale anyway)
+test -d $R || exit 0
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+T=0
+GP=$$
+FW_PID=
+OW_PID=
+MD_T=
+MD_SEEN=
+MD_DIO=
+MD_MINE=
+MD_OLD=
+PI_BIN=
+PI_PID=
+PI_T=0
+PI_KILL=
+PI_RES=
+PI_RT=0
+PI_NEXT=0
+PI_WARN=
+PI_MD=
+PI_DIO=
+PI_MDP=,
+PI_SEQ=0
+MD_CAND=
+MD_CSEQ=0
+MD_GIVE=
+MD_EP=
+MD_DSEEN=
+MD_GONE=
+MD_ESEQ=0
+RS_BAD=
+SL_F=
+S_WL=on
+S_AC=
+S_HS=on
+S_BAD=
+S_SEQ=0
+S_PH=all
+S_ST=absent
+S_SIG=-
+S_BYTES=0
+CTL=
+AS_WAS=
+S_WAS=
+HS_WAS=on
+GE_WAS=
+GS_ON=
+
+# one line into the guard log; at GCAP bytes the log becomes wlcp-guard.log.1 (an unreadable size: no line, the cap must hold)
+glog() {
+    test -e $LOGOK || return 0
+    ( if test -e $GL; then set -- `ls -ln $GL 2>/dev/null`; case "$5" in ""|*[!0-9]*) exit 1 ;; esac
+          if test "$5" -ge $GCAP; then mv -f $GL $GL.1 2>/dev/null || exit 1; fi; fi ) && echo "[t=$T] $1" >> $GL 2>/dev/null
+}
+
+wd_NAME=wlcpd
+wd_BIN=$BT/wlcpd
+wd_CONF=$BT/wlcpd.conf
+ap_NAME=airplayd
+ap_BIN=$BT/airplayd
+ap_CONF=$BT/airplayd.conf
+bj_NAME=wlcp-bonjour
+bj_BIN=$BT/wlcp-bonjour
+bj_CONF=$BT/wlcp-bonjour.conf
+for c in wd ap bj; do
+    eval "${c}_PID= ${c}_T0=0 ${c}_NEXT=0 ${c}_B=1 ${c}_CR= ${c}_ST=0 ${c}_LATCH=no ${c}_MISS=no ${c}_XARGS= ${c}_STUCK="
+    eval "${c}_HBV= ${c}_HBT=0 ${c}_HBOK=no"
+done
+ap_GS=
+ap_LT=0
+ap_MDW=0
+ap_YS=no
+DIRTY=1
+
+rx_on() { test ! -e $RX_OFF && test "$S_WL" != off; }
+# g_rxwhy: RX_TXT = why the receiver is off now (both causes at once are named together), empty while it may run
+g_rxwhy() {
+    RX_TXT=
+    if test -e $RX_OFF; then
+        if test "$S_WL" = off; then RX_TXT="RECEIVER_DISABLED and settings wireless=off"; else RX_TXT="RECEIVER_DISABLED"; fi
+    elif test "$S_WL" = off; then RX_TXT="settings wireless=off"; fi
+}
+mac_on() { test -e $MACF && test -r $MAC_CONF; }
+hb_clear() { rm -f $R/$1.hb $R/$1.hb.new 2>/dev/null; }
+gate_off() { rm -f $GATE $GATE.new 2>/dev/null; }
+hint_on() { test "$S_HS" = off && return 0; { echo "hotspot=want" > $HINT.new; } 2>/dev/null && mv -f $HINT.new $HINT 2>/dev/null; }
+hint_off() { rm -f $HINT $HINT.new 2>/dev/null; }
+
+# g_ctl: CTL = every control byte except LF (0x01-0x09, 0x0b-0x1f) and 0x7f, once at the guard's start (one awk); used as *[$CTL]* in
+# the settings parser. If that fails: print's escapes, and as a last resort at least a TAB (a literal one below)
+g_ctl() {
+    CTL=$(awk 'BEGIN { ORS = ""; for (i = 1; i < 32; i++) if (i != 10) print sprintf("%c", i); print sprintf("%c", 127) }' 2>/dev/null)
+    test ${#CTL} = 31 && return 0
+    CTL=$(print '\t\r' 2>/dev/null)
+    test -n "$CTL" || CTL="	"
+}
+
+# g_settings: the settings app's file (see the head of this file; the rules are those of the C parser in wlcpd, the same fixtures in
+# test/fixtures/settings test both). S_WL, S_HS = on|off, S_AC = on|off|"" (no key), S_SEQ (0 without the key), S_PH = all|default,
+# S_BAD = 1 when the file is damaged or larger than SETMAX (then the defaults), S_ST = absent|ok|bad, S_BYTES = the bytes counted
+# while reading (each line + its LF; no ls: no fork), S_SIG = the change signature for app-state. No file: no fork at all.
+g_settings() {
+    _n_wl=on; _n_ac=; _n_hs=on; _n_bad=; _n_seq=0; _n_ph=all; _n_c=0; _n_st=absent
+    if test -e $SETF; then
+        _n_st=ok
+        _n_i=0
+        _n_l=
+        while :; do
+            if IFS= read -r _n_l; then _n_c=$((_n_c + ${#_n_l} + 1))
+            else test -n "$_n_l" || break; _n_c=$((_n_c + ${#_n_l})); fi
+            if test $_n_c -gt $SETMAX; then _n_bad=1; break; fi
+            case "$_n_l" in *[$CTL]*) _n_bad=1; break ;; esac
+            _n_i=$((_n_i + 1))
+            if test $_n_i = 1; then test "$_n_l" = "v=1" || { _n_bad=1; break; }; _n_l=; continue; fi
+            case "$_n_l" in
+                "") ;;
+                v=*|=*) _n_bad=1 ;;
+                wireless=on|wireless=off) _n_wl=${_n_l#wireless=} ;;
+                auto_connect=on|auto_connect=off) _n_ac=${_n_l#auto_connect=} ;;
+                hotspot_start=on|hotspot_start=off) _n_hs=${_n_l#hotspot_start=} ;;
+                phones=all|phones=default) _n_ph=${_n_l#phones=} ;;
+                seq=*) _n_v=${_n_l#seq=}; case "$_n_v" in ""|*[!0-9]*) _n_bad=1 ;; *) if test ${#_n_v} -gt 9; then _n_bad=1; else _n_seq=$_n_v; fi ;; esac ;;
+                wireless=*|auto_connect=*|hotspot_start=*|phones=*) _n_bad=1 ;;
+                *=*) ;;
+                *) _n_bad=1 ;;
+            esac
+            _n_l=
+            test -n "$_n_bad" && break
+        done < $SETF
+        test $_n_i = 0 && _n_bad=1
+        if test -n "$_n_bad"; then _n_wl=on; _n_ac=; _n_hs=on; _n_seq=0; _n_ph=all; _n_st=bad; fi
+    fi
+    S_WL=$_n_wl; S_AC=$_n_ac; S_HS=$_n_hs; S_BAD=$_n_bad; S_SEQ=$_n_seq; S_PH=$_n_ph; S_ST=$_n_st; S_BYTES=$_n_c
+    case $_n_st in
+        absent) S_SIG=- ;;
+        ok) S_SIG="$S_SEQ/$S_WL/${S_AC:--}/$S_HS/$S_PH/$S_BYTES" ;;
+        *) S_SIG="-/$S_WL/-/$S_HS/$S_PH/$S_BYTES" ;;
+    esac
+    _n_now="$S_WL/$S_AC/$S_HS/$S_BAD"
+    if test "$_n_now" != "$S_WAS"; then
+        if test -n "$S_BAD"; then glog "settings: $SETF is damaged or larger than $SETMAX bytes: defaults used"
+        elif test -n "$S_WAS" || test -e $SETF; then glog "settings: wireless=$S_WL auto_connect=${S_AC:-not set} hotspot_start=$S_HS"; fi
+        S_WAS=$_n_now
+    fi
+}
+
+# g_appstate: the RAM copy for wlcpd (so it does not read /mnt/persist every second), written .new + mv only when its content differs
+# from the last one written (no fork otherwise); removed when the guard ends (g_finish, g_orphan)
+g_appstate() {
+    if test -e $RX_OFF; then _a_rx=off; else _a_rx=on; fi
+    _a_now="$S_WL|$_a_rx|$S_ST|$S_SIG"
+    test "$_a_now" = "$AS_WAS" && return 0
+    { echo "v=1"; echo "pid=$GP"; echo "wireless=$S_WL"; echo "receiver=$_a_rx"; echo "settings=$S_ST"; echo "sig=$S_SIG"; } > $APPF.new 2>/dev/null \
+        && mv -f $APPF.new $APPF 2>/dev/null && AS_WAS=$_a_now
+}
+
+# g_btclient: G4, BT_CLIENT_ON follows auto_connect while the settings file has the key (one write per change, never otherwise)
+g_btclient() {
+    case "$S_AC" in
+        on) test -e $BTC && return 0
+            { : > $BTC; } 2>/dev/null && glog "settings: auto_connect=on: BT_CLIENT_ON written (the bridge library reads it at the next start of btstack)" ;;
+        off) test -e $BTC || return 0
+            rm -f $BTC 2>/dev/null && glog "settings: auto_connect=off: BT_CLIENT_ON removed (read at the next start of btstack)" ;;
+    esac
+}
+
+# g_status: G2, the status file while wlcpd does not run (writer=guard), and wlcp-guard.err for wlcpd while airplayd or wlcp-bonjour is
+# latched or stuck
+g_status() {
+    _x_e=
+    _x_d=
+    for _x_c in ap bj; do
+        eval "_x_l=\$${_x_c}_LATCH _x_k=\$${_x_c}_STUCK _x_n=\$${_x_c}_NAME"
+        if test "$_x_l" = yes; then _x_e=E_LATCHED; _x_d=$_x_n; break; fi
+        if test -n "$_x_k"; then _x_e=E_STUCK; _x_d=$_x_n; break; fi
+    done
+    if test "$_x_e/$_x_d" != "$GE_WAS"; then
+        if test -n "$_x_e"; then
+            { echo "v=1"; echo "code=$_x_e"; echo "ts_ms=0"; echo "detail=$_x_d"; } > $GERR.new 2>/dev/null && mv -f $GERR.new $GERR 2>/dev/null
+        else
+            rm -f $GERR $GERR.new 2>/dev/null
+        fi
+        GE_WAS="$_x_e/$_x_d"
+    fi
+    if test -n "$wd_PID"; then GS_ON=; return 0; fi
+    test -e $POLICYF && rm -f $POLICYF 2>/dev/null   # wlcpd's policy file for airplayd must not outlive wlcpd
+    _x_e=-
+    if test "$wd_LATCH" = yes; then _x_e=E_LATCHED; elif test -n "$wd_STUCK"; then _x_e=E_STUCK; fi
+    { echo "v=1"; echo "writer=guard"; echo "hb=$T"; echo "ver=wlcp-guard"; echo "state=off"; echo "name=-"; echo "applied=0"
+      echo "err=$_x_e"; echo "err_ts_ms=0"; } > $STATUSF.new 2>/dev/null && mv -f $STATUSF.new $STATUSF 2>/dev/null
+    test -n "$GS_ON" || glog "status: wlcpd does not run: the guard writes the status file (err=$_x_e)"
+    GS_ON=1
+}
+
+# a pid file NAME.pid of a daemon that no longer runs is removed when it names that very pid (the daemon could not do it itself)
+stale_pid() {
+    _q_f=
+    test -r "$R/$1.pid" && read _q_f < "$R/$1.pid"
+    test "$_q_f" = "$2" && rm -f "$R/$1.pid" 2>/dev/null
+    rm -f "$R/$1.started" 2>/dev/null
+}
+
+# g_start C: start daemon C (wd, ap, bj); false when its files are not there (said once) or while an earlier one of it does not
+# end (stuck, see g_stuck)
+g_start() {
+    eval "_s_n=\$${1}_NAME _s_b=\$${1}_BIN _s_c=\$${1}_CONF _s_m=\$${1}_MISS _s_k=\$${1}_STUCK"
+    test -n "$_s_k" && return 1
+    if test ! -x "$_s_b" || test ! -r "$_s_c"; then
+        test "$_s_m" = yes || glog "$_s_n: not installed or not readable ($_s_b, $_s_c): not started"
+        eval "${1}_MISS=yes"
+        DIRTY=1
+        return 1
+    fi
+    hb_clear $_s_n
+    eval "${1}_HBV= ${1}_HBT=$T ${1}_HBOK=no"
+    test "$1" = ap && ap_GS=
+    eval "_s_x=\$${1}_XARGS"
+    if test "$1" = wd && test -e $META_ON; then _s_x="${_s_x:+$_s_x }-m"; fi
+    if test "$1" = ap; then
+        g_pair_restore
+        test -n "$SB_DONE" || { g_sbmax; SB_DONE=1; }
+        # media switches (file exists = ON): one overlay per switch, read at every start of airplayd
+        for _s_m in video:VIDEO_ON audio:AUDIO_ON mic:MIC_ON display:DISPLAY_ON; do
+            if test -e $P/${_s_m#*:}; then
+                if test -r $BT/airplayd-${_s_m%%:*}.conf; then _s_x="${_s_x:+$_s_x }-o $BT/airplayd-${_s_m%%:*}.conf"
+                else glog "media switch ${_s_m%%:*} is ON but $BT/airplayd-${_s_m%%:*}.conf is not installed: left out"; fi
+            fi
+        done
+    fi
+    # IPL_CONFIG_DIR as the factory launcher sets it: the display tool dmdt (display switch) ran with it in the car probe
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; IPL_CONFIG_DIR=${IPL_CONFIG_DIR:-/etc/eso/production}; export IPL_CONFIG_DIR; exec "$_s_b" -c "$_s_c" $_s_x ) </dev/null >/dev/null 2>&1 &
+    _s_p=$!
+    eval "${1}_PID=$_s_p ${1}_T0=$T ${1}_MISS=no ${1}_ST=\$((${1}_ST + 1))"
+    { echo $_s_p > "$R/$_s_n.started"; } 2>/dev/null
+    glog "$_s_n started: pid $_s_p${_s_x:+ (with $_s_x)}"
+    DIRTY=1
+    return 0
+}
+
+# pairing identity backup (seen on another receiver: a lost identity makes every phone pass pair-verify but never send SETUP until
+# each phone forgets the car). One set: ltsk + pi (+ peers). g_pair_restore before every start of airplayd: when ltsk or pi is missing
+# or empty and both copies exist, ltsk and pi come back together from ltsk.bak / pi.bak (peers from peers.bak when missing); a present
+# complete set is never overwritten. g_pair_backup in the loop: the copies follow the files (ltsk.bak and pi.bak rewritten together
+# when either first line differs, peers.bak when peers is newer). Resetting the identity on purpose = deleting pairing/ with its .bak
+# files. Writes: .new, then mv on /mnt/persist; ltsk.bak and peers.bak 0600. An EMPTY peers file is kept as it is and copied like any other
+# (the settings app's automatic forget leaves it empty when the last pairing goes); only a MISSING peers file is restored from peers.bak.
+g_pair_cp() {   # SRC DST MODE: copy through DST.new
+    if cp $1 $2.new 2>/dev/null && chmod $3 $2.new 2>/dev/null && mv -f $2.new $2 2>/dev/null; then return 0; fi
+    rm -f $2.new 2>/dev/null
+    return 1
+}
+g_pair_restore() {
+    test -s $PAIRD/ltsk && test -s $PAIRD/pi && return 0
+    if ! test -s $PAIRD/ltsk.bak || ! test -s $PAIRD/pi.bak; then return 0; fi
+    if g_pair_cp $PAIRD/ltsk.bak $PAIRD/ltsk 600 && g_pair_cp $PAIRD/pi.bak $PAIRD/pi 644; then
+        glog "pairing: ltsk or pi was missing, both restored from ltsk.bak and pi.bak"
+    else
+        glog "pairing: ltsk or pi was missing and the restore from the .bak copies failed"
+    fi
+    if ! test -e $PAIRD/peers && test -s $PAIRD/peers.bak; then
+        g_pair_cp $PAIRD/peers.bak $PAIRD/peers 600 && glog "pairing: peers restored from peers.bak"
+    fi
+}
+g_pair_backup() {
+    if test -s $PAIRD/ltsk && test -s $PAIRD/pi; then
+        _p_a= ; _p_b= ; _p_c= ; _p_d=
+        read _p_a < $PAIRD/ltsk 2>/dev/null; read _p_b < $PAIRD/pi 2>/dev/null
+        test -r $PAIRD/ltsk.bak && read _p_c < $PAIRD/ltsk.bak 2>/dev/null
+        test -r $PAIRD/pi.bak && read _p_d < $PAIRD/pi.bak 2>/dev/null
+        if test "$_p_a" != "$_p_c" || test "$_p_b" != "$_p_d"; then
+            if g_pair_cp $PAIRD/ltsk $PAIRD/ltsk.bak 600 && g_pair_cp $PAIRD/pi $PAIRD/pi.bak 644; then
+                glog "pairing: backup ltsk.bak and pi.bak written"
+            fi
+        fi
+        _p_a= ; _p_c=
+    fi
+    if test -e $PAIRD/peers; then
+        if test ! -e $PAIRD/peers.bak || test $PAIRD/peers -nt $PAIRD/peers.bak; then
+            g_pair_cp $PAIRD/peers $PAIRD/peers.bak 600 && glog "pairing: backup peers.bak written"
+        fi
+    fi
+}
+
+# mdnsd for the hotspot (seen in the car 2026-11-22: without a wired iPhone the factory never starts mdnsd, wlcp-bonjour then fails
+# with -65563 and the phone never finds the receiver). Started like the factory restartMdnsd (dio_manager.json: same binary, env
+# MDNS_DIRECTLINK_IFACE + probe count 0, no arguments; mdnsd puts itself in the background and writes $MDNSD_DIR/mdnsd.pid), only
+# with uap0 instead of carplay0. Called from the loop, and it starts one only when all of these hold (car 2026-11-22: the old guard
+# started mdnsd while a wired session or dio_manager's teardown after the unplug was still running; dio_manager then hung and the
+# screen stayed black for 14 s):
+#   - airplayd says state=listening (not yielded to the cable, not idle); after a yield to the cable (an "episode", from the yield
+#     until the guard starts mdnsd again) MDNSD_QUIET (3) rounds after the process list first showed NO dio_manager and no mdnsd
+#     of any kind again (g_md_episode keeps a pidin going every round meanwhile), or, when dio_manager was never seen in that
+#     episode, 3 rounds after listening again; nothing while dio_manager runs; an unknown process list never starts anything;
+#   - no mdnsd runs at all: neither the one of the pid file nor any other process named mdnsd (dio_manager starts its own);
+#   - dio_manager does not run (the factory wired receiver runs only around a wired session and ends after it);
+#   - no kill switch MDNSD_DISABLED.
+# After it started one that replaces an earlier mdnsd (one was seen alive before), a wlcp-bonjour that has run for 3 s or more is
+# restarted at once (stop here, the loop starts it in the next
+# round), so the advertisement lives in the new daemon instead of a connection to the old one (car 2026-11-22: registered in a gone
+# daemon after the cable); a younger one is still in its own first retries (1 s, 2 s) and finds the new daemon by itself.
+#
+# The process list (review 2026-11-22: a pidin that failed or was missing counted as "no mdnsd, no dio_manager", and pidin had no
+# time limit): g_pi_start runs "pidin -f an" in the background into $PIF, g_pi_poll (every round) collects it: PI_RES=ok with
+# PI_MD / PI_DIO (how many processes have the program name mdnsd / dio_manager) only when pidin ended with status 0 and its list
+# shows this guard's own pid; else PI_RES=unknown (one log line per kind, until it answers again). A pidin that runs PIDIN_MAX
+# rounds gets SIGTERM, SIGKILL 2 rounds later, and none is started for 30 rounds after that. pidin is found like the card's
+# wt_find_path: on PATH, else in /proc/boot, /bin, /usr/bin, /sbin, /usr/sbin.
+g_pi_warn() {   # KEY TEXT: TEXT into the log when KEY is not the last warning
+    test "$PI_WARN" = "$1" && return 0
+    PI_WARN=$1
+    glog "$2"
+}
+g_pi_find() {
+    case "$PIDIN" in
+        /*) test -x "$PIDIN" && PI_BIN=$PIDIN ;;
+        *) if type $PIDIN >/dev/null 2>&1; then PI_BIN=$PIDIN
+           else for _i_d in /proc/boot /bin /usr/bin /sbin /usr/sbin; do test -x $_i_d/$PIDIN && { PI_BIN=$_i_d/$PIDIN; break; }; done; fi ;;
+    esac
+    test -n "$PI_BIN"
+}
+g_pi_start() {
+    test -n "$PI_PID" && return 0
+    test $T -ge $PI_NEXT || return 0
+    if test -z "$PI_BIN" && ! g_pi_find; then
+        g_pi_warn nobin "pidin not found (PATH, /proc/boot, /bin, /usr/bin, /sbin, /usr/sbin): the process list is unknown, mdnsd is not started"
+        PI_RES=unknown
+        PI_RT=$T
+        PI_NEXT=$((T + 60))
+        return 0
+    fi
+    rm -f $PIF 2>/dev/null
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $PI_BIN -f an ) </dev/null >$PIF 2>/dev/null &
+    PI_PID=$!
+    PI_T=$T
+    PI_KILL=
+}
+g_pi_poll() {
+    test -n "$PI_PID" || return 0
+    if kill -0 $PI_PID 2>/dev/null; then
+        test $((T - PI_T)) -lt $PIDIN_MAX && return 0
+        if test -z "$PI_KILL"; then
+            kill $PI_PID 2>/dev/null
+            PI_KILL=$T
+            PI_RES=unknown
+            PI_RT=$T
+            PI_NEXT=$((T + 30))
+            g_pi_warn slow "pidin pid $PI_PID gave no answer within $PIDIN_MAX s: the process list is unknown, mdnsd is not started (SIGTERM to that pidin)"
+            return 0
+        fi
+        test $((T - PI_KILL)) -lt 2 && return 0
+        kill -9 $PI_PID 2>/dev/null
+        if test $((T - PI_KILL)) -ge $((2 + STOPW)); then
+            glog "pidin pid $PI_PID does not end (not even after SIGKILL): left as it is"
+            PI_PID=
+            PI_KILL=
+            rm -f $PIF 2>/dev/null
+        fi
+        return 0
+    fi
+    wait $PI_PID 2>/dev/null
+    _p_s=$?
+    PI_PID=
+    if test -n "$PI_KILL"; then PI_KILL=; rm -f $PIF 2>/dev/null; return 0; fi
+    PI_RES=unknown
+    PI_RT=$T
+    if test $_p_s != 0; then
+        rm -f $PIF 2>/dev/null
+        g_pi_warn fail "pidin failed (exit status $_p_s): the process list is unknown, mdnsd is not started"
+        return 0
+    fi
+    _p_r=
+    awk -v g=$GP '$1 == g { s = 1 } { k = split($2, a, "/"); if (a[k] == "mdnsd") { m++; l = l $1 "," } if (a[k] == "dio_manager") d++ }
+        END { print (s ? "ok" : "noself"), m + 0, d + 0, "," l }' $PIF > $PIF.r 2>/dev/null && read _p_r < $PIF.r
+    rm -f $PIF $PIF.r 2>/dev/null
+    set -- $_p_r
+    if test "$1" != ok; then
+        g_pi_warn noself "pidin's list does not show this guard (pid $GP): the process list is unknown, mdnsd is not started"
+        return 0
+    fi
+    PI_RES=ok
+    PI_MD=$2
+    PI_DIO=$3
+    PI_MDP=${4:-,}
+    PI_SEQ=$((PI_SEQ + 1))
+    test -n "$PI_WARN" && glog "pidin answers again (its list shows this guard)"
+    PI_WARN=
+}
+# g_pi_sync: a fresh process list now (at the guard's end), at most PIDIN_MAX + STOPW + 3 rounds; PI_RES empty or unknown: not known
+g_pi_sync() {
+    PI_RES=
+    PI_NEXT=0
+    g_pi_start
+    _y_i=0
+    while test -n "$PI_PID" && test $_y_i -lt $((PIDIN_MAX + STOPW + 3)); do
+        sleep $TICK 2>/dev/null || sleep $TICK 2>/dev/null
+        T=$((T + 1))
+        _y_i=$((_y_i + 1))
+        g_pi_poll
+    done
+}
+# g_md_mine: the mdnsd the guard started (mdnsd puts itself in the background, so $! is not its pid) is the pid its own pid file names
+# AND that the process list of a round shows with the program name mdnsd, both within 10 + PIDIN_MAX rounds after that start (a new
+# pidin is started when needed). Not adopted for this start once the pid file vanished or names another pid after the candidate
+# appeared, or the candidate is gone. Only the adopted pid is ever stopped by the guard (g_md_stop).
+g_md_mine() {
+    test -n "$MD_T" && test -z "$MD_MINE" && test -z "$MD_GIVE" || return 0
+    test $((T - MD_T)) -le $((10 + PIDIN_MAX)) || return 0
+    _d_p=
+    test -r $MDNSD_DIR/mdnsd.pid && read _d_p < $MDNSD_DIR/mdnsd.pid 2>/dev/null
+    case "$_d_p" in *[!0-9]*) _d_p= ;; esac
+    if test -z "$MD_CAND"; then
+        test -n "$_d_p" && test "$_d_p" != "$MD_OLD" && kill -0 $_d_p 2>/dev/null || return 0
+        MD_CAND=$_d_p
+        MD_CSEQ=$PI_SEQ
+    elif test "$_d_p" != "$MD_CAND" || ! kill -0 $MD_CAND 2>/dev/null; then
+        MD_GIVE=1
+        glog "mdnsd pid $MD_CAND (pid file) was not confirmed by the process list before its pid file changed or it ended: not adopted, never stopped by the guard"
+        return 0
+    fi
+    if test "$PI_SEQ" != "$MD_CSEQ"; then
+        MD_CSEQ=$PI_SEQ
+        case "$PI_MDP" in
+            *,$MD_CAND,*)
+                MD_MINE=$MD_CAND
+                glog "mdnsd pid $MD_MINE is the one the guard started (its pid file, and the process list shows it as mdnsd): stopped when the guard ends, unless dio_manager runs then"
+                return 0 ;;
+        esac
+    fi
+    g_pi_start
+}
+# g_md_stop: at the guard's end, the mdnsd it started, only when its pid file still names it, it runs, and the process list is known
+# and shows no dio_manager (a wired session or its end may use it)
+g_md_stop() {
+    test -n "$MD_MINE" || return 0
+    _d_p=
+    test -r $MDNSD_DIR/mdnsd.pid && read _d_p < $MDNSD_DIR/mdnsd.pid 2>/dev/null
+    if test "$_d_p" != "$MD_MINE" || ! kill -0 $MD_MINE 2>/dev/null; then
+        glog "mdnsd pid $MD_MINE (started by the guard) no longer runs or its pid file names another: left alone"
+        return 0
+    fi
+    g_pi_sync
+    if test "$PI_RES" != ok; then glog "mdnsd pid $MD_MINE (started by the guard): the process list is unknown: left running"; return 0; fi
+    if test "$PI_DIO" != 0; then glog "mdnsd pid $MD_MINE (started by the guard): dio_manager runs: left running"; return 0; fi
+    kill $MD_MINE 2>/dev/null
+    _d_i=0
+    while kill -0 $MD_MINE 2>/dev/null && test $_d_i -lt $STOPW; do sleep $TICK 2>/dev/null; _d_i=$((_d_i + 1)); done
+    if kill -0 $MD_MINE 2>/dev/null; then glog "mdnsd pid $MD_MINE (started by the guard): SIGTERM sent, it still runs: left"
+    else glog "mdnsd pid $MD_MINE (started by the guard) stopped (SIGTERM; no dio_manager runs)"; fi
+}
+g_mdnsd() {
+    test -e $MDNSD_OFF && return 0
+    test -x $MDNSD_BIN || { test -n "$MD_WARNED" || glog "mdnsd: $MDNSD_BIN not found"; MD_WARNED=1; return 0; }
+    _m_p=
+    test -r $MDNSD_DIR/mdnsd.pid && read _m_p < $MDNSD_DIR/mdnsd.pid 2>/dev/null
+    case "$_m_p" in ""|*[!0-9]*) ;; *) kill -0 $_m_p 2>/dev/null && { MD_SEEN=1; return 0; } ;; esac
+    # one start, then 10 rounds for it to put itself in the background and write its pid file
+    test -n "$MD_T" && test $((T - MD_T)) -lt 10 && return 0
+    # the process list of this round or the last one (else a new pidin, its answer is read in a later round); unknown: nothing
+    if test -z "$PI_RES" || test $((T - PI_RT)) -gt 1; then
+        PI_RES=
+        g_pi_start
+        return 0
+    fi
+    _m_r=$PI_RES
+    PI_RES=
+    test "$_m_r" = ok || return 0
+    test "$PI_MD" = 0 || { MD_SEEN=1; return 0; }
+    if test "$PI_DIO" != 0; then
+        test -n "$MD_DIO" || glog "mdnsd: none runs, but dio_manager does (wired session or its end): not started now"
+        MD_DIO=1
+        return 0
+    fi
+    MD_DIO=
+    mkdir -p $MDNSD_DIR 2>/dev/null; chmod a+w $MDNSD_DIR 2>/dev/null
+    MD_OLD=$_m_p
+    MD_MINE=
+    MD_CAND=
+    MD_GIVE=
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; MDNS_DIRECTLINK_IFACE=uap0 mDNSPlatformDefaultProbeCountForTypeUnique=0; \
+      export MDNS_DIRECTLINK_IFACE mDNSPlatformDefaultProbeCountForTypeUnique; exec $MDNSD_BIN ) </dev/null >/dev/null 2>&1 &
+    MD_T=$T
+    MD_EP=
+    glog "mdnsd started for the hotspot (uap0; none was running, no dio_manager, receiver listening for $((T - ap_LT)) s)"
+    if test -n "$MD_SEEN" && test -n "$bj_PID" && kill -0 $bj_PID 2>/dev/null && test $((T - bj_T0)) -ge 3; then
+        g_stop "mdnsd started: register again in the new daemon" bj
+        bj_NEXT=$T
+    fi
+    MD_SEEN=1
+}
+# g_md_episode: while an episode is open (from a yield to the cable until the guard starts mdnsd again) a process list is taken every
+# round (one pidin at a time; none while the mdnsd of the pid file runs: nothing to start then, and no fork) to see when dio_manager
+# is gone: MD_DSEEN = dio_manager was seen in this episode, MD_GONE = the round in which a list first showed no dio_manager and no
+# mdnsd of any kind again (a later list with either one clears it again)
+g_md_episode() {
+    test -n "$MD_EP" || return 0
+    if test "$PI_SEQ" != "$MD_ESEQ"; then
+        MD_ESEQ=$PI_SEQ
+        if test "$PI_DIO" != 0; then MD_DSEEN=1; MD_GONE=
+        elif test "$PI_MD" != 0; then MD_GONE=
+        elif test -n "$MD_DSEEN" && test -z "$MD_GONE"; then
+            MD_GONE=$T
+            glog "mdnsd: dio_manager and every mdnsd are gone after the cable (process list): mdnsd may start in $MDNSD_QUIET rounds"
+        fi
+    fi
+    _e_p=
+    test -r $MDNSD_DIR/mdnsd.pid && read _e_p < $MDNSD_DIR/mdnsd.pid 2>/dev/null
+    case "$_e_p" in ""|*[!0-9]*) ;; *) kill -0 $_e_p 2>/dev/null && return 0 ;; esac
+    g_pi_start
+}
+# g_mdnsd_due: true when g_mdnsd may look at starting one (see above)
+g_mdnsd_due() {
+    test "$ap_GS" = listening || return 1
+    if test -n "$MD_EP" && test -n "$MD_DSEEN"; then
+        test -n "$MD_GONE" && test $((T - MD_GONE)) -ge $MDNSD_QUIET
+    else
+        test $((T - ap_LT)) -ge $ap_MDW
+    fi
+}
+
+# kern.sbmax caps every socket buffer; airplayd asks for 768 KB on its audio sockets (udp_rcvbuf): raised to 1 MB when lower,
+# until the next restart (seen on another receiver: default buffers lost music packets). No sysctl or an unreadable value: one line.
+g_sbmax() {
+    if ! type $SYSCTL >/dev/null 2>&1; then glog "kern.sbmax: no sysctl on this unit, left as it is"; return 0; fi
+    _b_v=`$SYSCTL -n kern.sbmax 2>/dev/null`
+    case "$_b_v" in
+        ""|*[!0-9]*) glog "kern.sbmax: cannot read it, left as it is"; return 0 ;;
+    esac
+    test $_b_v -ge $SBMAX && return 0
+    if $SYSCTL -w kern.sbmax=$SBMAX >/dev/null 2>&1; then glog "kern.sbmax: $_b_v raised to $SBMAX"
+    else glog "kern.sbmax: $_b_v, raising to $SBMAX failed"; fi
+}
+
+# g_ended C: daemon C is gone: reap it, count the end, latch or schedule the restart
+# (never a wait on a live pid: one that is still there after SIGKILL is held as stuck, see g_stuck)
+g_ended() {
+    eval "_e_n=\$${1}_NAME _e_p=\$${1}_PID _e_t0=\$${1}_T0 _e_b=\$${1}_B _e_cr=\$${1}_CR"
+    _e_up=$((T - _e_t0))
+    _e_w=
+    if kill -0 $_e_p 2>/dev/null; then
+        _e_s="none, it does not end"
+        eval "${1}_STUCK=$_e_p"
+        _e_w=" (not before pid $_e_p is gone)"
+        glog "$_e_n pid $_e_p does not end, not even after SIGKILL (a hung resource manager?): not waited for; $_e_n is not started again while that pid lives"
+    else
+        wait $_e_p 2>/dev/null
+        _e_s=$?
+        stale_pid $_e_n $_e_p
+    fi
+    _e_new=
+    _e_k=0
+    for _e_x in $_e_cr $T; do
+        if test $((T - _e_x)) -lt $LATCH_T; then _e_new="$_e_new $_e_x"; _e_k=$((_e_k + 1)); fi
+    done
+    eval "${1}_PID= ${1}_CR=\"\$_e_new\""
+    if test $_e_k -ge $LATCH_N; then
+        eval "${1}_LATCH=yes"
+        glog "LATCHED: $_e_n ended $_e_k times within $LATCH_T s (the last one pid $_e_p, exit status $_e_s, after $_e_up s): it is not started again until the button WL Reset Wireless CarPlay, the HMI reset request or the next boot"
+    else
+        eval "${1}_NEXT=$((T + _e_b))"
+        glog "$_e_n pid $_e_p ended (exit status $_e_s, after $_e_up s; $_e_k ends within $LATCH_T s): restart in $_e_b s$_e_w"
+        _e_b=$((_e_b * 2))
+        test $_e_b -gt $BMAX && _e_b=$BMAX
+        eval "${1}_B=$_e_b"
+    fi
+    DIRTY=1
+}
+
+# g_hb C: the hang watchdog of daemon C (see the head of this file); called while its pid is alive. wlcpd and wlcp-bonjour are
+# judged only once their heartbeat was seen after this start (an older binary without a heartbeat is never killed for it).
+g_hb() {
+    eval "_h_n=\$${1}_NAME _h_p=\$${1}_PID _h_o=\$${1}_HBV _h_t=\$${1}_HBT _h_ok=\$${1}_HBOK"
+    _h_v=
+    test -r $R/$_h_n.hb && read _h_v < $R/$_h_n.hb
+    if test -n "$_h_v" && test "$_h_v" != "$_h_o"; then
+        eval "${1}_HBV=\$_h_v ${1}_HBT=$T ${1}_HBOK=yes"
+        return 0
+    fi
+    _h_lim=$HB_MAX
+    if test "$_h_ok" != yes; then
+        test "$1" = ap || return 0
+        _h_lim=$HB_FIRST
+    fi
+    test $((T - _h_t)) -lt $_h_lim && return 0
+    glog "$_h_n pid $_h_p: no heartbeat for $((T - _h_t)) s (its main loop hangs): SIGTERM, SIGKILL after $STOPW s; counted as an end"
+    kill $_h_p 2>/dev/null
+    _h_i=0
+    while kill -0 $_h_p 2>/dev/null && test $_h_i -lt $STOPW; do
+        sleep $TICK
+        _h_i=$((_h_i + 1))
+    done
+    if kill -0 $_h_p 2>/dev/null; then
+        kill -9 $_h_p 2>/dev/null
+        glog "$_h_n pid $_h_p: SIGKILL (it did not end after SIGTERM)"
+        sleep $TICK
+    fi
+    test "$1" = ap && gate_off
+    g_ended $1
+}
+
+# g_stuck: every round, a stuck pid (see g_ended, g_stop) that is gone now is reaped; its daemon may start again
+g_stuck() {
+    for _u_c in wd ap bj; do
+        eval "_u_p=\$${_u_c}_STUCK _u_n=\$${_u_c}_NAME"
+        test -n "$_u_p" || continue
+        kill -0 $_u_p 2>/dev/null && continue
+        wait $_u_p 2>/dev/null
+        stale_pid $_u_n $_u_p
+        eval "${_u_c}_STUCK="
+        glog "$_u_n pid $_u_p (it did not end after SIGKILL) is gone now: $_u_n may start again"
+        DIRTY=1
+    done
+}
+
+# g_check C: one round for daemon C
+g_check() {
+    eval "_k_p=\$${1}_PID _k_l=\$${1}_LATCH _k_x=\$${1}_NEXT _k_t0=\$${1}_T0"
+    if test -n "$_k_p"; then
+        if kill -0 $_k_p 2>/dev/null; then
+            test $((T - _k_t0)) -ge $STABLE_T && eval "${1}_B=1"
+            g_hb $1
+        else
+            g_ended $1
+        fi
+    elif test $_k_l = no && test $T -ge $_k_x; then
+        g_start $1
+    fi
+}
+
+# g_gate: receiver-ready exactly while airplayd (the pid this guard started, alive) says state=listening in its receiver state
+# file, every round for the whole run; in the Mac test mode at once; otherwise it goes
+g_gate() {
+    _gw=no
+    _gwhy=
+    if test "$MODE_WAS" = mac; then
+        _gw=yes
+        _gwhy="mode=mac"
+    elif test "$MODE_WAS" = rx && test -n "$ap_PID"; then
+        _gs=
+        _gp=
+        if test -r $RSTATE; then
+            while read _gl; do
+                case "$_gl" in
+                    state=*) _gs=${_gl#state=} ;;
+                    pid=*) _gp=${_gl#pid=} ;;
+                esac
+            done < $RSTATE
+        fi
+        test -n "$_gs" || _gs=none
+        test "$_gp" = "$ap_PID" || _gs=none
+        if test "$_gs" = listening && kill -0 $ap_PID 2>/dev/null; then
+            _gw=yes
+            _gwhy="mode=receiver airplayd=$ap_PID"
+        fi
+        if test "$_gs" != "$ap_GS"; then
+            if test "$_gs" = yielded; then ap_YS=yes; MD_EP=1; MD_DSEEN=; MD_GONE=; MD_ESEQ=$PI_SEQ; fi
+            if test "$_gs" = listening; then
+                ap_LT=$T
+                ap_MDW=0
+                test $ap_YS = yes && ap_MDW=$MDNSD_QUIET
+                ap_YS=no
+            fi
+            if test $_gw = yes; then
+                glog "airplayd pid $ap_PID listens (receiver state listening): receiver-ready created (wlcpd may send CarPlayStartSession)"
+            elif test "$ap_GS" = listening; then
+                glog "airplayd pid $ap_PID receiver state $_gs: receiver-ready removed (wlcpd holds CarPlayStartSession)"
+            fi
+            ap_GS=$_gs
+        fi
+    fi
+    if test $_gw = yes; then
+        if test ! -e $GATE; then { echo "v=1 $_gwhy" > $GATE.new; } 2>/dev/null && mv -f $GATE.new $GATE 2>/dev/null; DIRTY=1; fi
+    elif test -e $GATE; then
+        gate_off
+        glog "receiver-ready removed (the receiver does not listen)"
+        DIRTY=1
+    fi
+}
+
+# g_stop REASON C...: SIGTERM to every running one, wait up to STOPW rounds, then SIGKILL; their records go. One that is still
+# there after SIGKILL is not waited for (held as stuck, see g_stuck; its pid files stay for the card and the wrapper)
+g_stop() {
+    _t_r=$1
+    shift
+    _t_any=no
+    for _t_c in "$@"; do
+        eval "_t_p=\$${_t_c}_PID"
+        test -n "$_t_p" && kill -0 $_t_p 2>/dev/null && kill $_t_p 2>/dev/null && _t_any=yes
+    done
+    _t_i=0
+    while test $_t_any = yes && test $_t_i -lt $STOPW; do
+        sleep $TICK
+        _t_i=$((_t_i + 1))
+        _t_any=no
+        for _t_c in "$@"; do
+            eval "_t_p=\$${_t_c}_PID"
+            test -n "$_t_p" && kill -0 $_t_p 2>/dev/null && _t_any=yes
+        done
+    done
+    for _t_c in "$@"; do
+        eval "_t_p=\$${_t_c}_PID _t_n=\$${_t_c}_NAME"
+        test -n "$_t_p" || continue
+        _t_how="ended after SIGTERM"
+        if kill -0 $_t_p 2>/dev/null; then
+            kill -9 $_t_p 2>/dev/null
+            _t_how="SIGKILL after $STOPW s"
+            sleep $TICK
+        fi
+        if kill -0 $_t_p 2>/dev/null; then
+            _t_how="$_t_how, it does NOT end (not waited for; $_t_n is not started again while that pid lives)"
+            eval "${_t_c}_STUCK=$_t_p"
+        else
+            wait $_t_p 2>/dev/null
+            stale_pid $_t_n $_t_p
+        fi
+        glog "$_t_n pid $_t_p stopped ($_t_r): $_t_how"
+        eval "${_t_c}_PID="
+    done
+    DIRTY=1
+}
+
+g_state() {
+    { echo "v=1"
+      echo "guard=running pid=$$ t=$T"
+      g_rxwhy; if test -z "$RX_TXT"; then echo "receiver=enabled"; else echo "receiver=disabled ($RX_TXT)"; fi
+      echo "mode=${MODE_WAS:-none}"
+      if test -e $GATE; then echo "receiver-ready=yes"; else echo "receiver-ready=no"; fi
+      echo "firewall=${FW_NOTE:-none}"
+      for _y_c in wd ap bj; do
+          eval "_y_n=\$${_y_c}_NAME _y_p=\$${_y_c}_PID _y_s=\$${_y_c}_ST _y_l=\$${_y_c}_LATCH _y_m=\$${_y_c}_MISS _y_k=\$${_y_c}_STUCK"
+          echo "$_y_n pid=${_y_p:-none} starts=$_y_s latched=$_y_l missing=$_y_m${_y_k:+ stuck=$_y_k}"
+      done; } > $GSTATE.new 2>/dev/null && mv -f $GSTATE.new $GSTATE 2>/dev/null
+    DIRTY=0
+}
+
+# g_fw_end: after "wlcp-fw.sh close", the watcher this guard started must be gone; it is never waited for while it lives (a close
+# that could not run would leave both waiting for each other): FWW_MAX rounds, then SIGTERM (the watcher ends without loading
+# anything), STOPW rounds, SIGKILL; reaped only once it is gone
+g_fw_end() {
+    _w_i=0
+    while kill -0 $FW_PID 2>/dev/null && test $_w_i -lt $FWW_MAX; do sleep $TICK 2>/dev/null || sleep $TICK 2>/dev/null; _w_i=$((_w_i + 1)); done
+    if kill -0 $FW_PID 2>/dev/null; then
+        kill $FW_PID 2>/dev/null
+        _w_i=0
+        while kill -0 $FW_PID 2>/dev/null && test $_w_i -lt $STOPW; do sleep $TICK 2>/dev/null || sleep $TICK 2>/dev/null; _w_i=$((_w_i + 1)); done
+        kill -0 $FW_PID 2>/dev/null && { kill -9 $FW_PID 2>/dev/null; sleep $TICK 2>/dev/null; }
+        if kill -0 $FW_PID 2>/dev/null; then
+            glog "wlcp-fw.sh pid $FW_PID did not end within $FWW_MAX s, nor after SIGTERM and SIGKILL: not waited for (the hotspot firewall may stay open until the next restart)"
+            return 0
+        fi
+        glog "wlcp-fw.sh pid $FW_PID did not end within $FWW_MAX s: ended by a signal (the hotspot firewall may stay open until the next restart; fw-watch.log)"
+    fi
+    wait $FW_PID 2>/dev/null
+}
+
+# g_finish REASON: stop everything and end
+# V5-3 (visit 4: the radio's Wi-Fi client scanned a saved network every ~16 s, off the hotspot channel: 1-1.5 s video gaps and
+# lost audio). While a wireless session is up (hmi/session state=up) and the client is searching (wpa_state SCANNING or
+# ASSOCIATING in the first 3 rounds of the session), "wpa_cli disconnect": what the factory connection manager sends for WLAN
+# CLIENT OFF; wpa_supplicant 0.6.4 then does not scan by itself and nothing is written to any file (a restart of the unit is the
+# old state). 3 rounds after the session, "wpa_cli reconnect", only when the client is still DISCONNECTED (anything else changed
+# it meanwhile: left alone). A connected client (COMPLETED) or one that is not searching is never touched. The RAM marker
+# client-paused says it is paused (a restarted guard picks it up). Off with CLIENT_PAUSE_DISABLED (a paused client is resumed).
+CP_ST=idle
+CP_N=0
+CP_GONE=0
+test -e $CPM && CP_ST=paused
+cp_wpa() { "$WPA_CLI" -p $WPA_CTL -i mlan0 "$@" 2>/dev/null; }
+cp_up() {
+    test -r $SESS || return 1
+    _u_r=1
+    while read _u_l; do test "$_u_l" = "state=up" && _u_r=0; done < $SESS
+    return $_u_r
+}
+cp_restore() {
+    _c_s=`cp_wpa status`
+    case "$_c_s" in
+        *wpa_state=DISCONNECTED*)
+            _c_o=`cp_wpa reconnect`
+            glog "client Wi-Fi: $1: scan resumed (wpa_cli reconnect: $_c_o)" ;;
+        *) glog "client Wi-Fi: $1: the client is not DISCONNECTED any more (changed meanwhile): left as it is" ;;
+    esac
+    rm -f $CPM 2>/dev/null
+    CP_ST=idle
+    CP_N=0
+}
+g_cpause() {
+    if test -e $CP_OFF || test ! -x "$WPA_CLI"; then
+        if test "$CP_ST" = paused; then
+            if test -x "$WPA_CLI"; then cp_restore "CLIENT_PAUSE_DISABLED"; else rm -f $CPM 2>/dev/null; CP_ST=idle; fi
+        fi
+        return 0
+    fi
+    if cp_up; then
+        CP_GONE=0
+        test "$CP_ST" = idle || return 0
+        _c_s=`cp_wpa status`
+        case "$_c_s" in
+            *wpa_state=SCANNING*|*wpa_state=ASSOCIATING*)
+                _c_o=`cp_wpa disconnect`
+                case "$_c_o" in
+                    *OK*)
+                        CP_ST=paused
+                        { echo "v=1"; echo "t=$T"; } > $CPM 2>/dev/null
+                        glog "client Wi-Fi was searching during the wireless session: scan paused (wpa_cli disconnect)" ;;
+                    *)
+                        CP_ST=skip
+                        glog "client Wi-Fi: wpa_cli disconnect did not answer OK: left as it is for this session" ;;
+                esac ;;
+            *wpa_state=COMPLETED*)
+                CP_ST=skip
+                glog "client Wi-Fi is connected: not paused" ;;
+            *)
+                CP_N=$((CP_N + 1))
+                if test $CP_N -ge 3; then CP_ST=skip; glog "client Wi-Fi not searching (or not readable): not paused for this session"; fi ;;
+        esac
+        return 0
+    fi
+    test "$CP_ST" = idle && return 0
+    CP_GONE=$((CP_GONE + 1))
+    test $CP_GONE -ge 3 || return 0
+    if test "$CP_ST" = paused; then cp_restore "the wireless session ended"; else CP_ST=idle; CP_N=0; fi
+}
+
+g_finish() {
+    glog "guard stopping: $1"
+    test "$CP_ST" = paused && test -x "$WPA_CLI" && cp_restore "the guard stops"
+    test -n "$OW_PID" && kill $OW_PID 2>/dev/null
+    g_stop "$1" bj ap wd
+    hint_off
+    gate_off
+    rm -f $STATUSF $STATUSF.new $GERR $GERR.new $APPF $APPF.new $POLICYF 2>/dev/null
+    g_md_stop
+    test -n "$PI_PID" && kill $PI_PID 2>/dev/null
+    rm -f $PIF $PIF.r 2>/dev/null
+    if test -n "$FW_PID"; then
+        ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $FW_SH $FWS close ) </dev/null >/dev/null 2>&1
+        _f_s=$?
+        case $_f_s in
+            126|127)
+                { : > $FWSTOP; } 2>/dev/null
+                glog "wlcp-fw.sh close could not run (exit status $_f_s: $FWS or $FW_SH is missing): fw-watch.stop written; a watcher whose script is gone closes the firewall itself" ;;
+            *) glog "hotspot firewall closed by wlcp-fw.sh close (exit status $_f_s; the details are in fw-watch.log)" ;;
+        esac
+        g_fw_end
+    fi
+    rm -f $GSTOP 2>/dev/null
+    { echo "v=1"; echo "guard=stopped pid=$$ t=$T"; echo "reason=$1"; } > $GSTATE.new 2>/dev/null && mv -f $GSTATE.new $GSTATE 2>/dev/null
+    _f_x=
+    test -r $GPID && read _f_x < $GPID
+    test "$_f_x" = "$$" && rm -f $GPID 2>/dev/null
+    glog "guard ended"
+    exit 0
+}
+
+# g_reset: the reset request (button or HMI package)
+# A request file that cannot be removed is handled once: while it stays, the same seq is ignored (one log line), no restart storm.
+g_reset() {
+    _r_seq=0
+    _r_from=other
+    if test -f $RESETF && test -r $RESETF; then
+        while read _r_l; do
+            case "$_r_l" in
+                seq=*) _r_seq=${_r_l#seq=} ;;
+                from=*) _r_from=${_r_l#from=} ;;
+            esac
+        done < $RESETF
+    fi
+    case "$_r_seq" in ""|*[!0-9]*) _r_seq=0 ;; esac
+    case "$_r_from" in gem|hmi) ;; *) _r_from=other ;; esac
+    rm -f $RESETF 2>/dev/null
+    if test -e $RESETF; then
+        test "$_r_seq" = "$RS_BAD" && return 0
+        RS_BAD=$_r_seq
+        glog "reset.request (seq $_r_seq) cannot be removed: handled this once; while it stays, a request with seq $_r_seq is ignored"
+    else
+        RS_BAD=
+    fi
+    glog "reset requested (from $_r_from, seq $_r_seq): airplayd, wlcp-bonjour and wlcpd are stopped and started again; Bluetooth is not touched"
+    g_stop reset bj ap wd
+    for _r_c in wd ap bj; do eval "${_r_c}_LATCH=no ${_r_c}_CR= ${_r_c}_B=1 ${_r_c}_NEXT=0"; done
+    rm -f $SESS $SESS.new 2>/dev/null
+    _r_list=
+    g_start wd && _r_list=wlcpd
+    if test "$MODE_WAS" = mac; then
+        _r_rx=mac
+    elif rx_on; then
+        g_start ap && _r_list="${_r_list:+$_r_list,}airplayd"
+        g_start bj && _r_list="${_r_list:+$_r_list,}wlcp-bonjour"
+        hint_on
+        _r_rx=enabled
+    else
+        _r_rx=disabled
+    fi
+    gate_off
+    { echo "v=1"; echo "seq=$_r_seq"; echo "result=ok"; echo "started=${_r_list:-none}"; echo "receiver=$_r_rx"; } > $RESULTF.new 2>/dev/null \
+        && mv -f $RESULTF.new $RESULTF 2>/dev/null
+    glog "reset done (seq $_r_seq): started ${_r_list:-nothing}; receiver $_r_rx"
+}
+
+# g_orphan: run by the orphan watch (a background copy of this shell) once the guard's pid is gone without g_finish
+g_orphan() {
+    glog "wlcp-guard pid $GP is gone without its own stop: the orphan watch ends the daemons by their two pid files"
+    _o_l=
+    for _o_n in wlcp-bonjour airplayd wlcpd; do
+        _o_p=
+        _o_m=
+        test -r $R/$_o_n.pid && read _o_p < $R/$_o_n.pid
+        test -r $R/$_o_n.started && read _o_m < $R/$_o_n.started
+        case "$_o_p" in ""|*[!0-9]*) continue ;; esac
+        if test "$_o_p" != "$_o_m"; then glog "$_o_n pid $_o_p: not the one the guard started (${_o_m:-no record}), left alone"; continue; fi
+        kill $_o_p 2>/dev/null && _o_l="$_o_l $_o_p" && glog "$_o_n pid $_o_p: SIGTERM"
+    done
+    _o_i=0
+    while test -n "$_o_l" && test $_o_i -lt $STOPW; do sleep $TICK; _o_i=$((_o_i + 1)); done
+    for _o_p in $_o_l; do kill -0 $_o_p 2>/dev/null && kill -9 $_o_p 2>/dev/null && glog "pid $_o_p: SIGKILL after $STOPW s"; done
+    hint_off
+    gate_off
+    rm -f $STATUSF $STATUSF.new $GERR $GERR.new $APPF $APPF.new $POLICYF 2>/dev/null
+    if test -n "$FW_PID"; then
+        ( exec $FW_SH $FWS close ) </dev/null >/dev/null 2>&1
+        glog "orphan watch: hotspot firewall closed by wlcp-fw.sh close (exit status $?)"
+    fi
+    { echo "v=1"; echo "guard=gone pid=$GP"; echo "reason=the guard disappeared; the orphan watch stopped the daemons"; } > $GSTATE.new 2>/dev/null && mv -f $GSTATE.new $GSTATE 2>/dev/null
+    _o_x=
+    test -r $GPID && read _o_x < $GPID
+    test "$_o_x" = "$GP" && rm -f $GPID 2>/dev/null
+}
+
+# g_sleep: one round; a sleep that fails (no process could be started) is tried again, and after that the guard waits longer (up to
+# 10 s, more the more rounds failed in a row), so it never spins
+g_sleep() {
+    if sleep $TICK 2>/dev/null; then SL_F=; return 0; fi
+    SL_F=$((${SL_F:-0} + 1))
+    if test $SL_F = 1 || test $((SL_F % 60)) = 0; then glog "sleep failed ($SL_F rounds in a row; no process can be started?): the guard waits longer"; fi
+    _z_n=$SL_F
+    test $_z_n -gt 10 && _z_n=10
+    sleep $_z_n 2>/dev/null || sleep $_z_n 2>/dev/null
+}
+
+# g_lspace: LOGOK exactly while the log directory exists (made here when missing) and its file system has LFLOOR KB free (the
+# card's df rule: the word before the one that ends in %); an unreadable df counts as no room
+g_lspace() {
+    test -d $LOGD || mkdir -p $LOGD 2>/dev/null
+    _l_o=`$DFB -k $LOGD 2>/dev/null`
+    _l_v=""; _l_p=""
+    set -f
+    for _l_w in $_l_o; do
+        case "$_l_w" in
+            *%) _l_n=${_l_w%\%}
+                case "$_l_n" in ""|*[!0-9]*) ;; *) case "$_l_p" in ""|*[!0-9]*) ;; *) _l_v=$_l_p ;; esac ;; esac ;;
+        esac
+        _l_p=$_l_w
+    done
+    set +f
+    if test -d $LOGD && test -n "$_l_v" && test "$_l_v" -ge $LFLOOR; then
+        test -e $LOGOK || { : > $LOGOK; } 2>/dev/null
+    else
+        test -e $LOGOK && rm -f $LOGOK 2>/dev/null
+    fi
+    return 0
+}
+g_lspace
+
+# one instance: a pid file that names a live process other than this one ends this start
+if test -s $GPID; then
+    _x=
+    read _x < $GPID
+    case "$_x" in
+        ""|*[!0-9]*) ;;
+        *) if test "$_x" != "$$" && kill -0 $_x 2>/dev/null; then glog "another guard runs (pid $_x): this start ($$) ends"; exit 0; fi ;;
+    esac
+fi
+{ echo $$ > $GPID; } 2>/dev/null
+G_TERM=
+trap 'G_TERM=1' TERM
+g_ctl
+D=`date 2>/dev/null`
+glog "guard starting, pid $$, $D"
+SB_DONE=
+# wlcpd first: the wrapper waits for it before btstack starts
+g_start wd
+# the hotspot firewall (the phone may join the hotspot at any time after the start)
+FW_NOTE=
+if test ! -r $FWS; then FW_NOTE="not on this card"
+elif test -e $AUTOFW_OFF; then FW_NOTE="AUTO_FW_DISABLED"
+elif test -e $FWW_OFF; then FW_NOTE="FW_WATCH_DISABLED"
+else
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $FW_SH $FWS watch $GP auto ) </dev/null >/dev/null 2>&1 &
+    FW_PID=$!
+    FW_NOTE="wlcp-fw.sh pid $FW_PID"
+fi
+glog "auto firewall: $FW_NOTE"
+# the orphan watch (see the head of this file)
+# (a sleep that fails is tried once more; 30 failing rounds in a row end the watch instead of a spin)
+( trap '' HUP; _w_f=0
+  while kill -0 $GP 2>/dev/null; do
+      if sleep $TICK 2>/dev/null; then _w_f=0
+      else _w_f=$((_w_f + 1)); test $_w_f -ge 30 && exit 1; sleep $TICK 2>/dev/null; fi
+  done
+  g_orphan ) </dev/null >/dev/null 2>&1 &
+OW_PID=$!
+MODE_WAS=
+RX_WHY=
+while :; do
+    test -n "$G_TERM" && g_finish "SIGTERM"
+    test -e $GSTOP && g_finish "stop file"
+    test -e $P/ENABLED || g_finish "no ENABLED marker (bt-remove, or the wrapper is switched off)"
+    test -e $P/BT_DISABLED && g_finish "BT_DISABLED (rescue card or by hand)"
+    test -e $AID_OFF && g_finish "the AID project's DISABLED switch"
+    g_settings
+    g_appstate
+    g_btclient
+    if mac_on; then M=mac; elif rx_on; then M=rx; else M=off; fi
+    g_rxwhy
+    if test "$M" != "$MODE_WAS"; then
+        gate_off
+        case $M in
+        mac)
+            glog "Mac test mode (mac-test, until the next restart): airplayd and wlcp-bonjour stop, wlcpd starts again with the overlay $MAC_CONF"
+            g_stop "Mac test" bj ap wd
+            hint_off
+            wd_XARGS="-o $MAC_CONF"
+            for c in wd ap bj; do eval "${c}_LATCH=no ${c}_CR= ${c}_B=1 ${c}_NEXT=0"; done ;;
+        rx)
+            if test "$MODE_WAS" = off; then
+                case "$RX_WHY" in
+                    "settings wireless=off") glog "settings: Wireless CarPlay on again: airplayd and wlcp-bonjour start again" ;;
+                    "RECEIVER_DISABLED and settings wireless=off") glog "RECEIVER_DISABLED and settings wireless=off are both gone: airplayd and wlcp-bonjour start again" ;;
+                    *) glog "RECEIVER_DISABLED is gone: airplayd and wlcp-bonjour start again" ;;
+                esac
+            fi
+            RX_WHY=
+            hint_on ;;
+        off)
+            RX_WHY=$RX_TXT
+            case "$RX_TXT" in
+                RECEIVER_DISABLED) glog "kill switch RECEIVER_DISABLED: airplayd and wlcp-bonjour do not run (wlcpd stays)" ;;
+                "RECEIVER_DISABLED and settings wireless=off") glog "kill switch RECEIVER_DISABLED and settings wireless=off: airplayd and wlcp-bonjour do not run (wlcpd stays)" ;;
+                *) glog "settings: Wireless CarPlay off (wireless=off): airplayd and wlcp-bonjour do not run (wlcpd stays)" ;;
+            esac
+            g_stop "$RX_TXT" bj ap
+            hint_off ;;
+        esac
+        MODE_WAS=$M
+        DIRTY=1
+    elif test "$M" = off && test "$RX_TXT" != "$RX_WHY"; then   # still off, but for another reason
+        glog "receiver stays off: the reason is now $RX_TXT (was: $RX_WHY)"
+        RX_WHY=$RX_TXT
+        DIRTY=1
+    fi
+    if test "$S_HS" != "$HS_WAS"; then   # G3: the hint follows hotspot_start while the receiver may run
+        if test "$S_HS" = off; then hint_off; glog "settings: hotspot_start=off: no hotspot request to the HMI"
+        else test "$M" = rx && hint_on; glog "settings: hotspot_start=on: the HMI is asked to switch the hotspot on"; fi
+        HS_WAS=$S_HS
+    fi
+    test -e $RESETF && g_reset
+    g_stuck
+    g_pi_poll
+    if test $M = rx; then
+        for c in wd ap bj; do g_check $c; done
+        test $((T % 30)) = 0 && g_pair_backup
+        g_md_mine
+        g_md_episode
+        g_mdnsd_due && g_mdnsd
+    else
+        g_check wd
+    fi
+    g_cpause
+    g_gate
+    g_status
+    test $DIRTY = 1 && g_state
+    g_sleep
+    T=$((T + 1))
+    test $((T % LSPACE_T)) = 0 && g_lspace
+done
