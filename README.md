@@ -4,6 +4,13 @@ Native wireless CarPlay inside the VW MHI2 head unit (MU1161, the Passat B8 P451
 phone talks to our own AirPlay/CarPlay receiver running on the unit, a Bluetooth bridge library in the factory `btstack` handles
 the iAP2 phase, the unit's own Wi-Fi is the hotspot, and an HMI package integrates it into the radio's menus.
 
+Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay without an adapter.
+
+**Where to get it:** the ready-to-use SD card installer will be published in the releases of the companion project,
+[chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases). One card installs the CarPlay map in
+the instrument cluster, Android Auto in the cluster and this wireless CarPlay together. The joint installer is in preparation;
+until it is released, this repository is for building and reviewing from source.
+
 **Supported firmware: MU1161 only.** Other firmware on the same MHI2 hardware is not supported. The Bluetooth bridge library
 is matched to the exact MU1161 `btstack` (it stays passive on any other file), and the HMI package checks a fingerprint of
 the MU1161 HMI classes (it switches itself off on a difference). A port to another firmware needs new matches for both and a
