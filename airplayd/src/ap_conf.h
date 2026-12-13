@@ -25,10 +25,7 @@ typedef struct {
     char listen_if[16];        /* the hotspot interface (uap0) */
     /* the cable wins (IPC.md "Receiver state"): wired iPhone detection as wlcpd's start_block_wired; "" = that check off */
     char wired_ipod_dev[AP_PATH_MAX], wired_fs_dir[AP_PATH_MAX], wired_pps_dir[AP_PATH_MAX];
-    int wired_probe;           /* also yield while another process listens on listen_port (the factory receiver) */
-    char wired_probe_off_path[AP_PATH_MAX]; /* this file exists at start: wired_probe off (GEM "WL switch wired-probe"); "" = no switch */
     unsigned wired_quiet_s;    /* back only after the cable (a wired iPhone) has been gone this long */
-    unsigned wired_port_quiet_ms; /* and, when the factory receiver held the port after the iPhone left, this long after it let go */
     char receiver_state_path[AP_PATH_MAX]; /* state file for wlcp-bonjour; "" = not written */
     char bt_reopen_path[AP_PATH_MAX];      /* written when the receiver listens again after it gave way to the cable: the bridge
                                               library (client mode, BT_CLIENT_ON) opens the phone's iAP2 channel again; "" = off */
@@ -118,6 +115,8 @@ typedef struct {
                                        (the phone's clock runs 0.18 % slow in the car); also plays timestamp jumps through; 0 = off */
     unsigned alt_audio_min_ms;      /* stream 101 (alert / Siri / navigation prompts, adaptive): start target at least this (default 150;
                                        0 = the phone's 80 ms as before); audio_jitter_ms, when set, wins */
+    unsigned call_audio_min_ms;     /* stream 100 with audioType telephony (calls, adaptive): start target and adaptive floor at least
+                                       this (default 100; 0 = the phone's 80 ms, shrinking to 40, as before); audio_jitter_ms wins */
     int audio_strict_seq;           /* relay_cfg.strict_seq: drop audio whose RTP seq does not follow the nonce counter (default no) */
     char mic_source[8];             /* nvaudio | wav | none */
     char mic_wav[AP_PATH_MAX];

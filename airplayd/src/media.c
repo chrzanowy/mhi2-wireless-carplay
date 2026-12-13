@@ -357,7 +357,7 @@ static void audio_open(ap_media *m, ap_session *ss, const ap_stream *st, uint64_
     struct media_audio_rt *a;
     struct relay_cfg rc;
     char err[160];
-    int codec, i, alt_min = 0;
+    int codec, i, alt_min = 0, call_min = 0;
     unsigned rate, ch;
     const char *conn;
     while ((i = audio_find(m, NULL, st->type)) >= 0)
@@ -437,6 +437,15 @@ static void audio_open(ap_media *m, ap_session *ss, const ap_stream *st, uint64_
         rc.min_latency_ms = rc.latency_ms; /* and the adaptive floor: 150 ms holds through a long Siri exchange */
         if (rc.latency_ms > 300)
             rc.max_latency_ms = rc.latency_ms;
+    } else if (!m->c->audio_jitter_ms && st->type == AP_ST_MAIN_AUDIO && !strcmp(st->audio_type, "telephony") && m->c->call_audio_min_ms) {
+        /* car visit 2026-12-11: a call started at the phone's 80 ms, the adaptive buffer shrank to 40 ms and lost 5-10 packets per
+           10 s (33 of 2548, 2 underruns): a floor (and a start target at least as high) keeps the margin for Wi-Fi jitter */
+        if (m->c->call_audio_min_ms > rc.latency_ms)
+            rc.latency_ms = m->c->call_audio_min_ms;
+        call_min = 1;
+        rc.min_latency_ms = m->c->call_audio_min_ms;
+        if (rc.latency_ms > 300)
+            rc.max_latency_ms = rc.latency_ms;
     }
     rc.adaptive = -1;
     rc.strict_seq = m->c->audio_strict_seq;
@@ -462,7 +471,7 @@ static void audio_open(ap_media *m, ap_session *ss, const ap_stream *st, uint64_
     a->peer_ip = ss->peer_ip;
     a->phone_port = st->phone_data_port;
     wlcp_log(WL_INFO, "audio: stream %u (%s): %s %u Hz %u ch, decoder %s, latency %u ms%s -> %s%s%s", st->type, st->audio_type,
-             codec_name(codec), rate, ch, relay_backend(a->r), relay_latency_ms(a->r), m->c->audio_jitter_ms ? " (audio_jitter_ms)" : alt_min ? " (alt_audio_min_ms)" : "",
+             codec_name(codec), rate, ch, relay_backend(a->r), relay_latency_ms(a->r), m->c->audio_jitter_ms ? " (audio_jitter_ms)" : alt_min ? " (alt_audio_min_ms)" : call_min ? " (call_audio_min_ms floor)" : "",
              m->c->audio_sink, strcmp(m->c->audio_sink, "nvaudio") ? "" : " ", strcmp(m->c->audio_sink, "nvaudio") ? "" : conn);
     if (st->type == AP_ST_MAIN_AUDIO && st->phone_data_port && strcmp(m->c->mic_source, "none")) {
         if (codec == AUDIO_CODEC_OPUS)

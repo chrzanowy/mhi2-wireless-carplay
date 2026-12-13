@@ -71,6 +71,9 @@ public final class StandIn implements DSICarplay {
             if (!active) return;
             int w = c == null ? 0 : c.xResolution, h = c == null ? 0 : c.yResolution;
             rt.hmiStarted(w, h);
+            // the car's day/night at the start: the factory sends requestNightMode only on a change while connected
+            // (ASLHandler.handleDayNightMode), the current state only here (ServiceConfiguration.startInNightMode)
+            if (c != null) cmd(c.startInNightMode ? "night 1" : "night 0");
         } catch (Throwable t) {
             fail("startService", t);
         }

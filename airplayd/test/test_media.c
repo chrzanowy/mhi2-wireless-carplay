@@ -1319,6 +1319,11 @@ static void ctl_tests(void)
     CHECK(!strcmp(RUN("touch down 1 1"), "err no session"), "no session: refused");
     ans = RUN("status");
     CHECK(!strncmp(ans, "session=none screen=? audio=?", 29) && strstr(ans, "video=off cluster=off audio=none mic=off"), "status line (%s)", ans);
+    CHECK(strstr(ans, " night=?") != NULL, "status: no car day/night yet (%s)", ans);
+    CHECK(!strcmp(RUN("night 1"), "ok") && info_car_night() == 1 && strstr(RUN("status"), " night=1") != NULL,
+          "night without a session: kept (for /info), ok");
+    CHECK(!strncmp(RUN("night 2"), "err usage", 9) && info_car_night() == 1, "night 2 without a session: refused, value kept");
+    info_set_car_night(-1);
     t.active = active_ss;
     for (i = 0; i < 32; i++)
         shared[i] = (uint8_t)(i * 5 + 3);
@@ -3085,13 +3090,6 @@ static void tune_tests(void)
         fputs("prio_audio = 30\n", fp);
         fclose(fp);
         CHECK(ap_conf_load_tune(&c, p, ig, sizeof ig, ap, sizeof ap, err, sizeof err) == 0 && c.prio_audio == 30, "priority 30 taken (the cap)");
-        ap_conf_defaults(&c);
-        fp = fopen(p, "w");
-        fputs("wired_probe = no\n", fp);
-        fclose(fp);
-        CHECK(c.wired_probe == 1 && !strcmp(c.wired_probe_off_path, "/mnt/persist/wlcp/WIRED_PROBE_OFF") &&
-                  ap_conf_load_tune(&c, p, ig, sizeof ig, ap, sizeof ap, err, sizeof err) == 0 && c.wired_probe == 0,
-              "wired_probe tunable (visit 6: A/B of the factory receiver fault), default on with the GEM switch file");
     }
     remove(p);
     {   /* not a regular file: refused at once, never a blocking open (a FIFO without a writer, a directory) */

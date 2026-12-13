@@ -9,13 +9,14 @@ final class AppModel {
     private AppModel() {
     }
 
-    static final int VIEW_MAIN = 0, VIEW_STATUS = 1, VIEW_PHONES = 2, VIEW_CONFIRM = 3;
+    static final int VIEW_MAIN = 0, VIEW_STATUS = 1, VIEW_PHONES = 2, VIEW_CONFIRM = 3, VIEW_CONSENT = 4;
     /** The confirm questions (VIEW_CONFIRM): restart, or Wireless CarPlay Off while a session runs. */
     static final int Q_RESTART = -2, Q_OFF = -3;
     /** The row kinds of the host's Page (TEXT, BUTTON, CHOICE). */
     static final int TEXT = 0, BUTTON = 1, CHOICE = 2;
-    static final int MAX_ROWS = 6;
-    static final int A_NONE = 0, A_STATUS = 1, A_PHONES = 2, A_RESTART = 3, A_CANCEL = 4, A_CHOICE = 10;
+    /** Rows per page: pmcp-ui API 1 (Page.MAX_ROWS) and API 2 (Page2.MAX_ROWS_2, a scrolling page). */
+    static final int MAX_ROWS = 6, MAX_ROWS_2 = 24;
+    static final int A_NONE = 0, A_STATUS = 1, A_PHONES = 2, A_RESTART = 3, A_CANCEL = 4, A_CONSENT = 5, A_CHOICE = 10;
     static final long SAVE_FAILED_SHOW_MS = 60000L, RESTART_WAIT_MS = 30000L;
 
     /** What the worker read (one immutable object per tick, published through one volatile reference). */
@@ -49,6 +50,10 @@ final class AppModel {
         /** VIEW_CONFIRM: which question (Q_RESTART, Q_OFF) and the view to return to. */
         int question;
         int backView = VIEW_MAIN;
+        /** VIEW_CONSENT: the factory consent list read when the page was opened; null = not available. */
+        ConsentList.Entry[] consent;
+        /** Rows the host's page takes: MAX_ROWS (API 1) or MAX_ROWS_2 (API 2). */
+        int maxRows = MAX_ROWS;
     }
 
     static final class RowSpec {
@@ -70,7 +75,8 @@ final class AppModel {
     }
 
     static String title(int view) {
-        return view == VIEW_STATUS ? Texts.TITLE_STATUS : view == VIEW_PHONES ? Texts.TITLE_PHONES : Texts.TITLE_MAIN;
+        return view == VIEW_STATUS ? Texts.TITLE_STATUS : view == VIEW_PHONES ? Texts.TITLE_PHONES
+                : view == VIEW_CONSENT ? Texts.TITLE_CONSENT : Texts.TITLE_MAIN;
     }
 
     /** Pending choices end when their write is done (failed: "Settings could not be saved." for a minute); a restart
@@ -136,8 +142,9 @@ final class AppModel {
 
     static RowSpec[] rows(Snapshot s, Ui ui, long now) {
         if (ui.view == VIEW_STATUS) return statusRows(s, ui, now);
-        if (ui.view == VIEW_PHONES) return phoneRows(s);
+        if (ui.view == VIEW_PHONES) return phoneRows(s, ui.maxRows);
         if (ui.view == VIEW_CONFIRM) return confirmRows(ui);
+        if (ui.view == VIEW_CONSENT) return consentRows(ui.consent, ui.maxRows);
         return mainRows(s, ui, now);
     }
 
@@ -194,8 +201,49 @@ final class AppModel {
             new RowSpec(BUTTON, Texts.ROW_RESTART, "", A_RESTART, null, -1)};
     }
 
-    /** 1.7: one row per phone (newest first), then "Other CarPlay pairings: K"; more than 6 rows: 5 and "+K more". */
-    static RowSpec[] phoneRows(Snapshot s) {
+    /** 1.7: one row per phone (newest first), then "Other CarPlay pairings: K"; more than max-1 rows: max-2 and "+K more"
+     *  (API 1, max 6: 4 and "+K more"); the last row is always the button to the factory CarPlay consent list (car
+     *  2026-12-11). */
+    static RowSpec[] phoneRows(Snapshot s, int max) {
+        RowSpec[] p = phoneList(s, max - 1);
+        RowSpec[] out = new RowSpec[p.length + 1];
+        System.arraycopy(p, 0, out, 0, p.length);
+        out[p.length] = new RowSpec(BUTTON, Texts.ROW_CONSENT, "", A_CONSENT, null, -1);
+        return out;
+    }
+
+    /** The factory consent list (newest first): one row per entry, more than max: max-1 and "+K more"; read only. The
+     *  factory keeps at most 10 entries, so API 2 (24 rows) shows them all. */
+    static RowSpec[] consentRows(ConsentList.Entry[] c, int max) {
+        if (c == null) return new RowSpec[] {new RowSpec(TEXT, Texts.CONSENT_NA, "", A_NONE, null, -1)};
+        if (c.length == 0) return new RowSpec[] {new RowSpec(TEXT, Texts.CONSENT_EMPTY, "", A_NONE, null, -1)};
+        int n = c.length > max ? max - 1 : c.length;
+        RowSpec[] out = new RowSpec[c.length > max ? max : c.length];
+        for (int i = 0; i < n; i++) out[i] = new RowSpec(TEXT, consentLabel(c[i]), consentValue(c[i]), A_NONE, null, -1);
+        if (c.length > max) {
+            out[max - 1] = new RowSpec(TEXT, "+".concat(String.valueOf(c.length - n)).concat(Texts.MORE_CONSENT), "",
+                    A_NONE, null, -1);
+        }
+        return out;
+    }
+
+    static String consentLabel(ConsentList.Entry e) {
+        String a = e.address == null ? "" : e.address;
+        if (a.equals(WlRuntime.CONSENT_ADDRESS)) return Texts.CONSENT_OURS;
+        String tail = a.length() >= 2 ? "..:".concat(a.substring(a.length() - 2)) : "..:?";
+        if (e.name != null && e.name.length() > 0) return e.name.concat(" ").concat(tail);
+        return "Phone ".concat(tail);
+    }
+
+    /** The last connection method (DSI CONNECTIONMETHOD_*), and "blocked" for a blacklisted entry. */
+    static String consentValue(ConsentList.Entry e) {
+        int m = e.lastMethod;
+        String t = m == 4 ? "CarPlay" : m == 2 ? "CarPlay (unverified)" : m == 8 ? "Android Auto" : m == 1 ? "MirrorLink"
+                : m == 32 ? "CarLife" : m == 16 ? "CarPlay (wrong port)" : "method ".concat(String.valueOf(m));
+        return e.blacklisted ? t.concat("  blocked") : t;
+    }
+
+    private static RowSpec[] phoneList(Snapshot s, int max) {
         PhonesFile p = s.phones;
         int others = 0;
         if (s.peers != null) {
@@ -209,9 +257,9 @@ final class AppModel {
         String[] btOnly = btOnly(s);
         int total = p.n + btOnly.length + (others > 0 ? 1 : 0);
         if (total == 0) return new RowSpec[] {new RowSpec(TEXT, Texts.NO_PHONES, "", A_NONE, null, -1)};
-        int shownRows = total > MAX_ROWS ? MAX_ROWS : total;
+        int shownRows = total > max ? max : total;
         RowSpec[] out = new RowSpec[shownRows];
-        int listed = total > MAX_ROWS ? MAX_ROWS - 1 : total;
+        int listed = total > max ? max - 1 : total;
         for (int i = 0; i < listed; i++) {
             int j = p.n - 1 - i;
             int k = i - p.n;
@@ -220,8 +268,8 @@ final class AppModel {
                     "CP no  BT yes", A_NONE, null, -1);
             else out[i] = new RowSpec(TEXT, Texts.OTHER_PAIRINGS.concat(String.valueOf(others)), "", A_NONE, null, -1);
         }
-        if (total > MAX_ROWS) {
-            out[MAX_ROWS - 1] = new RowSpec(TEXT, "+".concat(String.valueOf(total - listed)).concat(Texts.MORE), "",
+        if (total > max) {
+            out[max - 1] = new RowSpec(TEXT, "+".concat(String.valueOf(total - listed)).concat(Texts.MORE), "",
                     A_NONE, null, -1);
         }
         return out;

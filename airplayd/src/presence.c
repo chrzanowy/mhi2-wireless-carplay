@@ -1,17 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
-/* Wired iPhone, factory receiver and hotspot address checks, see presence.h. */
+/* Wired iPhone and hotspot address checks, see presence.h. */
 #include "presence.h"
 #include "ap_net.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
-#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <ctype.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -75,64 +73,8 @@ const char *presence_kind(int kind)
     case PRESENCE_DEV: return "wired iPhone: device node";
     case PRESENCE_FS: return "wired iPhone: /fs entry";
     case PRESENCE_PPS: return "wired iPhone: PPS device object";
-    case PRESENCE_PORT: return "another receiver listens on the control port";
     default: return "none";
     }
-}
-
-/* 1 when something accepts a TCP connection on a:port within PRESENCE_PROBE_TIMEOUT_MS; nothing is bound (the kernel picks an
-   ephemeral source port), the connection is closed at once */
-static int connect_busy(struct in_addr a, unsigned port)
-{
-    struct sockaddr_in sa;
-    struct pollfd pf;
-    int fd = socket(AF_INET, SOCK_STREAM, 0), busy = 0, fl, err = 0;
-    socklen_t el = sizeof err;
-    if (fd < 0)
-        return 0;
-    fl = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, (fl < 0 ? 0 : fl) | O_NONBLOCK);
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_port = (in_port_t)htons((uint16_t)port);
-    sa.sin_addr = a;
-    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0)
-        busy = 1;
-    else if (errno == EINPROGRESS) {
-        pf.fd = fd;
-        pf.events = POLLOUT;
-        pf.revents = 0;
-        if (poll(&pf, 1, PRESENCE_PROBE_TIMEOUT_MS) == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0)
-            busy = 1;
-    }
-    close(fd);
-    return busy;
-}
-
-int presence_port_busy(unsigned port, const char *skip_addr)
-{
-    struct ifaddrs *list, *i;
-    struct in_addr lo, skip;
-    int busy = 0;
-    lo.s_addr = htonl(INADDR_LOOPBACK);
-    skip.s_addr = 0;
-    if (skip_addr && *skip_addr)
-        inet_pton(AF_INET, skip_addr, &skip);
-    if (lo.s_addr != skip.s_addr && connect_busy(lo, port))
-        return 1;
-    if (getifaddrs(&list) != 0)
-        return 0;
-    for (i = list; i && !busy; i = i->ifa_next) {
-        struct in_addr a;
-        if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET || !(i->ifa_flags & IFF_UP))
-            continue;
-        a = ((const struct sockaddr_in *)(const void *)i->ifa_addr)->sin_addr;
-        if (a.s_addr == skip.s_addr || a.s_addr == lo.s_addr || a.s_addr == htonl(INADDR_ANY))
-            continue;
-        busy = connect_busy(a, port);
-    }
-    freeifaddrs(list);
-    return busy;
 }
 
 int presence_if_addr(const char *ifname, char out[40])
@@ -183,48 +125,21 @@ int presence_write_state(const char *path, const char *state, const char *addr, 
 /* ---- the checker thread (presence.h) ---- */
 static pthread_mutex_t g_pw_mx = PTHREAD_MUTEX_INITIALIZER;
 static const ap_conf *g_pw_conf;
-static unsigned g_pw_port;
-static int g_pw_probe;
-static char g_pw_skip[40];
-/* the skip address the last PRESENCE_PORT result was probed with (visit 5, car 2026-11-29: the receiver bound the hotspot
-   address, the thread probed once more with the old skip "" before the main loop handed it the new one, found our own fresh
-   listener and the receiver yielded to itself for another ~8 s) */
-static char g_pw_kind_skip[40];
 static int g_pw_kind;
 static uint64_t g_pw_stamp, g_pw_t0;
 
 static void *presence_thread(void *arg)
 {
-    uint64_t probe_ns = 0;
-    int probe_busy = 0;
-    char probe_skip[40] = "";
     sigset_t all;
     (void)arg;
     sigfillset(&all);
     pthread_sigmask(SIG_BLOCK, &all, NULL); /* signals stay with the main loop */
     for (;;) {
-        char skip[40];
         struct timespec ts;
+        int kind = presence_wired(g_pw_conf);
         uint64_t now = ap_now_ns();
-        int kind;
-        pthread_mutex_lock(&g_pw_mx);
-        memcpy(skip, g_pw_skip, sizeof skip);
-        pthread_mutex_unlock(&g_pw_mx);
-        kind = presence_wired(g_pw_conf);
-        if (!kind && g_pw_probe) { /* connect probe (no bind), at most every PRESENCE_PROBE_MS */
-            /* a new skip address (the receiver bound or let go) probes at once: a result for the old one is not reused */
-            if (!probe_ns || now - probe_ns >= (uint64_t)PRESENCE_PROBE_MS * 1000000ull || strcmp(skip, probe_skip)) {
-                probe_ns = now ? now : 1;
-                memcpy(probe_skip, skip, sizeof probe_skip);
-                probe_busy = presence_port_busy(g_pw_port, skip);
-            }
-            if (probe_busy)
-                kind = PRESENCE_PORT;
-        }
-        now = ap_now_ns();
         pthread_mutex_lock(&g_pw_mx);
         g_pw_kind = kind;
-        memcpy(g_pw_kind_skip, probe_skip, sizeof g_pw_kind_skip);
         g_pw_stamp = now ? now : 1;
         pthread_mutex_unlock(&g_pw_mx);
         ts.tv_sec = PRESENCE_CHECK_MS / 1000;
@@ -234,14 +149,12 @@ static void *presence_thread(void *arg)
     return NULL;
 }
 
-int presence_start(const ap_conf *c, unsigned port, int probe)
+int presence_start(const ap_conf *c)
 {
     pthread_t t;
     pthread_attr_t a;
     int r;
     g_pw_conf = c;
-    g_pw_port = port;
-    g_pw_probe = probe;
     g_pw_t0 = ap_now_ns();
     if (pthread_attr_init(&a) != 0)
         return -1;
@@ -251,16 +164,13 @@ int presence_start(const ap_conf *c, unsigned port, int probe)
     return r == 0 ? 0 : -1;
 }
 
-int presence_get(const char *skip, uint64_t now_ns, uint64_t *age_ns)
+int presence_get(uint64_t now_ns, uint64_t *age_ns)
 {
     int kind;
     uint64_t stamp, lim = (uint64_t)PRESENCE_STALE_MS * 1000000ull;
     pthread_mutex_lock(&g_pw_mx);
-    snprintf(g_pw_skip, sizeof g_pw_skip, "%s", skip ? skip : "");
     kind = g_pw_kind;
     stamp = g_pw_stamp;
-    if (kind == PRESENCE_PORT && strcmp(g_pw_kind_skip, g_pw_skip))
-        kind = PRESENCE_WAIT; /* probed with another skip address (perhaps our own new listener): wait for the next round */
     pthread_mutex_unlock(&g_pw_mx);
     if (!stamp) {
         if (age_ns)

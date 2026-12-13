@@ -25,6 +25,13 @@ public final class WlRuntime implements Runnable {
     /** org.dsi.ifc.smartphoneintegration.Constants: CONNECTIONTYPE_WLAN, CONNECTIONMETHOD_CARPLAYVERIFIED. */
     public static final int TYPE_WLAN = 2;
     public static final int METHOD_CARPLAY_VERIFIED = 4;
+    static final String SEED_SWITCH = "SI_SEED_OFF";
+    /** The factory device address of our wireless device, the same for every phone and unit (locally administered,
+     *  "WLCP"): the factory consent list (SiPort.ensureKnown) compares by address only, so one entry, kept known at each
+     *  session, means no "new device" popup for any wireless session. The phone's own address stays in Session (HFP drop,
+     *  the same-address check against native devices). */
+    static final String CONSENT_ADDRESS = "02:57:4C:43:50:01";
+    private String seededSession;
 
     public static final String SESSION = "/ramdisk/wlcp/hmi/session";
     public static final String REQUEST = "/ramdisk/wlcp/hmi/request";
@@ -51,6 +58,7 @@ public final class WlRuntime implements Runnable {
     private BtPort bt;                   // trusted-list reads for btPub and btWatch; null: neither runs
     private BtTrustedPublisher btPub;    // APP-DESIGN 2.4; null: not available
     private BtDeleteWatch btWatch;       // DESIGN "Bluetooth delete watch"; null: not available
+    private BtReconnect btRe;            // DESIGN "Bluetooth reconnect"; null: not available
     private String btSwitch;             // BT_DELETE_WATCH_OFF: the watch, bt-trusted and the trusted-list reads
     private boolean btSwitched;          // that switch was seen: none of them runs until the next start
     private long btUpAt = -1L;           // when the phone module's Bluetooth target was first seen; -1: not yet
@@ -132,6 +140,11 @@ public final class WlRuntime implements Runnable {
             } catch (Throwable t) {
                 // bt-trusted and the delete watch unavailable: nothing else depends on them
             }
+            try {
+                instance.setBtReconnect(new BtReconnect(new FactoryBtReconnect(), fbt, f));
+            } catch (Throwable t) {
+                // reconnect trace and priorised device unavailable: nothing else depends on them
+            }
         }
         return instance;
     }
@@ -139,6 +152,11 @@ public final class WlRuntime implements Runnable {
     /** Before attach: the V5-10 HFP drop (HfpDrop), run on the poll thread after the SI reports. */
     void setHfpDrop(HfpDrop h) {
         hfp = h;
+    }
+
+    /** Before attach: the Bluetooth reconnect trace and priorised device (null: none). */
+    void setBtReconnect(BtReconnect r) {
+        btRe = r;
     }
 
     /** Before attach: the trusted-list publisher and the Bluetooth delete watch (either may be null). */
@@ -212,6 +230,7 @@ public final class WlRuntime implements Runnable {
         }
         log("attach ids=".concat(ints(r)));
         if (btWatch != null) btWatch.attach();   // next to the SI pair; guarded inside: a failure switches only the watch off
+        if (btRe != null) btRe.attach();         // the same; a failure switches only the reconnect trace off
     }
 
     public void detach() {
@@ -350,6 +369,7 @@ public final class WlRuntime implements Runnable {
         if (cp != null) cp.afterSi(s, hotspotWant, now);
         if (hfp != null) hfp.poll(held, live, now);
         btStep(now);
+        if (btRe != null) btRe.poll(held, live, now);
         writeStateFile();
     }
 
@@ -399,6 +419,7 @@ public final class WlRuntime implements Runnable {
         try {
             if (btWatch != null) btWatch.detach();
             if (btPub != null) btPub.clear();
+            if (btRe != null) btRe.detach();
         } catch (Throwable t) {
             // never
         }
@@ -447,10 +468,13 @@ public final class WlRuntime implements Runnable {
     private void publish() {
         Device[] list;
         boolean ours;
+        Session s;
         synchronized (lock) {
             list = merged(lastNative == null ? new Device[0] : lastNative);
             ours = state.visible();
+            s = state.session();
         }
+        if (ours && s != null) seed(s);
         injecting = Thread.currentThread();
         try {
             port.publishDevices(list);
@@ -460,6 +484,24 @@ public final class WlRuntime implements Runnable {
             log("publish failed: ".concat(String.valueOf(t)));
         } finally {
             injecting = null;
+        }
+    }
+
+    /** Before our device is listed: the factory last-connected list holds our device (CONSENT_ADDRESS) as a known,
+     *  not blacklisted CarPlay device (SiPort.ensureKnown), checked once per session; switch SI_SEED_OFF next to the kill
+     *  switch turns it off. A failure only logs. */
+    private void seed(Session s) {
+        if (s.id.equals(seededSession)) return;
+        seededSession = s.id;
+        if (files.exists(files.switchPath(SEED_SWITCH))) {
+            log("consent list: SI_SEED_OFF: not touched");
+            return;
+        }
+        try {
+            log("consent list: ".concat(String.valueOf(port.ensureKnown(DEVICE_ID, s.name, TYPE_WLAN, CONSENT_ADDRESS,
+                    METHOD_CARPLAY_VERIFIED))));
+        } catch (Throwable t) {
+            log("consent list: failed: ".concat(String.valueOf(t)));
         }
     }
 
@@ -539,6 +581,7 @@ public final class WlRuntime implements Runnable {
         try {
             if (btWatch != null) btWatch.switchOff("wl off");
             if (btPub != null) btPub.clear();
+            if (btRe != null) btRe.switchOff("wl off");
         } catch (Throwable t) {
             // never
         }
@@ -612,7 +655,8 @@ public final class WlRuntime implements Runnable {
         return out;
     }
 
-    /** base + our device, when it is visible and no native device has the same address. Caller holds the lock. */
+    /** base + our device (address CONSENT_ADDRESS), when it is visible and no native device has the phone's address.
+     *  Caller holds the lock. */
     Device[] merged(Device[] base) {
         Session s = state.session();
         if (!state.visible() || s == null) return base;
@@ -621,7 +665,7 @@ public final class WlRuntime implements Runnable {
         }
         Device[] out = new Device[base.length + 1];
         System.arraycopy(base, 0, out, 0, base.length);
-        out[base.length] = new Device(DEVICE_ID, s.name, TYPE_WLAN, s.address, METHOD_CARPLAY_VERIFIED);
+        out[base.length] = new Device(DEVICE_ID, s.name, TYPE_WLAN, CONSENT_ADDRESS, METHOD_CARPLAY_VERIFIED);
         return out;
     }
 

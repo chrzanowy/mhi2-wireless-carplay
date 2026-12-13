@@ -47,30 +47,26 @@ else
     if command -v shasum >/dev/null 2>&1; then H1="shasum -a 1"; H256="shasum -a 256"; else H1=sha1sum; H256=sha256sum; fi
     S1=$($H1 "$FAKEBT" | awk '{print $1}'); S256=$($H256 "$FAKEBT" | awk '{print $1}'); SZ=$(wc -c < "$FAKEBT" | tr -d ' ')
     echo "$S1 $S256 $SZ" > "$WORK/pin"
-    # placeholder configs of the host tests (never the user's private ones), with the keys of the in-session iAP2 link
-    cat > "$WORK/wlcpd-test.conf" <<'CEOF'
-# placeholder config of the host tests (no real value)
-name = Placeholder Unit
-model = PH-MODEL-1
-manufacturer = Placeholder Maker
-serial = PLACEHOLDERSERIAL0001
-firmware = 0.0.1
-hardware = 0.0.1
-bt_addr = 00:11:22:33:44:55
-wifi_source = uaputl
-log_level = info
-session_port = 57343
-ident_route_guidance = yes
-CEOF
-    cat > "$WORK/airplayd-test.conf" <<'CEOF'
-# placeholder airplayd config of the host tests (no real value)
-name = Placeholder Car
-device_id = 02:00:00:00:00:42
-setup_code = 3939
-features = 0x6144540380
-source_version = 950.7.1
-iap2_session = yes
-CEOF
+    # the full configs of an earlier install (cards before the templates carried the identity in them): placeholder values only
+    # (locally administered addresses), odd spacing and quotes on purpose: WL install must copy the identity lines byte for byte
+    { echo "# placeholder config of the host tests (no real value)"; echo "name = Placeholder Unit"; echo "model=PH-MODEL-1"
+      echo "  manufacturer = \"Placeholder Maker\""; echo "serial = PLACEHOLDERSERIAL0001"; echo "firmware = 0.0.1"; echo "hardware = 0.0.1"
+      echo "bt_addr = 02:00:00:00:00:55"; echo "wifi_source = uaputl"; echo "log_level = info"; echo "session_port = 57343"
+      echo "start_device_id = 02:00:00:00:00:42"; echo "ident_route_guidance = yes"; echo "uaputl_path = /mnt/app/armle/sbin/uaputl"; } > "$WORK/wlcpd-old.conf"
+    { echo "# placeholder airplayd config of the host tests (no real value)"; echo "name = Placeholder Car"; echo "device_id = 02:00:00:00:00:42"
+      echo "setup_code = 3939"; echo "features = 0x6144540380"; echo "bt_id = 02:00:00:00:00:55"; echo "iap2_session = yes"
+      echo "log_path = /mnt/ota/wlcp/logs/airplayd.log"; } > "$WORK/airplayd-old.conf"
+    { echo "# made by the card builder from the private airplayd config (no wlcp-bonjour config was given)"; echo "name = Placeholder Car"
+      echo "device_id = 02:00:00:00:00:42"; echo "port = 5000"; } > "$WORK/bonjour-old.conf"
+    # the identity of the test unit's Bluetooth address (made on the unit by wlcp-guard; the reference: wlcp_card.identity_from_bt)
+    TADDR=02:00:00:00:00:01
+    PYC - "$R" "$WORK/idref" "$TADDR" <<'PYEOF2' || { echo "identity reference failed"; exit 255; }
+import pathlib, sys
+sys.path.insert(0, sys.argv[1] + "/card"); import wlcp_card as C
+d = pathlib.Path(sys.argv[2]); d.mkdir()
+for n, b in C.identity_from_bt(sys.argv[3]).items():
+    (d / (n + ".conf")).write_bytes(b)
+PYEOF2
     # fake wlcpd: a shell script that writes its pid file and log like the real one; WLCP_FAKE_WD_REC: where it records its
     # environment, a child's and its pids; its pid file in WLCP_FAKE_WD_DIR (the ramdisk dir), its log in WLCP_FAKE_WD_LOGDIR (the
 # persistent log dir, made when missing, like the real one's log_path); the heartbeat wlcpd.hb every 0.1 s (hb-wlcpd of the record directory: none = an older
@@ -132,8 +128,8 @@ done
 WEOF
     printf '\177ELF fake bridge library of the host tests\n' > "$WORK/fake-lib"
     WD=$WORK/wlcp
-    FK_ARGS=(--test-build --stock-sha1 "$S1" --stock-sha256 "$S256" --stock-size "$SZ" --wlcpd-conf "$WORK/wlcpd-test.conf" --wlcpd-bin "$WORK/fake-wlcpd"
-             --airplayd-conf "$WORK/airplayd-test.conf" --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib")
+    FK_ARGS=(--test-build --stock-sha1 "$S1" --stock-sha256 "$S256" --stock-size "$SZ" --wlcpd-bin "$WORK/fake-wlcpd"
+             --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib")
     PYC "$R/card/gen_wlcp.py" "$WD" "${FK_ARGS[@]}" > "$WORK/gen.out" 2>&1 \
         && ok "test build of wlcp/ generated ($(cat "$WORK/gen.out"))" || { bad "generator failed"; cat "$WORK/gen.out"; exit 255; }
     # a second build of the same inputs: the same version (the version is a hash of everything on the card)
@@ -141,10 +137,9 @@ WEOF
         && ok "the same inputs give the same version" || bad "version not reproducible: $(cat "$WORK/gen2.out")"
     V0=$(sed -n 's/^WLCP_VERSION="\(.*\)"$/\1/p' "$WD/wlcp.sh")
     echo "$V0" | grep -Eq '^wlcp-20[0-9]{10}-test$' && ok "a test build is named by date: $V0 (wlcp-YYYYMMDDHHMM-test)" || bad "test build version: '$V0'"
-    # the Mac test card (--start-target): the private wlcpd config must carry the key and version of the test receiver
-    { cat "$WORK/wlcpd-test.conf"; echo "start_public_key = 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"; echo "start_source_version = 950.7.1"; } > "$WORK/wlcpd-mac.conf"
-    PYC "$R/card/gen_wlcp.py" "$WORK/wlcp-mac" --test-build --stock-sha1 "$S1" --stock-sha256 "$S256" --stock-size "$SZ" --wlcpd-conf "$WORK/wlcpd-mac.conf" --wlcpd-bin "$WORK/fake-wlcpd" \
-        --airplayd-conf "$WORK/airplayd-test.conf" --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib" --start-target 10.173.189.20:7100 --no-auto-fw > "$WORK/gen-mac.out" 2>&1 \
+    # the Mac test card (--start-target): the wlcpd template carries the key file and version CarPlayStartSession needs
+    PYC "$R/card/gen_wlcp.py" "$WORK/wlcp-mac" --test-build --stock-sha1 "$S1" --stock-sha256 "$S256" --stock-size "$SZ" --wlcpd-bin "$WORK/fake-wlcpd" \
+        --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib" --start-target 10.173.189.20:7100 --no-auto-fw > "$WORK/gen-mac.out" 2>&1 \
         && ok "test build of wlcp/ with the Mac test (--start-target, --no-auto-fw) generated" || { bad "generator with the Mac test failed"; cat "$WORK/gen-mac.out"; }
     # the GEM menu: exactly these buttons, these labels (the GEM texts the car steps quote)
     PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 25 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
@@ -163,8 +158,8 @@ want = [
  ("wldrv-stock", "wldrv-stock", "WL Wi-Fi driver: stock (deletes the trial switch and the driver file)"),
  ("wl-uninstall", "wl-uninstall", "WL uninstall: factory Bluetooth stack back (verified); switches, pairing and logs stay")]
 sw = [("receiver", "RECEIVER_DISABLED"), ("auto-fw", "AUTO_FW_DISABLED"), ("fw-watch", "FW_WATCH_DISABLED"), ("mdnsd", "MDNSD_DISABLED"), ("hmi", "HMI_DISABLED"),
-      ("bt-delete", "BT_DELETE_WATCH_OFF"), ("metadata", "METADATA_TRIAL"), ("video", "VIDEO_ON"), ("audio", "AUDIO_ON"), ("mic", "MIC_ON"), ("display", "DISPLAY_ON"),
-      ("bt-client", "BT_CLIENT_ON"), ("bt-release", "BT_RELEASE_ON"), ("wired-probe", "WIRED_PROBE_OFF")]
+      ("bt-delete", "BT_DELETE_WATCH_OFF"), ("bt-prio", "BT_PRIO_OFF"), ("metadata", "METADATA_TRIAL"), ("video", "VIDEO_ON"), ("audio", "AUDIO_ON"), ("mic", "MIC_ON"), ("display", "DISPLAY_ON"),
+      ("bt-client", "BT_CLIENT_ON"), ("bt-release", "BT_RELEASE_ON")]
 want += [("sw-" + n, "switch " + n, "WL switch %s on/off (toggles /mnt/persist/wlcp/%s; shows every switch)" % (n, f)) for n, f in sw]
 def menu(d):
     out = {}
@@ -182,9 +177,9 @@ for n, (a, l) in got.items():
 for gone in ("wifi-test", "wl-diag", "bt-on", "bt-confirm", "bt-retry", "fw-status", "fw-open", "fw-close", "wifi-shape", "nvss", "display-restore", "textprobe", "bt-remove", "bt-status", "bt-log-save"):
     assert not [n for n in got if n.startswith(gone)], gone
 PYEOF
-    # the payload: the wrapper of unit/, the guard, the firewall script, the configs = private + card lines, the media overlays
-    PYC - "$R" "$WORK" <<'PYEOF' && ok "payload: wrapper = unit/btstack.wrapper.sh, guard, bridge library and daemons as given, configs = private + card lines, media overlays, firewall script = fw definitions + watcher body; manifest rows in order" || bad "payload"
-import hashlib, pathlib, sys
+    # the payload: the wrapper of unit/, the guard, the firewall script, the configs = templates + card lines, the media overlays
+    PYC - "$R" "$WORK" <<'PYEOF' && ok "payload: wrapper = unit/btstack.wrapper.sh, guard, bridge library and daemons as given, configs = templates + card lines (no identity), media overlays, firewall script = fw definitions + watcher body; manifest rows in order" || bad "payload"
+import hashlib, pathlib, re, sys
 R, W = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); sys.path.insert(0, str(R / "card"))
 import wlcp_card as C
 pb = W / "wlcp/payload/bt"
@@ -193,15 +188,15 @@ assert (pb / "wlcp-guard.sh").read_bytes() == (R / "unit/wlcp-guard.sh").read_by
 assert (pb / "libwlcp_bthook_bridge.so").read_bytes() == (W / "fake-lib").read_bytes()
 fake = (W / "fake-rxd").read_bytes()
 assert (pb / "airplayd").read_bytes() == fake == (pb / "wlcp-bonjour").read_bytes() and (pb / "wlcpd").read_bytes() == (W / "fake-wlcpd").read_bytes()
-assert (pb / "wlcpd.conf").read_bytes() == (W / "wlcpd-test.conf").read_bytes()
+assert (pb / "wlcpd.conf").read_bytes() == (R / "card/templates/wlcpd.conf").read_bytes()
 ac = (pb / "airplayd.conf").read_text(); bc = (pb / "wlcp-bonjour.conf").read_text()
-assert ac.startswith((W / "airplayd-test.conf").read_text())
+assert ac.startswith((R / "card/templates/airplayd.conf").read_text())
 for l in ("log_path = /mnt/ota/wlcp/logs/airplayd.log", "log_cap_kb = 64", "log_floor_kb = 1024", "stats_log_path = /mnt/ota/wlcp/logs/airplayd-stats.log",
           "stats_log_kb = 16", "pid_path = /ramdisk/wlcp/airplayd.pid", "pi_file = /mnt/persist/wlcp/pairing/pi",
           "ltsk_file = /mnt/persist/wlcp/pairing/ltsk", "hmi_session_path = /ramdisk/wlcp/hmi/session", "hmi_hint_path = /ramdisk/wlcp/hmi-hint",
           "video_backend = none", "audio_sink = none", "mic_source = none"):
     assert ("\n" + l + "\n") in ac, l
-for l in ("name = Placeholder Car", "device_id = 02:00:00:00:00:42", "port = 5000", "txt.features = 0x44540380,0x61", "txt.srcvers = 950.7.1",
+for l in ("port = 5000", "txt.features = 0x44540380,0x61", "txt.srcvers = 950.7.1",
           "log_path = /mnt/ota/wlcp/logs/wlcp-bonjour.log", "pid_path = /ramdisk/wlcp/wlcp-bonjour.pid", "log_cap_kb = 32", "pk_file = /mnt/persist/wlcp/pairing/pk.hex"):
     assert ("\n" + l + "\n") in bc, l
 for sw, line in (("video", "video_backend = nvss"), ("audio", "audio_sink = nvaudio"), ("mic", "mic_source = nvaudio"), ("display", "video_dmdt = yes")):
@@ -220,7 +215,7 @@ for l in m.split("\n"):
     assert hashlib.sha256(d).hexdigest() == h and len(d) == int(s) and (h + " " + hashlib.sha1(d).hexdigest()) in t, k
 assert sorted(p.name for p in pb.iterdir()) == sorted(l.split()[3][3:] for l in m.split("\n"))
 blk = t.split("WLCPD_UAP='\n", 1)[1].split("\n'\n", 1)[0].split("\n")
-conf = (W / "wlcpd-test.conf").read_bytes()
+conf = (R / "card/templates/wlcpd.conf").read_bytes()
 assert [l.split()[0] for l in blk] == ["/mnt/app/armle/sbin", "/sbin", "/usr/sbin", "/bin", "/usr/bin"], blk
 for l in blk:
     d, h, n = l.split(); c = conf + ("uaputl_path = %s/uaputl\n" % d).encode()
@@ -229,6 +224,11 @@ sw = t.split("SWITCHES='\n", 1)[1].split("\n'\n", 1)[0].split("\n")
 assert [l.split()[0] for l in sw] == [n for n, _, _ in C.SWITCHES] and all(l.split()[2] == ("on" if l.split()[0] in C.INVERTED else "off") for l in sw)
 assert 'DEFAULT_ON_FRESH="VIDEO_ON BT_CLIENT_ON BT_RELEASE_ON"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON"' in t
 assert "@@" not in t
+g = (R / "unit/wlcp-guard.sh").read_text()
+assert ("\n" + g[g.index("\nID_AWK='") + 1:g.index("\n", g.index("\n}'", g.index("\nID_AWK='")) + 1)]) in t, "ID_AWK of the guard not in wlcp.sh"
+for d, keys in C.IDENTITY_KEYS.items():
+    for k in keys:
+        assert not re.search(r"(?m)^[ \t]*%s[ \t]*=" % re.escape(k), (pb / (d + ".conf")).read_text()), (d, k)
 assert C.WLCPD_FIXED["log_path"] == "/mnt/ota/wlcp/logs/wlcpd.log" and C.WLCPD_FIXED["pid_path"] == "/ramdisk/wlcp/wlcpd.pid"
 assert not [l for l in ac.splitlines() + bc.splitlines() if l.startswith(("log_path", "stats_log_path")) and "/ramdisk/" in l]
 mm = (W / "wlcp-mac/wlcp.sh").read_text().split("MANIFEST='\n", 1)[1].split("\n'\n", 1)[0]
@@ -238,21 +238,19 @@ ov = (W / "wlcp-mac/payload/bt/wlcpd-mac.conf").read_text()
 assert [l.split(" = ")[0] for l in ov.splitlines() if l and not l.startswith("#")] == ["send_start_session", "start_ip", "start_port"]
 assert "start_ip = 10.173.189.20\n" in ov and "start_port = 7100\n" in ov
 PYEOF
-    # the builder: refusals that never print a value of a config; the in-session link keys; the pins; never into the repository
-    PYC - "$R" "$WORK" <<'PYEOF' && ok "builder: both private configs required; wlcpd and receiver configs that move a card path, turn a test feature on, name an unknown key, disagree with each other (names, session port) or use a port the firewall does not open are refused without any value; session_port, ident_route_guidance and iap2_session accepted" || bad "builder refusals"
+    # the builder: refusals that never print a value of a template; the in-session link keys; the pins; never into the repository
+    PYC - "$R" "$WORK" <<'PYEOF' && ok "builder: templates with an identity key or a secret, that move a card path, turn a test feature on, name an unknown key, disagree with each other (session port) or use a port the firewall does not open are refused without any value; other templates for test builds only; the identity derivation; session_port, ident_route_guidance and iap2_session accepted" || bad "builder refusals"
 import os, pathlib, re, shutil, sys
 R, W = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); sys.path.insert(0, str(R / "card"))
 import wlcp_card as C
 SECRET = "SeCrEtVaLuE4242"
-wbase = (W / "wlcpd-test.conf").read_bytes(); abase = (W / "airplayd-test.conf").read_bytes()
+wbase = (R / "card/templates/wlcpd.conf").read_bytes(); abase = (R / "card/templates/airplayd.conf").read_bytes()
 fk = dict(test_build=True, wlcpd_bin=W / "fake-wlcpd", airplayd_bin=W / "fake-rxd", bonjour_bin=W / "fake-rxd", bridge_lib=W / "fake-lib")
-def gen(wconf=wbase, aconf=abase, bconf=None, **kw):
-    a = W / "t-ap.conf"; a.write_bytes(aconf); w = W / "t-wd.conf"; w.write_bytes(wconf); b = None
-    if bconf is not None:
-        b = W / "t-bj.conf"; b.write_bytes(bconf)
+def gen(wconf=wbase, aconf=abase, **kw):
+    a = W / "t-ap.conf"; a.write_bytes(aconf); w = W / "t-wd.conf"; w.write_bytes(wconf)
     o = W / "never"; shutil.rmtree(o, ignore_errors=True)
     args = dict(fk); args.update(kw)
-    C.generate(o, wlcpd_conf=args.pop("wlcpd_conf", w), airplayd_conf=args.pop("airplayd_conf", a), bonjour_conf=b, **args)
+    C.generate(o, wlcpd_tpl=args.pop("wlcpd_tpl", w), airplayd_tpl=args.pop("airplayd_tpl", a), **args)
     return o
 def refused(want, **kw):
     try:
@@ -261,10 +259,16 @@ def refused(want, **kw):
         m = str(e); assert want in m and SECRET not in m, (want, m); return
     raise AssertionError("accepted: " + want)
 S = SECRET.encode()
-refused("sets pid_path", wconf=wbase + b"serial = %s\npid_path = /tmp/%s\n" % (S, S))
+for k in C.IDENTITY_KEYS["wlcpd"]:
+    refused("sets %s, a key of the per-car identity" % k, wconf=wbase + b"%s = %s\n" % (k.encode(), S))
+for k in C.IDENTITY_KEYS["airplayd"]:
+    refused("sets %s, a key of the per-car identity" % k, aconf=abase + b"%s = %s\n" % (k.encode(), S))
+for k in C.NEVER_IN_TEMPLATE["wlcpd"]:
+    refused("sets %s, a secret" % k, wconf=wbase + b"  %s=%s\n" % (k.encode(), S))
+refused("sets pid_path", wconf=wbase + b"pid_path = /tmp/%s\n" % S)
 refused("sets bridge_port", wconf=wbase + b"bridge_port = 4242\n")
-refused("has no '='", wconf=wbase + b"wifi_passphrase = %s\n%s\n" % (S, S))
-refused("too large", wconf=wbase + b"# " + b"x" * 290 + b"\n" + (b"# " + b"y" * 200 + b"\n") * 85)
+refused("has no '='", wconf=wbase + b"%s\n" % S)
+refused("too large", wconf=wbase + b"# " + b"x" * 290 + b"\n" + (b"# " + b"y" * 200 + b"\n") * 75)
 refused("session_port equals bridge_port", wconf=wbase + b"session_port = 57342\n")
 refused("session_port is not airplayd's iap2_session_port", wconf=wbase + b"session_port = 0\n")
 refused("session_port is not airplayd's iap2_session_port", aconf=abase + b"iap2_session_port = 57399\n")
@@ -275,22 +279,18 @@ refused("test setting", aconf=abase + b"auth_signer = fake\n")
 refused("test setting", aconf=abase + b"allow_ephemeral_ports = yes\n")
 refused("unknown key secret_key_x", aconf=abase + b"secret_key_x = 1\n")
 refused("has no '='", aconf=abase + b"%s\n" % S)
-refused("name is not set", aconf=b"device_id = 02:00:00:00:00:42\n")
-refused("differs from the airplayd config", bconf=b"name = %s\ndevice_id = 02:00:00:00:00:42\n" % S)
-refused("port to another value", bconf=b"name = Placeholder Car\ndevice_id = 02:00:00:00:00:42\nport = 5001\n")
 refused("event_port is not a TCP port the hotspot firewall opens", aconf=abase + b"event_port = 5002\n")
 refused("screen_port is not a TCP port", aconf=abase + b"screen_port = 0\n")
 refused("keepalive_port is not a UDP port", aconf=abase + b"keepalive_port = 5020\n")
 refused("audio_port_base is not a UDP port", aconf=abase + b"audio_port_base = 7071\n")
 refused("data_port is not a TCP port", aconf=abase + b"data_port = 6020\n")
-refused("needs both private configs", wlcpd_conf=None)
-refused("needs both private configs", airplayd_conf=None)
 refused("test builds only", test_build=False)
-# accepted: the in-session link off on both sides, on with the default port, a given bonjour config that agrees
+refused("test builds only", test_build=False, bridge_lib=None, wlcpd_bin=None, airplayd_bin=None, bonjour_bin=None)
+# accepted: the in-session link off on both sides, on with another port
 gen(wconf=wbase.replace(b"session_port = 57343\n", b""), aconf=abase.replace(b"iap2_session = yes\n", b"iap2_session = no\n"))
-gen(wconf=wbase + b"session_port = 57400\nident_route_guidance_bt = no\n", aconf=abase + b"iap2_session_port = 57400\n")
-o = gen(bconf=b"name = Placeholder Car\ndevice_id = 02:00:00:00:00:42\ntxt.model = PH1,1\n")
-assert "\ntxt.features = 0x44540380,0x61\n" in (o / "payload/bt/wlcp-bonjour.conf").read_text()
+o = gen(wconf=wbase + b"session_port = 57400\nident_route_guidance_bt = no\n", aconf=abase + b"iap2_session_port = 57400\n")
+bj = (o / "payload/bt/wlcp-bonjour.conf").read_text()
+assert "\ntxt.features = 0x44540380,0x61\n" in bj and not re.search(r"(?m)^(name|device_id|host_name) *=", bj), bj
 assert C.fw_ports() == ({5000, 5001, 6030, 6031, 7001}, {5353, 6020, 7010, 7070, 7071, 7072, 7073, 7074, 7075}), C.fw_ports()
 tpl = W / "fw-tpl.sh"
 for bad_tpl, want in ((b"FW_UDP='5353'\n", "FW_TCP must be set exactly once"), (b"FW_TCP='5000, 5000'\nFW_UDP='5353'\n", "bad or repeated"),
@@ -300,29 +300,42 @@ for bad_tpl, want in ((b"FW_UDP='5353'\n", "FW_TCP must be set exactly once"), (
         C.rx_fw_check({}, tpl); raise AssertionError("accepted template: " + want)
     except SystemExit as e:
         assert want in str(e), str(e)
-for tgt, conf, want in (("127.0.0.1:7100", "wlcpd-mac.conf", "not a usable"), ("10.173.189.20", "wlcpd-mac.conf", "IPv4:PORT"),
-                        ("10.173.189.20:7100", "wlcpd-test.conf", "start_public_key")):
+nokey = re.sub(rb"(?m)^start_public_key_file = .*\n", b"", wbase)
+for tgt, conf, want in (("127.0.0.1:7100", wbase, "not a usable"), ("10.173.189.20", wbase, "IPv4:PORT"), ("10.173.189.20:7100", nokey, "start_public_key")):
     try:
-        gen(wconf=(W / conf).read_bytes(), start_target=tgt); raise AssertionError("accepted " + tgt)
+        gen(wconf=conf, start_target=tgt); raise AssertionError("accepted " + tgt)
     except SystemExit as e:
         assert want in str(e), (tgt, str(e))
-# never into the repository; a real build carries exactly the pinned prebuilt files
-f = W / "wlcpd-test.conf"; a = W / "airplayd-test.conf"
+# the identity of a fresh unit: the derivation (locally administered unicast, XOR 0x5A), refusals of bad addresses
+i = C.identity_from_bt("02:00:00:00:00:01")
+assert i["wlcpd"] == (b"name = MHI2 CarPlay\nmodel = MHI2-WCP\nmanufacturer = mhi2-wireless-carplay\nserial = WL020000000001\nfirmware = 1.0\n"
+                      b"hardware = MHI2\nbt_addr = 02:00:00:00:00:01\nstart_device_id = 02:5A:5A:5A:5A:5B\n"), i["wlcpd"]
+assert i["airplayd"] == b"name = MHI2 CarPlay\nmodel = MHI2-WCP\nmanufacturer = mhi2-wireless-carplay\ndevice_id = 02:5A:5A:5A:5A:5B\nbt_id = 02:00:00:00:00:01\n"
+assert i["wlcp-bonjour"] == b"name = MHI2 CarPlay\ndevice_id = 02:5A:5A:5A:5A:5B\n"
+assert C.identity_from_bt("FD:FF:00:A5:5A:10")["airplayd"].split(b"device_id = ")[1][:17] == b"FE:A5:5A:FF:00:4A"
+assert C.identity_from_bt("FD:FF:00:A5:5A:10")["airplayd"].split(b"bt_id = ")[1][:17] == b"FD:FF:00:A5:5A:10"
+for bad in ("02:00:00:00:00:0g", "02:00:00:00:00:01\n", "02-00-00-00-00-01", "00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "02:00:00:00:00:0a"):
+    try:
+        C.identity_from_bt(bad); raise AssertionError("accepted " + repr(bad))
+    except ValueError:
+        pass
+# never into the repository; a real build carries exactly the pinned prebuilt files and the templates
 try:
-    C.generate(R / "card/never-out", wlcpd_conf=f, airplayd_conf=a); raise AssertionError("output inside the repository accepted")
+    C.generate(R / "card/never-out"); raise AssertionError("output inside the repository accepted")
 except SystemExit as e:
     assert "outside the repository" in str(e) and not (R / "card/never-out").exists()
 for pin in (C.PINNED_BRIDGE_LIB, C.PINNED_WLCPD, C.PINNED_AIRPLAYD, C.PINNED_BONJOUR):
     ld = W / ("libs-" + pin[0]); shutil.rmtree(ld, ignore_errors=True); shutil.copytree(R / "prebuilt", ld)
     (ld / pin[0]).write_bytes(b"x" + (ld / pin[0]).read_bytes())
     try:
-        C.generate(W / ("never-" + pin[0]), wlcpd_conf=f, airplayd_conf=a, libdir=ld); raise AssertionError("unpinned " + pin[0])
+        C.generate(W / ("never-" + pin[0]), libdir=ld); raise AssertionError("unpinned " + pin[0])
     except SystemExit as e:
         assert "is not the pinned" in str(e), str(e)
 os.environ["WLCP_STAMP"] = "202611282145"   # a real build from a tree under test may be uncommitted
-C.generate(W / "real", wlcpd_conf=f, airplayd_conf=a)
+C.generate(W / "real")
 for n in ("airplayd", "wlcp-bonjour", "wlcpd", "libwlcp_bthook_bridge.so"):
     assert (W / "real/payload/bt" / n).read_bytes() == (R / "prebuilt" / n).read_bytes(), n
+assert (W / "real/payload/bt/wlcpd.conf").read_bytes() == wbase
 _v = (W / "real/wlcp.sh").read_text().split('WLCP_VERSION="', 1)[1].split('"', 1)[0]
 assert re.match(r"^wlcp-20[0-9]{10}$", _v), _v
 PYEOF
@@ -404,7 +417,7 @@ PYEOF
     done
     [ $n = 0 ] && ok "no slay, pkill or killall; kill never names an AID process" || bad "slay/kill pattern ($n)"
     # the GEM card builder: the slim tree (our own menu file + wlcp/ + README + manifest, no M.I.B. file), verify_card.py, write_card.py
-    BC=(--wlcpd-conf "$WORK/wlcpd-test.conf" --airplayd-conf "$WORK/airplayd-test.conf" --skip-tests)
+    BC=(--skip-tests)
     if WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$WORK/card" "${BC[@]}" > "$WORK/bc.out" 2>&1; then ok "build_card.py, no M.I.B. tree: $(cat "$WORK/bc.out")"
     else bad "build_card.py"; cat "$WORK/bc.out"; fi
     PYC "$R/card/verify_card.py" "$WORK/card" > "$WORK/vc.out" 2>&1 && ok "verify_card.py on the built card: $(cat "$WORK/vc.out")" || { bad "verify_card.py"; cat "$WORK/vc.out"; }
@@ -456,11 +469,73 @@ import pathlib, sys
 sys.path.insert(0, sys.argv[1] + "/card"); import verify_card as V
 assert any("CRLF" in b for b in V.gem_menu_problems(pathlib.Path(sys.argv[2]), V.read_manifest(sys.argv[2])[2]))
 PYEOF
-    PYC "$R/card/build_card.py" "$WORK/cardbad2" --skip-tests >/dev/null 2>&1 && bad "build without the private configs accepted" || ok "build_card.py refuses a build without the private configs"
+    PYC "$R/card/build_card.py" "$WORK/cardbad2" --wlcpd-conf "$WORK/wlcpd-old.conf" --skip-tests >/dev/null 2>&1 && bad "build_card.py still takes a private config" || ok "build_card.py takes no private config any more"
     [ ! -e "$WORK/cardbad2" ] && ok "refused build leaves no output" || bad "output left"
+    WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$R/card/never-card" --skip-tests >/dev/null 2>&1 && bad "build_card.py built into the repository" || ok "build_card.py refuses an output inside the repository"
+    [ ! -e "$R/card/never-card" ] && ok "  ... and leaves nothing there" || { bad "output left in the repository"; rm -rf "$R/card/never-card"; }
     PYC "$R/card/build_card.py" "$WORK/cardbad3" --mib /nonexistent "${BC[@]}" >/dev/null 2>&1 && bad "build_card.py still takes --mib" || ok "build_card.py has no --mib option any more"
     ! grep -n 'MIB_\|check_mib_tree\|copy_tree' "$R/card/build_card.py" "$R/card/wlcp_card.py" "$R/card/write_card.py" && ok "the GEM card tools read no M.I.B. pin or tree" || bad "M.I.B. pin left in the GEM card tools"
     PYC "$R/test/test_write_card.py" > "$WORK/wc.out" 2>&1 && ok "write_card.py on fake cards: $(tail -3 "$WORK/wc.out" | head -1)" || { bad "write_card.py tests"; tail -30 "$WORK/wc.out"; }
+    # the WL bundle for the joint installer (card/build_bundle.py), checked with the companion project's loader (wl_bundle.load), which
+    # is imported by path and never copied here (WL_BUNDLE_PY; default: the companion project's checkout next to this repository)
+    printf 'PK\003\004dummy jar of the host tests\n' > "$WORK/dummy.jar"
+    if PYC "$R/card/build_bundle.py" "$WORK/bundle" --jar "$WORK/dummy.jar" --allow-dirty --skip-tests > "$WORK/bb.out" 2>&1 \
+        && PYC "$R/card/build_bundle.py" "$WORK/bundle2" --jar "$WORK/dummy.jar" --allow-dirty --skip-tests > "$WORK/bb2.out" 2>&1; then
+        ok "build_bundle.py: $(grep '^sha256\|^size' "$WORK/bb.out" | tr -s ' ' | tr '\n' ' ')"
+    else bad "build_bundle.py"; cat "$WORK/bb.out" "$WORK/bb2.out"; fi
+    WLB=${WL_BUNDLE_PY:-$R/../../work/most-fixes/installer/wl_bundle.py}
+    if [ -f "$WLB" ]; then
+        PYC - "$R" "$WORK" "$WLB" <<'PYEOF' && ok "bundle: the companion loader accepts it (pin, MANIFEST, members); wlcp/ = the generated tree, jar, NOTICE files; byte-identical twice; modes, owners, mtime; no identity line in any member" || bad "bundle check"
+import hashlib, importlib.util, io, pathlib, re, sys, tarfile
+R, W = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); sys.path.insert(0, str(R / "card"))
+import wlcp_card as C
+spec = importlib.util.spec_from_file_location("wl_bundle", sys.argv[3]); B = importlib.util.module_from_spec(spec); spec.loader.exec_module(B)
+out = dict(l.split(None, 1) for l in (W / "bb.out").read_text().splitlines())
+tars = list((W / "bundle").glob("wl-bundle-*.tar")); assert len(tars) == 1, tars
+data = tars[0].read_bytes()
+assert hashlib.sha256(data).hexdigest() == out["sha256"].strip() and len(data) == int(out["size"])
+assert data == next((W / "bundle2").glob("wl-bundle-*.tar")).read_bytes(), "not deterministic"
+b = B.load(data, out["sha256"].strip(), len(data))
+v = b["version"]; assert tars[0].name == "wl-bundle-%s.tar" % v and re.match(r"^20\d{10}$", v)
+assert b["commit"] == out["version"].split("commit ")[1].strip()
+f = b["files"]
+assert f["jar/pmcp-wl.jar"] == (W / "dummy.jar").read_bytes()
+for src, dst in (("NOTICE", "NOTICE/NOTICE"), ("LICENSE", "NOTICE/LICENSE"), ("airplayd/LICENSES/LGPL-2.1.txt", "NOTICE/LGPL-2.1.txt"),
+                 ("pairing/vendor/libsodium-LICENSE", "NOTICE/libsodium-LICENSE"), ("audio/vendor/opus-COPYING", "NOTICE/opus-COPYING"),
+                 ("audio/vendor/faad2-COPYING", "NOTICE/faad2-COPYING")):
+    assert f[dst] == (R / src).read_bytes(), dst
+assert b["commit"] in f["NOTICE/WL-SOURCE.txt"].decode()
+w = sorted(p[5:] for p in f if p.startswith("wlcp/"))
+assert "wlcp.sh" in w and "bin/selftest.bin" in w and "payload/bt/wlcpd.conf" in w and not any(p.startswith("menu/") for p in w), w
+assert ('WLCP_VERSION="wlcp-%s"' % v) in f["wlcp/wlcp.sh"].decode()
+assert f["wlcp/payload/bt/wlcpd.conf"] == (R / "card/templates/wlcpd.conf").read_bytes()
+for n in ("wlcpd", "airplayd", "wlcp-bonjour", "libwlcp_bthook_bridge.so"):
+    assert f["wlcp/payload/bt/" + n] == (R / "prebuilt" / n).read_bytes(), n
+keys = sorted(set(k for ks in C.IDENTITY_KEYS.values() for k in ks))
+rx = re.compile(r"(?m)^[ \t]*(%s)[ \t]*=" % "|".join(keys))
+bad = [p for p, d in f.items() if not p.startswith("jar/") and d[:4] != b"\x7fELF" and rx.search(d.decode("latin-1"))]
+assert not bad, bad
+with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+    ms = tar.getmembers()
+    assert [m.name for m in ms] == ["MANIFEST"] + sorted(f), "order"
+    for m in ms:
+        assert m.uid == m.gid == 0 and m.uname == m.gname == "" and m.isreg(), m.name
+        ex = m.name.endswith(".sh") or (f.get(m.name, b"")[:4] == b"\x7fELF" and not m.name.endswith(".so"))
+        assert m.mode == (0o755 if ex else 0o644), (m.name, oct(m.mode))
+    assert len(set(m.mtime for m in ms)) == 1
+    assert tar.getmember("wlcp/wlcp.sh").mode == 0o755 and tar.getmember("wlcp/payload/bt/airplayd").mode == 0o755
+assert data[257:263] == b"ustar\x00", data[257:265]
+PYEOF
+    else echo "  skip the bundle check with the companion loader: $WLB not found (set WL_BUNDLE_PY)"; fi
+    printf 'not a zip\n' > "$WORK/bad.jar"
+    PYC "$R/card/build_bundle.py" "$WORK/bundle3" --jar "$WORK/bad.jar" --allow-dirty --skip-tests > "$WORK/bb3.out" 2>&1 && bad "bundle with a jar that is no zip accepted" \
+        || { grep -q "not a zip file" "$WORK/bb3.out" && [ -z "$(ls "$WORK/bundle3" 2>/dev/null)" ] && ok "build_bundle.py refuses a jar that is no zip file (nothing written)" || bad "bad jar: $(cat "$WORK/bb3.out")"; }
+    PYC "$R/card/build_bundle.py" "$R/card/never-bundle" --jar "$WORK/dummy.jar" --allow-dirty --skip-tests > /dev/null 2>&1 && bad "bundle into the repository" \
+        || { [ ! -e "$R/card/never-bundle" ] && ok "build_bundle.py refuses an output inside the repository" || { bad "bundle output in the repository"; rm -rf "$R/card/never-bundle"; }; }
+    if [ -n "$(git -C "$R" status --porcelain 2>/dev/null)" ]; then
+        PYC "$R/card/build_bundle.py" "$WORK/bundle4" --jar "$WORK/dummy.jar" --skip-tests > "$WORK/bb4.out" 2>&1 && bad "bundle from a dirty tree without --allow-dirty" \
+            || { grep -q "uncommitted changes" "$WORK/bb4.out" && ok "build_bundle.py refuses a tree with uncommitted changes without --allow-dirty" || bad "dirty: $(cat "$WORK/bb4.out")"; }
+    else echo "  skip the dirty-tree refusal of build_bundle.py: the tree is clean"; fi
     # the service cards (they still need the user's M.I.B. tree: the autorun chain)
     MIBT=${WLCP_MIB:-}
     if [ -n "$MIBT" ] && [ -f "$MIBT/esd/Launcher-sda0.esd" ]; then
@@ -514,6 +589,14 @@ size_of() { wc -c < "$1" | tr -d ' '; }
 U="$W/unit/mnt/app"; P="$W/unit/mnt/persist/wlcp"; RD="$W/unit/ramdisk/wlcp"; BTS="$W/unit$BTP"; BTD="$U/wlcp/bt"
 LG="$W/unit/mnt/ota/wlcp/logs"   # every WL log since 2026-11-28 (/mnt/ota/wlcp/logs); /ramdisk/wlcp holds only state, pid files and the marker log-space-ok
 MMAN() { sed -n "/^MANIFEST='/,/^'/p" "$W/sd/wlcp/wlcp.sh"; }
+# the per-car identity of the tests: the test unit's Bluetooth address and what it becomes (wlcp_card.identity_from_bt -> $W/../idref)
+TADDR=02:00:00:00:00:01; TDEV=02:5A:5A:5A:5A:5B; TSER=WL020000000001
+IDKEYS_W="name|model|manufacturer|serial|firmware|hardware|bt_addr|start_device_id"; IDKEYS_A="name|model|manufacturer|device_id|bt_id"; IDKEYS_B="name|device_id|host_name"
+id_put() { mkdir -p "$P"; rm -rf "$P/identity"; cp -R "$W/../idref" "$P/identity"; chmod 700 "$P/identity"; chmod 600 "$P/identity"/*.conf; }
+id_lines() { grep -E "^[[:space:]]*($2)[[:space:]]*=" "$1"; }   # FILE KEYS: its identity lines as they are
+perms() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }   # the octal mode, e.g. 600
+# no value of the test identity (or of the old placeholder configs) in output, logs or saved files; identity/ and run/ hold them on purpose
+id_leak() { grep -rlE "$TADDR|$TDEV|$TSER|02:00:00:00:00:55|02:00:00:00:00:42|PLACEHOLDERSERIAL0001|Placeholder (Maker|Car|Unit)" --exclude-dir=identity --exclude-dir=run --exclude-dir=idsave "$@" 2>/dev/null; }
 
 mkfakes() {
     mkdir -p "$W/fakebin" "$W/df"
@@ -627,6 +710,20 @@ run bogus; rc_is 1; expect_out "WLCP_FAIL=UNKNOWN_ACTION_bogus" "unknown action 
 sed -n '/^case "$ACTION" in$/,/^esac$/p' "$W/sd/wlcp/wlcp.sh" | grep -o '^    [a-z-]*)' | tr -d ' )' | tr '\n' ' ' > "$W/actions"
 [ "$(cat "$W/actions")" = "verify wl-install wl-status wl-reset wl-mac-test wl-logs-save logs-clear telnet-wifi-on telnet-wifi-off wl-uninstall switch wldrv-trial wldrv-stock " ] \
     && ok "wlcp.sh answers exactly the actions of the buttons (bt-on, bt-confirm, bt-retry, wifi-test, wl-diag, fw-*, wifi-shape, probes are gone)" || bad "actions: $(cat "$W/actions")"
+# ---- the OEM icon travels inside airplayd's /info answer (16384 bytes in all, ctrl_conn.c BODY_CAP): with the card's icon, its
+# media overlays and a long identity, /info must be built and leave 2 KB (car visit 2026-12-11: an 18.8 KB icon made it fail)
+BPT="$R/airplayd/build/bplist_tool"
+[ -x "$BPT" ] || make -C "$R/airplayd" -s build/bplist_tool >/dev/null 2>&1
+if [ -x "$BPT" ]; then
+    B="$W/sd/wlcp/payload/bt"
+    { cat "$B/airplayd.conf" "$B/airplayd-video.conf" "$B/airplayd-audio.conf" "$B/airplayd-mic.conf"
+      echo "name = A Rather Long Car Name 1234567890"; echo "model = MHI2-WCP"; echo "manufacturer = mhi2-wireless-carplay"
+      echo "device_id = 02:11:22:33:44:55"; echo "bt_id = 00:11:22:33:44:55"; echo "oem_icon_file = $B/oem-icon.png"; } > "$W/info.conf"
+    rm -f "$W/info.bin"; "$BPT" info "$W/info.conf" "$W/info.bin" > "$W/out" 2>&1
+    isz=$(size_of "$W/info.bin" 2>/dev/null || echo 99999)
+    [ -s "$W/info.bin" ] && [ "$isz" -le 14336 ] && ok "/info with the card's OEM icon: $isz bytes (at most 14336 of 16384)" \
+        || { bad "/info with the card's OEM icon: ${isz} bytes, at most 14336 wanted"; tail -3 "$W/out"; }
+else bad "bplist_tool not built: /info size not checked"; fi
 # ---- from zero
 touch "$W/t.mark"; sleep 1
 run wl-install; rc_is 0; expect_out "WL_INSTALL_OK version=$VER" "WL install from zero"
@@ -673,6 +770,10 @@ wl_unit; mkdir -p "$P" "$W/unit/mnt/persist/pmcp"; touch "$P/BT_DISABLED" "$W/un
 run wl-install; rc_is 0; expect_out "BT_DISABLED (the rescue card's switch) deleted: this install switches WL on again" "BT_DISABLED: deleted by the install, said so"
 [ ! -e "$P/BT_DISABLED" ] && [ -e "$W/unit/mnt/persist/pmcp/DISABLED" ] && ok "  ... and the AID project's DISABLED stays" || bad "BT_DISABLED / AID switch"
 run wl-status; expect_out "the AID project's DISABLED switch exists: the wrapper does nothing" "WL status names the AID switch"; rm -rf "$W/unit/mnt/persist/pmcp"
+# the switch file of airplayd's removed wired probe: deleted by the install, without a line
+wl_unit; mkdir -p "$P"; touch "$P/WIRED_PROBE_OFF"
+run wl-install; rc_is 0
+[ ! -e "$P/WIRED_PROBE_OFF" ] && ! grep -q WIRED_PROBE "$W/out" && ok "leftover WIRED_PROBE_OFF: deleted by the install, not logged" || bad "WIRED_PROBE_OFF left or logged"
 # ---- refusals before anything is written
 wl_unit; flip "$BTS"; s1=$(snap_unit)
 run wl-install; rc_is 1; expect_out "WLCP_FAIL=NO_VERIFIED_FACTORY_BTSTACK" "btstack is not the factory file, no copy: refused"
@@ -714,6 +815,53 @@ wl_unit; old_install; run wl-uninstall; rc_is 0; cmp -s "$BTS" "$FAKEBT" && [ ! 
 wl_unit; run wl-install; flip "$BTD/real/btstack" 9; cp "$BTS" "$W/wr.keep"
 run wl-uninstall; rc_is 1; expect_out "NO_VERIFIED_FACTORY_BTSTACK" "uninstall with a corrupt factory copy: refused"
 [ ! -e "$P/ENABLED" ] && cmp -s "$BTS" "$W/wr.keep" && ok "  ... but ENABLED is deleted first (the wrapper does nothing), nothing overwritten" || bad "uninstall refusal"
+# ---- the per-car identity: never on the card; WL install keeps it or migrates it from the configs of an earlier install, byte for byte;
+# the uninstall never touches it
+wl_unit; run wl-install; rc_is 0; expect_out "identity: none yet: wlcp-guard makes it from the unit's Bluetooth address" "fresh install: no identity (wlcp-guard makes it on the unit), said so"
+[ ! -e "$P/identity" ] && [ ! -e "$P/identity.new" ] && ok "  ... no identity/ written by the install" || bad "fresh install wrote an identity: $(ls "$P")"
+e=0; for f in wlcpd airplayd wlcp-bonjour; do grep -Eq "^[[:space:]]*($IDKEYS_W|$IDKEYS_A)[[:space:]]*=" "$BTD/$f.conf" && e=1; done
+[ $e = 0 ] && ok "  ... the installed configs (templates) hold no identity key" || bad "identity key in an installed config"
+run wl-status; expect_out "identity: not made yet (waiting for the Bluetooth address" "  ... WL status: waiting for the Bluetooth address"
+echo "$TADDR" > "$P/bt-local-addr"; run wl-status; expect_out "identity: not made yet (the Bluetooth address is known" "  ... WL status: the address is known"; rm -f "$P/bt-local-addr"
+# over an install whose configs still carry the identity (cards before the templates)
+wl_unit; run wl-install; rc_is 0; cp "$W/../wlcpd-old.conf" "$BTD/wlcpd.conf"; cp "$W/../airplayd-old.conf" "$BTD/airplayd.conf"; cp "$W/../bonjour-old.conf" "$BTD/wlcp-bonjour.conf"
+run wl-install; rc_is 0; expect_out "identity: kept from the earlier install's configs" "update over full configs: the identity migrated"
+cmp -s <(id_lines "$W/../wlcpd-old.conf" "$IDKEYS_W") "$P/identity/wlcpd.conf" && cmp -s <(id_lines "$W/../airplayd-old.conf" "$IDKEYS_A") "$P/identity/airplayd.conf" \
+    && cmp -s <(id_lines "$W/../bonjour-old.conf" "$IDKEYS_B") "$P/identity/wlcp-bonjour.conf" && [ "$(wc -l < "$P/identity/wlcpd.conf" | tr -d ' ')" = 8 ] \
+    && ok "  ... only the identity lines, byte for byte (spacing, quotes), all eight of wlcpd" || bad "migrated identity: $(cat "$P/identity"/*.conf | wc -l)"
+[ "$(perms "$P/identity/wlcpd.conf")$(perms "$P/identity/airplayd.conf")$(perms "$P/identity/wlcp-bonjour.conf")" = "600600600" ] && [ ! -e "$P/identity.new" ] \
+    && ok "  ... mode 0600, no identity.new left" || bad "identity modes: $(ls -l "$P/identity")"
+is_installed && ok "  ... and the templates installed (every file of the card)" || bad "templates not installed after the migration"
+[ -z "$(id_leak "$W/out" "$W/gem.log")" ] && ok "  ... no identity value on the screen or in the GEM log" || bad "migration printed a value"
+# an existing identity is kept as it is, even when old full configs are installed again
+id_put; cp "$W/../wlcpd-old.conf" "$BTD/wlcpd.conf"; cp "$W/../airplayd-old.conf" "$BTD/airplayd.conf"; cp "$W/../bonjour-old.conf" "$BTD/wlcp-bonjour.conf"
+run wl-install; rc_is 0; expect_out "identity: kept as it is" "reinstall with an identity: kept"
+diff -r "$W/../idref" "$P/identity" >/dev/null && ok "  ... identity/ unchanged" || bad "identity changed on reinstall"
+run wl-install; rc_is 0; diff -r "$W/../idref" "$P/identity" >/dev/null && ok "  ... and again over this card's own install" || bad "identity changed"
+# the uninstall keeps it
+run wl-uninstall; rc_is 0; diff -r "$W/../idref" "$P/identity" >/dev/null && [ ! -e "$BTD" ] && ok "uninstall keeps identity/ (and the rest of /mnt/persist/wlcp)" || bad "uninstall touched the identity"
+run wl-install; rc_is 0; diff -r "$W/../idref" "$P/identity" >/dev/null && expect_out "identity: kept as it is" "install after an uninstall: the same identity"
+# configs of an earlier install without a complete identity: nothing migrated (the guard makes a new one)
+wl_unit; run wl-install; rc_is 0; grep -v '^device_id' "$W/../airplayd-old.conf" > "$BTD/airplayd.conf"; cp "$W/../wlcpd-old.conf" "$BTD/wlcpd.conf"; cp "$W/../bonjour-old.conf" "$BTD/wlcp-bonjour.conf"
+run wl-install; rc_is 0; expect_out "identity: none yet: the installed configs hold no complete identity (bad .*airplayd.conf:device_id" "old configs without a complete identity: not migrated, the missing key named"
+[ ! -e "$P/identity" ] && [ ! -e "$P/identity.new" ] && [ -z "$(id_leak "$W/out")" ] && ok "  ... no identity/ written, no value shown" || bad "incomplete identity migrated"
+# the copy cannot be written: refused before anything is replaced (the old configs are the only copy)
+wl_unit; run wl-install; rc_is 0; cp "$W/../wlcpd-old.conf" "$BTD/wlcpd.conf"; cp "$W/../airplayd-old.conf" "$BTD/airplayd.conf"; cp "$W/../bonjour-old.conf" "$BTD/wlcp-bonjour.conf"
+s1=$(snap_unit); chmod 555 "$P"; run wl-install; chmod 755 "$P"; rc_is 1; expect_out "WLCP_FAIL=IDENTITY_NOT_WRITTEN" "identity cannot be written: refused"
+[ "$s1" = "$(snap_unit)" ] && [ -e "$P/ENABLED" ] && [ ! -e "$U/wlcp/.bt-new" ] && ok "  ... nothing changed (old configs, ENABLED, no staging)" || bad "identity failure changed the unit"
+# the sub-installer contract of the joint installer: the tree under pmcp/payload/wlcp/, one result line per action, exit 0
+rm -rf "$W/jc"; mkdir -p "$W/jc/pmcp/payload"; cp -R "$W/sd/wlcp" "$W/jc/pmcp/payload/wlcp"
+jrun() { WLCP_TEST_ROOT="$W/unit" $SH "$W/jc/pmcp/payload/wlcp/wlcp.sh" "$@" > "$W/out" 2>&1 < /dev/null; echo $? > "$W/rc"; }
+nres() { grep -Ec '^WLCP_FAIL=|_OK$|_OK ' "$W/out"; }
+wl_unit; e=0
+for a in wl-uninstall wl-status logs-clear wl-install wl-status logs-clear wl-install wl-uninstall wl-uninstall; do
+    jrun $a; [ "$(cat "$W/rc")" = 0 ] && [ "$(nres)" = 1 ] || { e=1; echo "     $a: rc $(cat "$W/rc"), $(nres) result lines: $(grep -E '^WLCP_FAIL=|_OK$|_OK ' "$W/out" | tr '\n' '|')"; }
+done
+[ $e = 0 ] && cmp -s "$BTS" "$FAKEBT" && ok "joint installer: wlcp.sh from pmcp/payload/wlcp/ (no card root), every action exit 0 with exactly one result line (uninstall on a unit without WL, install, update, status, logs-clear)" || bad "sub-installer contract"
+jrun wl-install; grep -q '^WL_INSTALL_OK ' "$W/out" && is_installed && ok "  ... WL_INSTALL_OK, everything installed from that path" || bad "install from pmcp/payload/wlcp"
+jrun bogus; [ "$(cat "$W/rc")" = 1 ] && [ "$(nres)" = 1 ] && grep -q '^WLCP_FAIL=UNKNOWN_ACTION_bogus$' "$W/out" && ok "  ... a failure: exit 1, one WLCP_FAIL= line" || bad "failure contract: $(cat "$W/out")"
+fresh_unit
+
 # ---- logs: saved (every log in /mnt/ota/wlcp/logs, and what an older card left in /ramdisk/wlcp), at most 5 files; logs-clear
 # takes every log and nothing else
 wl_unit; run wl-install; rc_is 0; mkdir -p "$RD" "$LG"
@@ -738,7 +886,7 @@ bt-4.txt
 bt-5.txt
 bt-6.txt" ] && ok "  ... at most 5 files: the oldest goes" || bad "rotation: $(ls "$U/wlcp/logs")"
 mkdir -p "$U/wlcp/.bt-new/real"; echo x > "$U/wlcp/.bt-new/airplayd"; echo x > "$U/wlcp/.bt-new/real/btstack"
-run logs-clear; rc_is 0; expect_out "RESULT=LOGS_CLEAR_DONE" "logs-clear"
+run logs-clear; rc_is 0; expect_out "WLCP_LOGS_CLEAR_OK" "logs-clear"
 expect_out "WL logs (/mnt/ota/wlcp/logs and /ramdisk/wlcp: \*.log, \*.log.1, \*.log.old): $(( $(echo $LOGS_ALL $LOGS_OLD | wc -w) ))" "  ... counts the logs of both folders"
 e=0; for f in $LOGS_ALL; do [ -e "$LG/$f" ] && { e=1; echo "     left: logs/$f"; }; done
 for f in $LOGS_OLD; do [ -e "$RD/$f" ] && { e=1; echo "     left: ramdisk/$f"; }; done
@@ -755,15 +903,15 @@ run switch bt-release; rc_is 0; expect_out "RESULT=SWITCH_bt-release_OFF" "switc
 run switch mdnsd; rc_is 0; expect_out "RESULT=SWITCH_mdnsd_OFF" "switch mdnsd (a kill switch): OFF"; [ -e "$P/MDNSD_DISABLED" ] && ok "  ... MDNSD_DISABLED written (read by wlcp-guard)" || bad "mdnsd file"
 expect_out "switch mdnsd: OFF (MDNSD_DISABLED exists)" "  ... shown"; run switch mdnsd; [ ! -e "$P/MDNSD_DISABLED" ] && ok "  ... and back on" || bad "mdnsd back"
 e=0
-for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF metadata:METADATA_TRIAL:ON video:VIDEO_ON:ON audio:AUDIO_ON:ON mic:MIC_ON:ON display:DISPLAY_ON:ON bt-client:BT_CLIENT_ON:ON; do
+for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF bt-prio:BT_PRIO_OFF:OFF metadata:METADATA_TRIAL:ON video:VIDEO_ON:ON audio:AUDIO_ON:ON mic:MIC_ON:ON display:DISPLAY_ON:ON bt-client:BT_CLIENT_ON:ON; do
     IFS=: read sn sf sv <<EOF
 $n
 EOF
     run switch $sn; grep -q "RESULT=SWITCH_${sn}_$sv" "$W/out" && [ -e "$P/$sf" ] || { e=1; echo "     $sn"; }
     run switch $sn; [ ! -e "$P/$sf" ] || { e=1; echo "     $sn back"; }
 done
-[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, metadata, video, audio, mic, display, bt-client)" || bad "switches"
-run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete metadata video audio mic display bt-client bt-release wired-probe)" "unknown switch name: refused, the names listed"
+[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, bt-prio, metadata, video, audio, mic, display, bt-client)" || bad "switches"
+run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio metadata video audio mic display bt-client bt-release)" "unknown switch name: refused, the names listed"
 dfset persist 100; run switch receiver; rc_is 1; expect_out "LOW_SPACE_PERSIST" "switch on a full persist: refused"; dfset persist 100000
 # ---- Wi-Fi driver trial (visit 5): the GEM buttons and unit/wlcp-wldrv.sh
 wl_unit; run wl-install; rc_is 0
@@ -985,7 +1133,7 @@ grep -q "^version $VER" "$O/wlcp-markers.txt" && grep -q "ENABLED" "$O/wlcp-mark
 grep -q '^RESULT=OK copied=[1-9]' "$O/WLCP_LOGS_RESULT.txt" && tail -1 "$O/WLCP_LOGS_RESULT.txt" | grep -q '=== WLCP LOGS end' && ok "result line before the end line" || bad "result: $(tail -3 "$O/WLCP_LOGS_RESULT.txt")"
 svc logs; [ -f "$O/app-bt-1-2.txt" ] && [ "$(cat "$W/med/keep.txt")" = precious ] && ok "second run: existing files on the card are never overwritten (-2 names)" || bad "overwrite protection: $(ls "$O")"
 fresh_unit; rm -rf "$W/med"; svc logs; grep -q '^RESULT=NO_LOGS' "$W/med/WLCP_LOGS/WLCP_LOGS_RESULT.txt" && ok "logs mode on a unit without logs: RESULT=NO_LOGS" || bad "no logs: $(tail -3 "$W/med/WLCP_LOGS/WLCP_LOGS_RESULT.txt")"
-! grep -rq "PLACEHOLDERSERIAL0001\|Placeholder Maker\|Placeholder Car" "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med" "$W/svc.out" 2>/dev/null && ok "config values in no output, log or saved file" || bad "config value leaked"
+[ -z "$(id_leak "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med" "$W/svc.out")" ] && ok "identity values in no output, log or saved file" || bad "identity value leaked: $(id_leak "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med" "$W/svc.out")"
 reap
 
 if [ "$QUICK" = 1 ]; then
@@ -1305,7 +1453,7 @@ mkguard() {   # [sed args]: unit/wlcp-guard.sh with the fake unit's paths and sh
     sed -e "s#^BT=.*#BT=$U/wlcp/bt#" -e "s#^P=.*#P=$P#" -e "s#^R=.*#R=$RD#" -e "s#^AID_OFF=.*#AID_OFF=$W/unit/mnt/persist/pmcp/DISABLED#" \
         -e "s#^TICK=.*#TICK=0.05#" -e "s#^STOPW=.*#STOPW=8#" -e "s#^FWS=.*#FWS=$W/fw-auto.sh#" -e "s#^FW_SH=.*#FW_SH=$SH#" \
         -e "s#^SYSCTL=.*#SYSCTL=$W/fake-sysctl#" -e "s#^MDNSD_BIN=.*#MDNSD_BIN=$W/fake-mdnsd#" -e "s#^MDNSD_DIR=.*#MDNSD_DIR=$W/mdnsd-run#" \
-        -e "s#^PIDIN=.*#PIDIN=$W/fake-pidin#" -e "s#^WPA_CLI=.*#WPA_CLI=$W/fake-wpa_cli#" -e "s#^LOGD=.*#LOGD=$LG#" -e "s#^DFB=.*#DFB=$W/fakebin/df#" "$@" "$R/unit/wlcp-guard.sh" > "$GR"
+        -e "s#^PIDIN=.*#PIDIN=$W/fake-pidin#" -e "s#^WPA_CLI=.*#WPA_CLI=$W/fake-wpa_cli#" -e "s#^LOGD=.*#LOGD=$LG#" -e "s#^DFB=.*#DFB=$W/fakebin/df#" -e "s#^IFCONFIG=.*#IFCONFIG=$W/fake-ifconfig#" "$@" "$R/unit/wlcp-guard.sh" > "$GR"
 }
 gpid() { cat "$RD/wlcp-guard.pid" 2>/dev/null; }
 g_reap() {   # end a guard of the test (SIGTERM: it stops its daemons), then every fake daemon that is left
@@ -1315,8 +1463,8 @@ g_reap() {   # end a guard of the test (SIGTERM: it stops its daemons), then eve
     p=$(cat "$W/mdnsd-run/mdnsd.pid" 2>/dev/null); [ -n "$p" ] && kill $p 2>/dev/null
     sleep 0.1
 }
-g_unit() {   # a fresh unit with the three fake daemons installed by hand, ENABLED, an empty ramdisk
-    g_reap; fresh_unit; rm -rf "$WDREC"; mkdir -p "$WDREC" "$U/wlcp/bt" "$P" "$RD"; touch "$P/ENABLED"
+g_unit() {   # a fresh unit with the three fake daemons installed by hand, ENABLED, an empty ramdisk, the test identity
+    g_reap; fresh_unit; rm -rf "$WDREC"; mkdir -p "$WDREC" "$U/wlcp/bt" "$P" "$RD"; touch "$P/ENABLED"; id_put
     cp "$W/../fake-wlcpd" "$U/wlcp/bt/wlcpd"; cp "$W/../fake-rxd" "$U/wlcp/bt/airplayd"; cp "$W/../fake-rxd" "$U/wlcp/bt/wlcp-bonjour"
     chmod 755 "$U/wlcp/bt/wlcpd" "$U/wlcp/bt/airplayd" "$U/wlcp/bt/wlcp-bonjour"
     for f in wlcpd airplayd wlcp-bonjour; do echo "# test" > "$U/wlcp/bt/$f.conf"; done
@@ -1378,9 +1526,9 @@ GP=$(gpid); WDP=$(pidof_d wlcpd); APP=$(pidof_d airplayd); BJP=$(pidof_d wlcp-bo
 alive "$GP" && alive "$WDP" && alive "$APP" && alive "$BJP" && [ "$(cat "$RD/wlcpd.started")" = "$WDP" ] && [ "$(cat "$RD/airplayd.started")" = "$APP" ] && [ "$(cat "$RD/wlcp-bonjour.started")" = "$BJP" ] \
     && ok "guard: wlcpd, airplayd and wlcp-bonjour run; <name>.started = the daemon's own pid file" || bad "guard start: $(cat "$GLOG")"
 [ "$(grep -o 'wlcpd started\|airplayd started\|wlcp-bonjour started' "$GLOG" | tr '\n' ' ')" = "wlcpd started airplayd started wlcp-bonjour started " ] && ok "  ... in the order wlcpd, airplayd, wlcp-bonjour" || bad "start order: $(cat "$GLOG")"
-grep -q "^pid=$WDP preload=\[\] preload_set=\[\] hook=\[\] conf=$U/wlcp/bt/wlcpd.conf\$" "$WDREC/env" && grep -q "^child preload=\[\] preload_set=\[\]\$" "$WDREC/env" \
-    && grep -q "^name=airplayd pid=$APP preload=\[\] preload_set=\[\] hook=\[\] conf=$U/wlcp/bt/airplayd.conf\$" "$WDREC/env-airplayd" \
-    && grep -q "^name=wlcp-bonjour pid=$BJP preload=\[\] preload_set=\[\] hook=\[\] conf=$U/wlcp/bt/wlcp-bonjour.conf\$" "$WDREC/env-wlcp-bonjour" \
+grep -q "^pid=$WDP preload=\[\] preload_set=\[\] hook=\[\] conf=$RD/run/wlcpd.conf\$" "$WDREC/env" && grep -q "^child preload=\[\] preload_set=\[\]\$" "$WDREC/env" \
+    && grep -q "^name=airplayd pid=$APP preload=\[\] preload_set=\[\] hook=\[\] conf=$RD/run/airplayd.conf\$" "$WDREC/env-airplayd" \
+    && grep -q "^name=wlcp-bonjour pid=$BJP preload=\[\] preload_set=\[\] hook=\[\] conf=$RD/run/wlcp-bonjour.conf\$" "$WDREC/env-wlcp-bonjour" \
     && ok "guard started with LD_PRELOAD and WLCP_BTHOOK set: no daemon (nor a child of wlcpd) sees either" || bad "children environment: $(cat "$WDREC"/env*)"
 wait_file "$W/mdnsd.env" 5; sleep 1.2
 [ "$(cat "$W/mdnsd.env" 2>/dev/null)" = "iface=uap0 probe=0 preload=[]" ] && grep -q "mdnsd started for the hotspot (uap0; none was running, no dio_manager, receiver listening for" "$GLOG" && [ -d "$W/mdnsd-run" ] \
@@ -1532,6 +1680,109 @@ dfset ota 100000; wait_file "$RD/log-space-ok" 10 && w2=ok || w2=no
 [ $w1 = ok ] && [ "$n1" = "$n2" ] && [ $w2 = ok ] && ok "guard: the free space looked at again every LSPACE_T rounds: log-space-ok goes and comes back, no line while it is gone" || bad "guard LSPACE_T: $w1 $n1 $n2 $w2"
 g_reap
 
+# ---- the per-car identity on the unit: compose run/<name>.conf = template + identity, wait for bt-local-addr, make identity/, refuse bad input
+g_unit; mkguard; g_run; wait_grep "$GLOG" "wlcp-bonjour started" 10
+e=0; for f in wlcpd airplayd wlcp-bonjour; do cat "$U/wlcp/bt/$f.conf" "$P/identity/$f.conf" | cmp -s - "$RD/run/$f.conf" || e=1; [ "$(perms "$RD/run/$f.conf")" = 600 ] || e=1; done
+[ $e = 0 ] && grep -q "identity: $P/identity checked (values not logged)" "$GLOG" && ok "guard: run/<name>.conf = installed template + identity lines, mode 0600, before each start" || bad "composed configs: $(ls -l "$RD/run")"
+g_reap
+# a fresh unit: no identity, no address yet -> nothing starts (one line), then the address appears -> identity made, all relations
+g_unit; rm -rf "$P/identity"; mkguard; g_run; wait_grep "$GLOG" "identity: none yet" 10; sleep 1
+[ -z "$(pidof_d wlcpd)" ] && [ -z "$(pidof_d airplayd)" ] && [ -z "$(pidof_d wlcp-bonjour)" ] && [ ! -e "$WDREC/pids" ] && alive "$(gpid)" && [ "$(nlines "$GLOG" "identity: none yet")" = 1 ] \
+    && ok "guard without identity and address: wlcpd, airplayd and wlcp-bonjour not started, one log line, the guard waits" || bad "no identity: $(tail -3 "$GLOG")"
+echo "$TADDR" > "$P/bt-local-addr.new"; mv "$P/bt-local-addr.new" "$P/bt-local-addr"; wait_grep "$GLOG" "wlcp-bonjour started" 10
+diff -r "$W/../idref" "$P/identity" >/dev/null && [ "$(perms "$P/identity/wlcpd.conf")$(perms "$P/identity/airplayd.conf")$(perms "$P/identity/wlcp-bonjour.conf")" = "600600600" ] \
+    && [ ! -e "$P/identity.new" ] && grep -q "identity: made from the unit's Bluetooth address" "$GLOG" \
+    && ok "  ... the address appears: identity/ made (the bytes of wlcp_card.identity_from_bt, mode 0600), the daemons start" || bad "identity made: $(cat "$P/identity"/*.conf 2>/dev/null | head -3)"
+PYC - "$RD/run" "$TADDR" <<'PYEOF' && ok "  ... composed configs: bt_id = bt_addr = the unit's address, start_device_id = device_id = Bonjour's (locally administered unicast), names equal, serial WL+address" || bad "identity relations"
+import pathlib, sys
+d = pathlib.Path(sys.argv[1]); a = sys.argv[2]
+def kv(n):
+    out = {}
+    for l in (d / (n + ".conf")).read_text().splitlines():
+        l = l.strip()
+        if l and not l.startswith("#") and "=" in l:
+            k, v = l.split("=", 1); out[k.strip()] = v.strip()
+    return out
+w, ap, b = kv("wlcpd"), kv("airplayd"), kv("wlcp-bonjour")
+assert w["bt_addr"] == ap["bt_id"] == a
+assert w["start_device_id"] == ap["device_id"] == b["device_id"]
+assert w["name"] == ap["name"] == b["name"] == "MHI2 CarPlay"
+first = int(ap["device_id"][:2], 16); assert first & 3 == 2 and ap["device_id"] != a
+assert w["serial"] == "WL" + a.replace(":", "")
+assert w["model"] == ap["model"] and w["manufacturer"] == ap["manufacturer"]
+PYEOF
+grep -q "identity: bt-local-addr vs identity bt_addr: same" "$GLOG" && ok "  ... car check of the address: same (one line)" || bad "address check: $(grep 'vs identity' "$GLOG")"
+[ -z "$(id_leak "$GLOG" "$LG" "$RD/wlcp-guard.state" "$RD/status")" ] && ! grep -q "$TADDR\|$TDEV\|$TSER" "$GLOG" && ok "  ... the guard log never holds the address, the device ID or the serial" || bad "guard log holds a value"
+g_reap
+# malformed address files: no identity, no start (one line each, not one per round)
+for bad in "02:00:00:00:00:0g" "02:00:00:00:00:01 x" "02:00:00:00:00:01
+02:00:00:00:00:02" "00:00:00:00:00:00" "02:00:00:00:00:0a" ""; do
+    g_unit; rm -rf "$P/identity"; echo "$bad" > "$P/bt-local-addr"; mkguard; g_run; wait_grep "$GLOG" "is malformed" 10; sleep 1
+    [ ! -e "$P/identity" ] && [ -z "$(pidof_d wlcpd)" ] && [ -z "$(pidof_d airplayd)" ] && [ "$(nlines "$GLOG" "is malformed")" = 1 ] && alive "$(gpid)" || { bad "malformed address [$bad]: $(tail -2 "$GLOG")"; continue; }
+    g_reap
+done
+ok "guard: malformed bt-local-addr (bad hex, trailing text, two lines, all zero, lower case, empty): no identity, nothing started, one log line"
+# a malformed identity: no start, one line naming keys, never a value
+g_unit; grep -v '^device_id' "$W/../idref/wlcp-bonjour.conf" > "$P/identity/wlcp-bonjour.conf"; echo "secret = $TADDR" >> "$P/identity/airplayd.conf"
+mkguard; g_run; wait_grep "$GLOG" "is malformed" 10; sleep 1
+[ -z "$(pidof_d wlcpd)" ] && [ -z "$(pidof_d airplayd)" ] && grep -q "is malformed (bad .*airplayd.conf:line6.*wlcp-bonjour.conf:device_id" "$GLOG" && [ "$(nlines "$GLOG" "is malformed")" = 1 ] && ! grep -q "$TADDR\|$TDEV" "$GLOG" \
+    && ok "guard: a malformed identity (an unknown key, a missing device_id): nothing started, one line naming file and key, no value" || bad "malformed identity: $(tail -3 "$GLOG")"
+g_reap
+# the car check of the bridge library's address against an existing identity: same / reversed / different, once per guard start
+for c in "02:00:00:00:00:01:same" "01:00:00:00:00:02:reversed" "02:00:00:00:00:99:different"; do
+    g_unit; echo "${c%:*}" > "$P/bt-local-addr"; mkguard; g_run; wait_grep "$GLOG" "bt-local-addr vs identity bt_addr" 10; sleep 0.5
+    [ "$(nlines "$GLOG" "bt-local-addr vs identity bt_addr: ${c##*:}\$")" = 1 ] && [ "$(nlines "$GLOG" "bt-local-addr vs identity")" = 1 ] && diff -r "$W/../idref" "$P/identity" >/dev/null \
+        && ! grep -q "${c%:*}\|$TADDR" "$GLOG" && ok "guard: an existing identity, bt-local-addr ${c##*:}: one line '${c##*:}', identity kept, no value logged" || bad "address check ${c##*:}: $(grep 'vs identity' "$GLOG")"
+    g_reap
+done
+mkifc() { if [ -n "$1" ]; then printf '#!/bin/sh\n[ "$1" = mlan0 ] || exit 1\necho "mlan0: flags=8843<UP,BROADCAST,RUNNING> mtu 1500"\necho "\taddress: %s"\n' "$1" > "$W/fake-ifconfig"; chmod 755 "$W/fake-ifconfig"; else rm -f "$W/fake-ifconfig"; fi; }
+# bt_addr/bt_id are the unit's own address: a made-up one (earlier cards) is set to it once, only when bt-local-addr and the
+# Wi-Fi chip (mlan0 - 1) agree (user decision 2026-12-11 23:55)
+setbt() { sed -i.x -e "s/^bt_addr = .*/bt_addr = $1/" "$P/identity/wlcpd.conf"; sed -i.x -e "s/^bt_id = .*/bt_id = $1/" "$P/identity/airplayd.conf"; rm -f "$P/identity"/*.x; }
+for v in "02:57:4C:43:50:01" "02:00:00:00:00:77"; do
+    g_unit; echo "$TADDR" > "$P/bt-local-addr"; setbt "$v"; mkifc 02:00:00:00:00:02; mkguard; g_run; wait_grep "$GLOG" "wlcp-bonjour started" 10
+    diff -r "$W/../idref" "$P/identity" >/dev/null && [ "$(nlines "$GLOG" "bt_addr and bt_id set to the unit's Bluetooth address")" = 1 ] && ! grep -q "$v\|$TADDR" "$GLOG" \
+        && [ "$(perms "$P/identity/wlcpd.conf")$(perms "$P/identity/airplayd.conf")" = 600600 ] && grep -q "^bt_id = $TADDR" "$RD/run/airplayd.conf" \
+        && ok "guard: identity bt_addr $v -> the unit's address (chip agrees; device_id kept = a fresh unit's identity), composed, one line, no value" || bad "set real from $v: $(grep identity "$GLOG" | tail -3)"
+    g_reap; mkifc ""
+done
+for m in "" "02:00:00:00:01:00"; do
+    g_unit; echo "$TADDR" > "$P/bt-local-addr"; setbt 02:57:4C:43:50:01; cp -R "$P/identity" "$W/idmade"; mkifc "$m"; mkguard; g_run; wait_grep "$GLOG" "wlcp-bonjour started" 10
+    diff -r "$W/idmade" "$P/identity" >/dev/null && ! grep -q "set to the unit" "$GLOG" && ok "  ... the chip ${m:+disagrees}${m:-not read}: the made-up address is left alone" || bad "unconfirmed address changed [$m]"
+    rm -rf "$W/idmade"; g_reap; mkifc ""
+done
+g_unit; echo "$TADDR" > "$P/bt-local-addr"; mkifc 02:00:00:00:00:02; mkguard; g_run; wait_grep "$GLOG" "wlcp-bonjour started" 10
+diff -r "$W/../idref" "$P/identity" >/dev/null && ! grep -q "set to the unit" "$GLOG" && ok "  ... an identity on the unit's address is left alone" || bad "real identity touched"
+g_reap; mkifc ""
+# the Wi-Fi chip check (mlan0 - 1, the Marvell combo chip; car visit 2026-12-11): same / different / not read, one line, no value
+for c in "02:00:00:00:00:02|same" "02:00:00:00:01:00|different" "-|not read (mlan0)"; do
+    m=${c%%|*}; e=${c#*|}; [ "$m" = - ] && m=
+    g_unit; echo "$TADDR" > "$P/bt-local-addr"; mkifc "$m"; mkguard; g_run; wait_grep "$GLOG" "vs bt-local-addr" 10; sleep 0.3
+    grep -qF "Wi-Fi chip address (mlan0 - 1) vs bt-local-addr: $e" "$GLOG" && [ "$(nlines "$GLOG" "vs bt-local-addr")" = 1 ] \
+        && ! grep -q "$TADDR\|02:00:00:00:00:02\|02:00:00:00:01:00" "$GLOG" \
+        && ok "guard: Wi-Fi chip check '$e': one line, no value logged" || bad "chip check '$e': $(grep 'vs bt-local-addr' "$GLOG")"
+    g_reap
+done
+# borrow across octets: mlan0 ..:01:00 -> ..:00:FF
+mkifc "02:00:00:00:01:00"; g_unit; echo "02:00:00:00:00:FF" > "$P/bt-local-addr"; mkguard; g_run; wait_grep "$GLOG" "vs bt-local-addr" 10; sleep 0.3
+grep -q "Wi-Fi chip address (mlan0 - 1) vs bt-local-addr: same" "$GLOG" && ok "guard: chip address minus one borrows across octets" || bad "chip borrow: $(grep 'vs bt-local-addr' "$GLOG")"
+g_reap
+# fallback: no bt-local-addr after CHIP_WAIT rounds -> identity/ from mlan0 - 1 (the same bytes as from the address itself)
+mkifc "02:00:00:00:00:02"; g_unit; rm -rf "$P/identity" "$P/bt-local-addr"; mkguard -e "s#^CHIP_WAIT=.*#CHIP_WAIT=20#"; g_run; wait_grep "$GLOG" "identity: none yet" 10
+[ ! -e "$P/identity" ] && ok "  ... fallback: nothing before CHIP_WAIT rounds" || bad "fallback made identity too early"
+wait_grep "$GLOG" "wlcp-bonjour started" 15
+diff -r "$W/../idref" "$P/identity" >/dev/null && grep -q "identity: made from the Wi-Fi chip address (mlan0 - 1; no usable" "$GLOG" && ! grep -q "$TADDR\|02:00:00:00:00:02" "$GLOG" \
+    && ok "guard: no bt-local-addr after CHIP_WAIT rounds -> identity/ made from mlan0 - 1 (same bytes), its own line, no value" || bad "chip fallback: $(grep identity "$GLOG" | tail -3)"
+g_reap
+# no fallback without a readable chip address: still waiting
+mkifc ""; g_unit; rm -rf "$P/identity" "$P/bt-local-addr"; mkguard -e "s#^CHIP_WAIT=.*#CHIP_WAIT=5#"; g_run; wait_grep "$GLOG" "identity: none yet" 10; sleep 1.5
+[ ! -e "$P/identity" ] && [ -z "$(pidof_d wlcpd)" ] && [ "$(nlines "$GLOG" "identity: none yet")" = 1 ] && ok "guard: no bt-local-addr and no chip address: still waiting, one line" || bad "no chip: $(tail -3 "$GLOG")"
+g_reap; mkifc ""
+# recovery: identity/ deleted, the next start makes it again from bt-local-addr
+g_unit; echo "$TADDR" > "$P/bt-local-addr"; rm -rf "$P/identity"
+mkguard; g_run; wait_grep "$GLOG" "wlcp-bonjour started" 10; diff -r "$W/../idref" "$P/identity" >/dev/null && ok "recovery: identity/ deleted -> the guard makes it again from bt-local-addr" || bad "recovery"
+g_reap
+
 # ---- the settings parser against the shared fixtures (test/fixtures/settings, the same files as the C test of wlcpd): g_ctl and
 # g_settings cut out of the guard and run under this shell for every fixture; then again with a failing awk (the fallback for the control set)
 { echo 'glog() { :; }'; echo 'LC_ALL=C; SETF=$1; SETMAX=1024; CTL='; sed -n '/^g_ctl() {/,/^}/p;/^g_settings() {/,/^}/p' "$R/unit/wlcp-guard.sh"
@@ -1670,7 +1921,7 @@ g_reap
 
 # ---- the receiver end to end: WL install, a unit start through the installed wrapper and the real guard, status, reset button, logs,
 # a factory start, WL install over a running install, uninstall, orphans, the rescue card
-rx_unit() { g_reap; wl_unit; }
+rx_unit() { g_reap; wl_unit; id_put; }
 rwrun() { mkguard; BT_GUARD=$GR bt_run; }    # the installed wrapper with the guard replaced by a short-round copy
 SVC2="$W/wlcp-service2.sh"; python3 -I "$R/test/service_script.py" "$SVC2" "$S1" "$SZ"
 svc2() {   # MODE: the service card script against this fake unit, card in $W/med
@@ -1758,7 +2009,7 @@ rx_unit; run wl-install; new_start; o=$(BT_FAKE_WAIT=1 rwrun); wait_file "$RD/wl
 svc2 rescue; i=0; while alive "$GP" && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 ! alive "$GP" && ! alive "$APP" && [ ! -e "$BTD/airplayd" ] && [ ! -e "$BTD/wlcp-guard.sh" ] && [ ! -e "$BTD/wlcpd" ] && cmp -s "$BTS" "$FAKEBT" && grep -q "^RESULT=OK" "$W/med/WLCP_RESCUE_RESULT.txt" \
     && ok "rescue: guard and daemons ended, receiver files deleted, factory btstack back, RESULT=OK" || bad "rescue with the receiver: $(tail -5 "$W/med/WLCP_RESCUE_RESULT.txt")"
-! grep -rq "Placeholder Car\|02:00:00:00:00:42" "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med" 2>/dev/null && ok "receiver config values in no output, log or saved file" || bad "receiver config value leaked"
+[ -z "$(id_leak "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med")" ] && ok "identity values in no output, log or saved file (receiver run)" || bad "identity value leaked: $(id_leak "$W/out" "$W/gem.log" "$RD" "$P" "$LG" "$U/wlcp/logs" "$W/med")"
 g_reap
 # ---- the gate of CarPlayStartSession: receiver-ready while airplayd listens (its log line after the start), gone when it ends
 g_unit; mkguard; g_run; wait_file "$RD/receiver-ready" 10; APP=$(pidof_d airplayd)
@@ -1954,17 +2205,17 @@ g_reap
 g_unit; echo "start_ip = 10.173.189.20" > "$U/wlcp/bt/wlcpd-mac.conf"; mkguard; g_run; wait_file "$RD/receiver-ready" 10; APP=$(pidof_d airplayd); WDP=$(pidof_d wlcpd)
 echo "v=1 target=10.173.189.20:7100" > "$RD/mac-test"; wait_grep "$RD/wlcp-guard.state" "mode=mac" 10; wait_grep "$WDREC/env" "overlay=$U/wlcp/bt/wlcpd-mac.conf" 10; sleep 0.3
 WDP2=$(pidof_d wlcpd)
-! alive "$APP" && ! alive "$WDP" && alive "$WDP2" && [ -z "$(pidof_d airplayd)" ] && grep -q "^pid=$WDP2 .* conf=$U/wlcp/bt/wlcpd.conf overlay=$U/wlcp/bt/wlcpd-mac.conf\$" "$WDREC/env" \
+! alive "$APP" && ! alive "$WDP" && alive "$WDP2" && [ -z "$(pidof_d airplayd)" ] && grep -q "^pid=$WDP2 .* conf=$RD/run/wlcpd.conf overlay=$U/wlcp/bt/wlcpd-mac.conf\$" "$WDREC/env" \
     && grep -q "^v=1 mode=mac\$" "$RD/receiver-ready" && [ ! -e "$RD/hmi-hint" ] && grep -q "Mac test mode (mac-test, until the next restart)" "$GLOG" \
     && ok "Mac test: airplayd and wlcp-bonjour stopped, wlcpd started again with -o wlcpd-mac.conf, receiver-ready (mode=mac) without airplayd" || bad "mac mode: $(tail -4 "$GLOG")"
 kill -9 "$WDP2"; wait_grep "$GLOG" "wlcpd pid $WDP2 ended" 5; sleep 1.5; grep -q "^pid=$(pidof_d wlcpd) .*overlay=" "$WDREC/env" && [ -z "$(pidof_d airplayd)" ] && ok "  ... a restarted wlcpd keeps the overlay, the receiver stays off" || bad "mac restart"
 g_reap
 # ---- the metadata switch: /mnt/persist/wlcp/METADATA_TRIAL -> every start of wlcpd gets -m (also a restart); without it never
 g_unit; touch "$P/METADATA_TRIAL"; mkguard; g_run; wait_file "$RD/wlcpd.pid" 10; wait_grep "$GLOG" "wlcp-bonjour started" 10; WDP=$(pidof_d wlcpd)
-grep -q "^pid=$WDP args=-c $U/wlcp/bt/wlcpd.conf -m\$" "$WDREC/args" && grep -q "wlcpd started: pid $WDP (with -m)" "$GLOG" \
+grep -q "^pid=$WDP args=-c $RD/run/wlcpd.conf -m\$" "$WDREC/args" && grep -q "wlcpd started: pid $WDP (with -m)" "$GLOG" \
     && ok "metadata switch on: wlcpd started with -m (logged)" || bad "metadata -m: $(cat "$WDREC/args")"
 kill -9 "$WDP"; wait_grep "$GLOG" "wlcpd pid $WDP ended" 5; sleep 1.5; WDP3=$(pidof_d wlcpd)
-[ -n "$WDP3" ] && [ "$WDP3" != "$WDP" ] && grep -q "^pid=$WDP3 args=-c $U/wlcp/bt/wlcpd.conf -m\$" "$WDREC/args" && ok "  ... a restarted wlcpd gets -m again" || bad "metadata restart: $(cat "$WDREC/args")"
+[ -n "$WDP3" ] && [ "$WDP3" != "$WDP" ] && grep -q "^pid=$WDP3 args=-c $RD/run/wlcpd.conf -m\$" "$WDREC/args" && ok "  ... a restarted wlcpd gets -m again" || bad "metadata restart: $(cat "$WDREC/args")"
 g_reap
 g_unit; mkguard; g_run; wait_file "$RD/wlcpd.pid" 10; wait_grep "$GLOG" "wlcp-bonjour started" 10
 ! grep -q -- "-m" "$WDREC/args" && ok "  ... without METADATA_TRIAL: no -m" || bad "-m without the switch: $(cat "$WDREC/args")"
@@ -1974,7 +2225,7 @@ g_reap
 g_unit; touch "$P/VIDEO_ON" "$P/MIC_ON" "$P/AUDIO_ON"
 for m in video mic; do echo "# test" > "$U/wlcp/bt/airplayd-$m.conf"; done
 mkguard; g_run; wait_file "$RD/airplayd.pid" 10; APP=$(pidof_d airplayd)
-grep -q "^pid=$APP args=-c $U/wlcp/bt/airplayd.conf -o $U/wlcp/bt/airplayd-video.conf -o $U/wlcp/bt/airplayd-mic.conf\$" "$WDREC/args-airplayd" \
+grep -q "^pid=$APP args=-c $RD/run/airplayd.conf -o $U/wlcp/bt/airplayd-video.conf -o $U/wlcp/bt/airplayd-mic.conf\$" "$WDREC/args-airplayd" \
     && grep -q "airplayd started: pid $APP (with -o $U/wlcp/bt/airplayd-video.conf -o $U/wlcp/bt/airplayd-mic.conf)" "$GLOG" \
     && grep -q "media switch audio is ON but $U/wlcp/bt/airplayd-audio.conf is not installed: left out" "$GLOG" \
     && ok "media switches: airplayd started with the video and mic overlays; audio ON without its file is left out (logged)" || bad "media overlays: $(cat "$WDREC/args-airplayd")"
@@ -1987,7 +2238,7 @@ export WLCP_TEST_SH="$SH"
 fwauto() { sed -e "s#^WR=.*#WR='$W/unit'#" -e "s#^INT=.*#INT='0.1'#" -e "s#^DFB=.*#DFB='$W/fakebin/df'#" "$WD/payload/bt/wlcp-fw.sh" > "$W/fw-auto.sh"; }
 fw_start() { fwauto; mkdir -p "$RD" "$LG"; [ -n "${FW_NOLOGOK:-}" ] || touch "$RD/log-space-ok"; ( cd "$W" && exec $SH "$W/fw-auto.sh" watch ) > /dev/null 2>&1 & echo "$!" >> "$W/fww.pids"; wait_file "$RD/fw-watch.pid" 10; }
 fw_close() { ( cd "$W" && $SH "$W/fw-auto.sh" close ) > /dev/null 2>&1; }
-g_files() { rm -rf "$WDREC"; mkdir -p "$WDREC" "$U/wlcp/bt" "$P" "$RD"; touch "$P/ENABLED"
+g_files() { rm -rf "$WDREC"; mkdir -p "$WDREC" "$U/wlcp/bt" "$P" "$RD"; touch "$P/ENABLED"; id_put
     cp "$W/../fake-wlcpd" "$U/wlcp/bt/wlcpd"; cp "$W/../fake-rxd" "$U/wlcp/bt/airplayd"; cp "$W/../fake-rxd" "$U/wlcp/bt/wlcp-bonjour"
     chmod 755 "$U/wlcp/bt/wlcpd" "$U/wlcp/bt/airplayd" "$U/wlcp/bt/wlcp-bonjour"; for f in wlcpd airplayd wlcp-bonjour; do echo "# test" > "$U/wlcp/bt/$f.conf"; done; }
 FWL="$LG/fw-watch.log"
@@ -2109,7 +2360,7 @@ standins() {   # the unit has no printf, tr, cut, rmdir: stand-ins that fail lik
         print "cut() { echo \"cut: cannot execute\" >&2; return 1; }"; print "rmdir() { echo \"rmdir: cannot execute\" >&2; return 1; }"; d=1}' "$W/sd/wlcp/wlcp.sh" > "$W/sd/wlcp/wlcp.sh.t" && mv "$W/sd/wlcp/wlcp.sh.t" "$W/sd/wlcp/wlcp.sh"
 }
 rx_unit; run wl-mac-test; rc_is 1; expect_out "MAC_TEST_NOT_ON_THIS_CARD" "Mac test button on a card without --start-target: refused"
-mac_unit() { g_reap; wl_unit; rm -rf "$W/sd/wlcp"; cp -R "$W/../wlcp-mac" "$W/sd/wlcp"; standins; }
+mac_unit() { g_reap; wl_unit; id_put; rm -rf "$W/sd/wlcp"; cp -R "$W/../wlcp-mac" "$W/sd/wlcp"; standins; }
 mac_unit; run wl-mac-test; rc_is 1; expect_out "MAC_TEST_OVERLAY_NOT_INSTALLED" "Mac test button before WL install: refused"
 run wl-install; rc_is 0; cmp -s "$BTD/wlcpd-mac.conf" "$W/sd/wlcp/payload/bt/wlcpd-mac.conf" && [ ! -e "$BTD/wlcp-fw.sh" ] && ok "Mac card: the overlay installed, no firewall script (--no-auto-fw)" || bad "mac install"
 run wl-mac-test; rc_is 1; expect_out "MAC_TEST_GUARD_NOT_RUNNING" "Mac test button without a running guard: refused"

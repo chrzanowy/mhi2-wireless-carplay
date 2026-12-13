@@ -5,6 +5,10 @@ import de.vw.mib.asl.framework.api.dsiproxy.DSIProxy;
 import de.vw.mib.asl.framework.api.dsiproxy.DSIProxyFactory;
 import de.vw.mib.asl.framework.api.dsiproxy.DSIProxyInterceptor;
 import de.vw.mib.asl.framework.internal.framework.dsi.DSIInterceptor;
+import de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended;
+import de.vw.mib.asl.internal.smartphoneintegration.common.SmartPhoneIntegrationHelper;
+import de.vw.mib.asl.internal.smartphoneintegration.persistence.SmartPhoneIntegrationPersistence;
+import de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget;
 import org.dsi.ifc.base.DSIListener;
 import org.dsi.ifc.smartphoneintegration.Device;
 import org.dsi.ifc.smartphoneintegration.DSISmartphoneIntegrationListener;
@@ -72,5 +76,43 @@ final class FactorySi extends DSIInterceptor implements SiPort {
 
     public void reportState(int deviceId, int state, int method) throws Exception {
         listener().updateDeviceConnectionState(deviceId, state, method, 1);
+    }
+
+    /** Factory API (javap, lsd-mu1161.jar): SmartPhoneIntegrationHelper.getTarget() (public static), HsmTarget
+     *  .getPersistence(), SmartPhoneIntegrationPersistence.getLastConnectedDevicesList() / updateLastConnectedDevices
+     *  (DeviceASLExtended) (marks the persistence dirty) / markDirty(Z) (AbstractSharedPersistable: starts the factory's
+     *  5 s write timer), DeviceASLExtended(Device) / setLastConnectionMethod(I) / setBlacklisted(Z). The HMI
+     *  finds a known device with SmartPhoneIntegrationHelper.findFirstCommonDeviceByAdress (String.compareTo of the
+     *  addresses) and connects it without the popup when its lastConnectionMethod is 4 (CarPlay) and it is not
+     *  blacklisted (DSIHandler.handleDsiApiupdateDiscoveredDevices). */
+    public String ensureKnown(int deviceId, String name, int type, String address, int method) throws Exception {
+        HsmTarget t = SmartPhoneIntegrationHelper.getTarget();
+        if (t == null) return "no SI target yet: nothing added";
+        SmartPhoneIntegrationPersistence p = t.getPersistence();
+        if (p == null) return "no SI persistence: nothing added";
+        DeviceASLExtended[] l = p.getLastConnectedDevicesList();
+        int n = 0;
+        for (int i = 0; l != null && i < l.length; i++) {
+            if (l[i] == null || l[i].getDsiDevice() == null) continue;
+            String a = l[i].getDeviceAddress();
+            if (ConsentList.free(a)) continue;
+            n++;
+            if (a.equals(address)) {
+                int was = l[i].getLastConnectionMethod();
+                boolean blocked = l[i].isBlacklisted();
+                if (was == method && !blocked) return "already listed with last method ".concat(String.valueOf(method));
+                // the array holds the live entries (ArrayList.toArray): repair this one, then let the factory save it
+                l[i].setBlacklisted(false);
+                l[i].setLastConnectionMethod(method);
+                p.markDirty(true);
+                return new StringBuffer("repaired (was last method ").append(was).append(blocked ? ", blacklisted" : "")
+                        .append("; now ").append(method).append(")").toString();
+            }
+        }
+        DeviceASLExtended d = new DeviceASLExtended(new Device(deviceId, name, type, address, method));
+        d.setLastConnectionMethod(method);
+        p.updateLastConnectedDevices(d);
+        return new StringBuffer("added with last method ").append(method).append(" (").append(n)
+                .append(" other entries)").toString();
     }
 }

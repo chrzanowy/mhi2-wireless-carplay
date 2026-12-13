@@ -41,7 +41,7 @@ a hard key) are rejected: each adds a replaced or patched factory class. The fac
 per-drive selector.
 
 Widgets are what CP clones from `SMI_SETUP_MAIN`: rows (label + value), drop-downs (at most 6 items), one popup, back.
-One fixed page of at most 6 rows, no scrolling, no nested pages. The main page uses 5 (owner, 2026-11-22: the "Hide hotspot
+One page of at most 6 rows (API 1, no scrolling) or 24 rows (API 2, a scrolling page, see 4.1a), no nested pages. The main page uses 5 (owner, 2026-11-22: the "Hide hotspot
 active note" row was dropped; no factory class needs to be replaced for the app).
 
 ### 1.2 Main page "Wireless CarPlay" (6 rows)
@@ -156,7 +156,8 @@ Rows (Page.MAX_ROWS = 6; one row per phone, our phones file order, newest first)
   while it is marked deleted by `bt-deleted` and waits for rules 4-6 (2.6), `connected` while it has the session (the GEM
   table has no `connected`). While a forget all waits (`fall=1`, 2.6) every pairing goes at the next idle second; the GEM
   table does not show that yet.
-- More than 6 phones: the 6th row reads "+K more (see GEM status)". No phones: one row "No phones known yet".
+- More rows than fit (API 1: 6 with the consent button, API 2: 24): the row before the button reads "+K more (see GEM
+  status)"; the factory consent list page likewise ends in "+K more" (API 2 shows all of the factory's at most 10 entries). No phones: one row "No phones known yet".
 - Pairings with no phones entry (peers only, e.g. made before the app existed): one row "Other CarPlay pairings: K".
 - The main page's row 6 value: "CarPlay N, Bluetooth M" (N = pairings, M = phones in the last confirmed list, `?` unknown).
 - Back returns to the main page. The same table is printed by the GEM status for the time before pmcp-ui has the page.
@@ -480,6 +481,12 @@ No change: it withdraws while `receiver-state` is not `listening` (covers `wirel
 CP owns the hook and widget cloning; WL owns the page content. CP ships the interfaces in package `com.pmcp.ui.ext` in the
 pmcp-ui JAR, frozen per API number. API 1 = one setup-list entry + ONE page + one popup. Nested pages may come as API 2.
 
+**4.1a API 2 (2026-12-12, CP prototype on branch `ui-scroll`, `ui/SCROLLING.md`).** `MenuHost.API_2 = 2`, `Page2` (24
+rows, 16 popup items, `reveal`). One wl JAR for both pmcp-ui versions: `SettingsEntry.apiVersion()` returns 2 when
+`Class.forName("com.pmcp.ui.ext.Page2")` succeeds, else 1 (an API 1 pmcp-ui skips an extension that says 2). wl names
+`Page2` only as that string; the row limit comes from the agreed API (`AppModel.Ui.maxRows`). hmi.log: "attach: entry added
+(api N)". An API 2 pmcp-ui that cannot make its extra slots skips the extension (then no wl entry for that HMI start).
+
 **Lookup (CP, in `MenuHook.attach`, after CP's own entry exists):**
 
 ```
@@ -551,6 +558,7 @@ Rules both sides keep:
 | `SettingsFile`, `StatusFile`, `ResetPort` | parsers / writers on a shared `KvFile` (versioned key=value, size cap, `.new` + rename) extending `WlFiles` |
 | `BtTrustedPublisher` | `BtPort.trusted()` (phone module's full list, read 30 s after its target appeared) → `bt-trusted` (2.4); its own guard; off with `BT_DELETE_WATCH_OFF` (done 2026-11-30) |
 | `BtDeleteWatch`, `BtDeletePort`, `FactoryBtDsi` | read-only interceptors on the factory Bluetooth DSI (lock-free filter) → `bt-deleted` (2.6); switch `BT_DELETE_WATCH_OFF` for the whole feature (GEM "WL switch bt-delete") (done 2026-11-30) |
+| `BtReconnect`, `BtReconnectPort`, `FactoryBtReconnect` | Bluetooth reconnect trace (read-only listener interceptor and attributes 10, 17 → `hmi.log` ` btrc `; switch `BT_TRACE_OFF`) and the priorised device (the session phone named to btstack; switch `BT_PRIO_OFF`, GEM "WL switch bt-prio"); `hmi/DESIGN.md` "Bluetooth reconnect" (done 2026-12-12) |
 | `Texts` | English ASCII strings by id |
 
 Existing `WlRuntime` / `WlState` / `CpRuntime` stay unchanged (the hotspot switch stays in phase 2's rules).

@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Assemble the slim wlcp GEM card tree: our own menu file + wlcp/ + README + manifest, no M.I.B. file. Host tool.
 
-  python3 -I card/build_card.py OUT_DIR --wlcpd-conf PRIVATE --airplayd-conf PRIVATE [--bonjour-conf PRIVATE]
-                                [--no-auto-fw] [--start-target IP:PORT] [--skip-tests]
+  python3 -I card/build_card.py OUT_DIR [--no-auto-fw] [--start-target IP:PORT] [--skip-tests]
 
 Output (nothing else):
   - esd/Launcher-sda0.esd: our own menu file (wlcp_card.esd_file): ONE screen "=>M.I.B.<=" under GEM main with the version line,
@@ -15,9 +14,11 @@ Output (nothing else):
   - WLCP_CARD_MANIFEST.txt (sha256, size, path of every file on the card; card/verify_card.py checks a written card with it,
     card/write_card.py moves an existing card to a new tree).
 The card carries everything of wireless CarPlay (wrapper, bridge library, wlcpd, airplayd, wlcp-bonjour, wlcp-guard and, by default,
-the automatic firewall bt/wlcp-fw.sh) with the user's private configs (wlcp-bonjour's is made from airplayd's when not given), so
-OUT_DIR must lie outside this repository and the card stays private. --start-target IP:PORT adds the Mac test (bt/wlcpd-mac.conf and
-the button "WL Mac test").
+the automatic firewall bt/wlcp-fw.sh) with the neutral config templates of card/templates (wlcp-bonjour's made from airplayd's).
+Nothing private is on the card: the per-car identity (names, Bluetooth address, device ID) is made on the unit, from its own
+Bluetooth address, or kept from an earlier WL install (see unit/wlcp-guard.sh). OUT_DIR must lie outside this repository (a build
+output). --start-target IP:PORT adds the Mac test (bt/wlcpd-mac.conf and the button "WL Mac test").
+The bundle for the joint installer is built by card/build_bundle.py (the same wlcp/ tree).
 Before anything is built the QUICK host tests run (bash test/test_wlcp.sh --quick: one shell, the static checks and the install,
 wrapper and uninstall core); a failure stops the build. --skip-tests leaves them out (only right after a full run). The FULL set:
 bash test/test_wlcp.sh (ksh and mksh in parallel, every section).
@@ -48,7 +49,7 @@ are on this card; the screen only keeps M.I.B.'s name and place. No =>M.I.B.<= e
 
 Nothing is ever written to this card from the menu (it is read-only in GEM). Photograph each result.
 Build and verify the service card (mode rescue) before the first WL install.
-This card carries the private configs given at build time: keep it private.
+Nothing private is on this card: the unit makes its own identity (names, device ID) from its Bluetooth address.
 """
 
 
@@ -67,9 +68,6 @@ def quick_tests():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--wlcpd-conf", required=True, help="the private wlcpd config (never part of this repository)")
-    ap.add_argument("--airplayd-conf", required=True, help="the private airplayd config (never part of this repository)")
-    ap.add_argument("--bonjour-conf", help="the private wlcp-bonjour config (default: made from the airplayd config)")
     ap.add_argument("--no-auto-fw", dest="auto_fw", action="store_false", default=True, help="no automatic firewall (bt/wlcp-fw.sh left out)")
     ap.add_argument("--start-target", metavar="IP:PORT", help="Mac test: the GEM button 'WL Mac test' makes wlcpd send the phone to IP:PORT")
     ap.add_argument("--skip-tests", action="store_true", help="do not run the quick host tests first")
@@ -81,8 +79,7 @@ def main():
         quick_tests()
     out.mkdir(parents=True)
     try:
-        version, entries = C.generate(out / "wlcp", wlcpd_conf=a.wlcpd_conf, airplayd_conf=a.airplayd_conf, bonjour_conf=a.bonjour_conf,
-                                     auto_fw=a.auto_fw, start_target=a.start_target)
+        version, entries = C.generate(out / "wlcp", auto_fw=a.auto_fw, start_target=a.start_target)
         (out / C.MENU_ESD_REL).parent.mkdir()
         (out / C.MENU_ESD_REL).write_bytes(C.esd_file(version, entries).encode("ascii"))
         (out / "WLCP_README.txt").write_text(README % {"ver": version})

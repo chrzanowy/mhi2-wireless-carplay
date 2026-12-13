@@ -99,7 +99,7 @@ stuck_exit() {
       echo "listen_addr = 127.0.0.1"; echo "listen_port = $port"; echo "ctl_port = 0"; echo "hmi_nudge_port = 0"; echo "hmi_audio_port = 0"
       echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
       echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
-      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"; echo "wired_probe = no"
+      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
       echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
       echo "peer_seen_path = $D/seen"; echo "policy_path = $D/policy"; echo "phones_path = $D/phones"
       echo "forget_pending_path = $D/pending"; echo "err_path = $D/err"; echo "bt_release_path = $D/btrel"; echo "bt_reopen_path = $D/btro"
@@ -135,7 +135,7 @@ reopen_first_listen() {
           echo "listen_addr = 127.0.0.1"; echo "listen_port = $port"; echo "ctl_port = 0"; echo "hmi_nudge_port = 0"; echo "hmi_audio_port = 0"
           echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
           echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
-          echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"; echo "wired_probe = no"
+          echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
           echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
           echo "peer_seen_path = $D/seen"; echo "policy_path = $D/policy"; echo "phones_path = $D/phones"
           echo "forget_pending_path = $D/pending"; echo "err_path = $D/err"; echo "bt_release_path = $D/btrel"; echo "bt_reopen_path = $D/btro"
@@ -159,47 +159,38 @@ reopen_first_listen() {
     echo "airplayd: reopen request after the first listen (1 s), none when off"
 }
 step "bt reopen after first listen" reopen_first_listen
-# V5-7: after a yield the quiet counts from the last check that saw a wired iPhone; a factory receiver that keeps the port after
-# the iPhone left only adds wired_port_quiet_ms after it lets go (before: the whole wired_quiet_s again from then)
+# V5-7: after a yield the quiet counts from the first check that saw no wired iPhone: back about wired_quiet_s after unplug
 quiet_from_unplug() {
-    local D="$T/quiet" pid port lp t_rm t_close t_back
+    local D="$T/quiet" pid port t_rm t_back
     rm -rf "$D"; mkdir -p "$D/pair" "$D/hmi" "$D/fs" "$D/pps"
     port=$((20000 + RANDOM % 20000))
     { echo "log_path = $D/airplayd.log"; echo "pid_path = $D/airplayd.pid"; echo "log_level = 3"; echo "log_floor_kb = 0"
       echo "listen_addr = 127.0.0.1"; echo "listen_port = $port"; echo "ctl_port = 0"; echo "hmi_nudge_port = 0"; echo "hmi_audio_port = 0"
       echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
       echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
-      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"; echo "wired_probe = yes"
+      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
       echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
       echo "bt_reopen_path = $D/btro"; echo "bt_reopen_after_session_s = 0"
       echo "video_backend = file"; echo "video_file = $D/video.h264"; echo "audio_sink = none"
-      echo "wired_quiet_s = 4"; echo "wired_port_quiet_ms = 500"
+      echo "wired_quiet_s = 4"
     } > "$D/airplayd.conf"
-    # the probe skips our own address (127.0.0.1): the stand-in factory receiver listens on every address and is found on another one
-    if ! ifconfig 2>/dev/null | grep "inet " | grep -vq "127\.0\.0\."; then echo "SKIPPED: no non-loopback IPv4 address"; return 77; fi
     printf 'vendor_id::0x05ac\n' > "$D/pps/iphone"
     "$B/airplayd" -c "$D/airplayd.conf" > "$D/out.txt" 2>&1 & pid=$!
-    python3 -I -c 'import socket,sys,time
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(1)
-time.sleep(float(sys.argv[2]))' "$port" 4.5 & lp=$!
     sleep 2
-    grep -q "receiver .* -> yielded" "$D/airplayd.log" || { kill $pid $lp 2>/dev/null; echo "no yield"; tail "$D/airplayd.log"; return 1; }
+    grep -q "receiver .* -> yielded" "$D/airplayd.log" || { kill $pid 2>/dev/null; echo "no yield"; tail "$D/airplayd.log"; return 1; }
     t_rm=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))'); rm -f "$D/pps/iphone"
-    wait $lp 2>/dev/null; t_close=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
     local i; for i in $(seq 1 100); do grep -q "quiet period over" "$D/airplayd.log" && break; sleep 0.1; done
     t_back=$(python3 -I -c 'import time; print(int(time.monotonic()*1000))')
     kill $pid 2>/dev/null; wait $pid 2>/dev/null
     grep -q "quiet period over" "$D/airplayd.log" || { echo "never came back"; tail -20 "$D/airplayd.log"; return 1; }
-    # iPhone gone at t_rm, port held until t_close (~2.5 s later); back about 4 s after t_rm (+ check steps), not 4 s after t_close
-    local dr=$((t_back - t_rm)) dc=$((t_back - t_close))
-    [ $dr -ge 3500 ] && [ $dc -lt 3500 ] || { echo "back $dr ms after unplug, $dc ms after the port was free"; tail -20 "$D/airplayd.log"; return 1; }
-    echo "airplayd: back $dr ms after unplug, $dc ms after the factory receiver let the port go"
+    # iPhone gone at t_rm; back about 4 s later (+ the thread and loop check steps, 500 ms each)
+    local dr=$((t_back - t_rm))
+    [ $dr -ge 3500 ] && [ $dr -lt 6500 ] || { echo "back $dr ms after unplug"; tail -20 "$D/airplayd.log"; return 1; }
+    echo "airplayd: back $dr ms after unplug"
 }
 step "quiet counted from unplug" quiet_from_unplug
-# Visit 5 (car 2026-11-29, unplug): 500 ms after the receiver listened again on the hotspot address it saw its own new listener
-# as "another receiver listens on the control port" (the port check had run with the old skip address) and yielded again for
-# another ~8 s. Receiver on the interface address (listen_addr empty, as in the car), several cable cycles: never a yield
-# without a cable or a foreign listener.
+# Receiver on the interface address (listen_addr empty, as in the car), several cable cycles: exactly one yield per cable,
+# always back to listening after it
 no_self_yield() {
     local D="$T/selfy" pid port lo i n
     rm -rf "$D"; mkdir -p "$D/pair" "$D/hmi" "$D/fs" "$D/pps"
@@ -211,11 +202,11 @@ no_self_yield() {
       echo "hmi_audio_port = 0"
       echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
       echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
-      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"; echo "wired_probe = yes"
+      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
       echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
       echo "bt_reopen_path = $D/btro"; echo "bt_reopen_after_session_s = 0"
       echo "video_backend = file"; echo "video_file = $D/video.h264"; echo "audio_sink = none"
-      echo "wired_quiet_s = 1"; echo "wired_port_quiet_ms = 300"
+      echo "wired_quiet_s = 1"
     } > "$D/airplayd.conf"
     "$B/airplayd" -c "$D/airplayd.conf" > "$D/out.txt" 2>&1 & pid=$!
     for n in 1 2 3 4 5 6; do
@@ -227,11 +218,10 @@ no_self_yield() {
         sleep 3
     done
     kill $pid 2>/dev/null; wait $pid 2>/dev/null
-    if grep -q "another receiver listens on the control port" "$D/airplayd.log"; then
-        echo "our own listener taken for a factory receiver:"; grep "receiver\|listening" "$D/airplayd.log" | tail -12; return 1
-    fi
-    echo "airplayd: 6 cable cycles on the interface address, never yielded to its own listener"
+    n=$(grep -c "receiver .* -> yielded" "$D/airplayd.log")
+    [ "$n" = 6 ] || { echo "$n yields for 6 cables:"; grep "receiver\|listening" "$D/airplayd.log" | tail -12; return 1; }
+    echo "airplayd: 6 cable cycles on the interface address, one yield each"
 }
-step "no yield to our own listener" no_self_yield
+step "cable cycles on the interface" no_self_yield
 echo "airplayd tests: $PASSED passed, $FAILED failed, $SKIPPED skipped"
 [ $FAILED = 0 ]

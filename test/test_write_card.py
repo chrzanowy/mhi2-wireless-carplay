@@ -196,6 +196,28 @@ class WriteCardTest(unittest.TestCase):
         self.assertIn("write 0 file(s) (0 new, 0 overwritten)", out)
         self.assertIn("delete 0 file(s), remove 0 folder(s)", out)
 
+    def test_macos_volume_meta(self):
+        # what macOS writes at the volume root (Spotlight index and its off switch, file events, trash) is neither extra nor
+        # touched; ._* next to our files stays host litter; a look-alike below the root is extra
+        meta = {".Spotlight-V100/VolumeConfiguration.plist": b"off", ".Spotlight-V100/Store-V2/x/.store.db": b"db",
+                ".fseventsd/fseventsd-uuid": b"u", ".Trashes/501/gone.txt": b"t", ".metadata_never_index": b""}
+        for r, d in meta.items():
+            put(self.card, r, d)
+        bad, _, nbackup = V.manifest_problems(self.card, "WLCP_CARD_MANIFEST.txt", V.read_manifest(self.card)[3])
+        self.assertEqual((bad, nbackup), ([], 1))
+        rc, out = run(self.tree, self.card, self.arch, "--write")
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(".Spotlight", out)
+        for r, d in meta.items():
+            self.assertEqual((self.card / r).read_bytes(), d, r)
+        self.assertFalse(list(self.arch.rglob(".Spotlight*")) or list(self.arch.rglob(".fseventsd")))
+        self.assertEqual(V.check(self.card)[3], [])
+        put(self.card, "wlcp/.Spotlight-V100/x", b"not at the root")
+        put(self.card, "._WLCP_README.txt", b"litter")
+        bad, _, _ = V.manifest_problems(self.card, "WLCP_CARD_MANIFEST.txt", V.read_manifest(self.card)[3])
+        self.assertIn("extra file: wlcp/.Spotlight-V100/x", bad)
+        self.assertIn("host litter: ._WLCP_README.txt", bad)
+
     def test_prune_litter_and_bound(self):
         # a folder that holds only host litter after the deletes goes (litter archived); one with another file stays
         put(self.tmp / "c", "a/b/._x", b"litter")

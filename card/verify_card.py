@@ -14,7 +14,11 @@ Kept, never checked against the manifest (card/write_card.py never touches them 
   - wlcp-private/<dir>/<file> with a <file>.sha1 beside it (shasum format): private test files of the user's own card, never built
     from this repository; each is checked against its .sha1 and listed separately;
   - backup/: M.I.B.'s backup folder (a card that once held the M.I.B. tree may keep the unit's backups there); files there that
-    the manifest does not list are counted, not read.
+    the manifest does not list are counted, not read;
+  - what macOS keeps at the root of any volume it mounts (user 2026-12-12): the folders .Spotlight-V100 (the Spotlight index,
+    also its off switch from "mdutil -i off"), .fseventsd, .Trashes, .TemporaryItems, .DocumentRevisions-V100 and the file
+    .metadata_never_index (put it on the card to keep Spotlight off it). Never ours, never read by the unit, never touched.
+    ._* AppleDouble files and .DS_Store elsewhere stay host litter (written with our own files: delete them).
 """
 import hashlib
 import pathlib
@@ -27,6 +31,8 @@ import wlcp_card as C  # noqa: E402
 PRIVATE = "wlcp-private"
 BACKUP = "backup"
 KEPT = (PRIVATE, BACKUP)
+VOLUME_META_DIRS = (".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100")
+VOLUME_META_FILES = (".metadata_never_index",)
 MANIFESTS = (("WLCP_CARD_MANIFEST.txt", "gem"), ("WLCP_SERVICE_MANIFEST.txt", "service"))
 
 
@@ -35,8 +41,14 @@ def is_litter(rel):
     return name.startswith("._") or name == ".DS_Store"
 
 
+def is_volume_meta(rel):
+    """macOS's own folders and files at the volume root (see the docstring): left alone, not counted."""
+    parts = rel.split("/", 1)
+    return (len(parts) == 2 and parts[0] in VOLUME_META_DIRS) or rel in VOLUME_META_FILES
+
+
 def is_kept(rel):
-    return rel.split("/", 1)[0] in KEPT
+    return rel.split("/", 1)[0] in KEPT or is_volume_meta(rel)
 
 
 def read_manifest(root):

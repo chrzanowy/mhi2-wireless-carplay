@@ -137,7 +137,7 @@ added to `SHA256SUMS` and to `PINNED_WLCPD` in `card/wlcp_card.py` on purpose: a
   0600; removed at wlcpd's start and clean exit, left as it is when the link closes (the reader judges the age of `ts_ms`). In logs
   the address is masked (`AA:BB:..:..:..:FF`) and both values are scrubbed. The card refuses a config that moves it. Two optional
   tail keys (review B-R2): ` wifi_ts_ms=<ms>`, the time of the first Wi-Fi reply 0x5703 on the link (fixed for the link; airplayd's
-  pairing window of 120 s runs from it, once per handover), and ` mac=<aa:bb:cc:dd:ee:ff>`, the hotspot MAC of the one station
+  pairing window of 120 s runs from it, at most three pairings per handover), and ` mac=<aa:bb:cc:dd:ee:ff>`, the hotspot MAC of the one station
   that joined after that reply (join watch on `uaputl sta_list`; only when exactly one new station appeared; never logged).
 * **Phases** (`wlcp_phase.c`, stage-4 report section 4): `LINK_SYNC` (phone SYN first, or ours after `link_wait_ms`, or at once with
   `link_start=accessory`) -> `IDENT_WAIT` (1D00 -> 1D01, 1D03 re-sends up to `ident_retries`, rejected parameter ids are logged) ->
@@ -224,21 +224,46 @@ added to `SHA256SUMS` and to `PINNED_WLCPD` in `card/wlcp_card.py` on purpose: a
 Design decision (2026-11-22): no staged levels, no trials, no confirmation, no set ids, no forced remove before an
 update. ONE button installs or updates everything in place; what protects the car at run time stays in the installed files.
 
-* **Card.** `card/build_card.py OUT --wlcpd-conf PRIVATE --airplayd-conf PRIVATE_AP [--bonjour-conf PRIVATE_BJ]` (both
-  private configs are required; OUT must lie outside this repository). The card carries `wlcp/payload/bt/`: `btstack.wrapper.sh`
+* **Card.** `card/build_card.py OUT [--no-auto-fw] [--start-target IP:PORT]` (OUT must lie outside this repository). Nothing
+  private is on the card: the daemons' configs are the neutral templates `card/templates/wlcpd.conf` and
+  `card/templates/airplayd.conf` (wlcp-bonjour's is made from airplayd's); the per-car identity is made on the unit (see
+  "Per-car identity" below). The card carries `wlcp/payload/bt/`: `btstack.wrapper.sh`
   (`unit/btstack.wrapper.sh`, one wrapper for everything), `libwlcp_bthook_bridge.so` (`PINNED_BRIDGE_LIB`), `wlcpd` (`PINNED_WLCPD`),
   `wlcpd.conf`, `wlcp-guard.sh`, `airplayd` (`PINNED_AIRPLAYD`), `airplayd.conf`, `wlcp-bonjour` (`PINNED_BONJOUR`),
   `wlcp-bonjour.conf`, the media overlays `airplayd-{video,audio,mic,display}.conf`, by default `wlcp-fw.sh` (the automatic firewall;
-  `--no-auto-fw` leaves it out) and, with `--start-target IP:PORT`, `wlcpd-mac.conf` (the Mac test). The private configs are checked
-  without ever printing a value: wlcpd's like wlcpd reads it (at most 16384 bytes with the added line, lines below 298 characters,
+  `--no-auto-fw` leaves it out) and, with `--start-target IP:PORT`, `wlcpd-mac.conf` (the Mac test). The templates are checked
+  without ever printing a value; a template that sets an identity key (`card/wlcp_card.py` `IDENTITY_KEYS`) or a Wi-Fi secret is
+  refused. wlcpd's like wlcpd reads it (at most 16384 bytes with the added line, lines below 298 characters,
   `key = value`; `log_path`, `pid_path`, `bridge_addr`, `bridge_port`, `receiver_gate`, `bt_phone_path` may only repeat their
   defaults); airplayd's and wlcp-bonjour's get the card's lines appended (logs in `/mnt/ota/wlcp/logs`, pid files in `/ramdisk/wlcp`, the pairing identity
   in `/mnt/persist/wlcp/pairing/`, the HMI paths, media off in the base config; for wlcp-bonjour port, `txt.features`, `txt.srcvers`
   from airplayd's) and refuse a card line set to another value, an unknown key, a test feature (`test_hooks`, `auth_signer`,
-  `cluster_create_ring`, `allow_ephemeral_ports`), a missing `name` / `device_id`, a wlcp-bonjour name or device ID that differs,
-  and any phone-facing port the hotspot firewall does not open. The in-session iAP2 link may be on in the private configs
+  `cluster_create_ring`, `allow_ephemeral_ports`)
+  and any phone-facing port the hotspot firewall does not open. The in-session iAP2 link may be on in the templates
   (`session_port`, `ident_route_guidance` in wlcpd's, `iap2_session` in airplayd's): when airplayd's `iap2_session` is on, wlcpd's
   `session_port` must equal airplayd's `iap2_session_port` (default 57343) and never the bridge port.
+* **Per-car identity.** Never on a card or in this repository. On the unit, `/mnt/persist/wlcp/identity/{wlcpd,airplayd,
+  wlcp-bonjour}.conf` (mode 0600) hold only its lines: wlcpd `name model manufacturer serial firmware hardware bt_addr
+  start_device_id`, airplayd `name model manufacturer device_id bt_id`, wlcp-bonjour `name device_id` (and `host_name` when set).
+  `wlcp-guard` writes `/ramdisk/wlcp/run/<name>.conf` (0600) = the installed template + those lines before every start of a daemon
+  and starts it with `-c` on that file. On a fresh unit the guard waits for `/mnt/persist/wlcp/bt-local-addr` (the unit's Bluetooth
+  address, written by the bridge library inside btstack) and then makes the identity itself: name `MHI2 CarPlay`, model `MHI2-WCP`,
+  manufacturer `mhi2-wireless-carplay`, serial `WL` + the 12 hex digits, firmware `1.0`, hardware `MHI2`, `bt_addr` = `bt_id` = the
+  address, `device_id` = `start_device_id` = a locally administered unicast MAC derived from it (first octet AND 0xFC OR 0x02, the
+  other five XOR 0x5A; `wlcp_card.identity_from_bt` is the reference). Until then, or with a malformed address file or identity,
+  wlcpd, airplayd and wlcp-bonjour do not start (the factory side of btstack runs as always; one log line, never a value). Once per
+  guard start the log says whether `bt-local-addr` and the identity's `bt_addr` are the same, reversed or different. WL install
+  over an earlier install whose configs still carry the identity copies those lines byte for byte into `identity/` first (only
+  when `identity/` does not exist), so the phones stay paired; an existing `identity/` is never changed (one exception: a
+  `bt_addr`/`bt_id` other than the unit's own address, e.g. a made-up one of earlier cards, is set to it once, only when
+  `bt-local-addr` and the Wi-Fi chip address `mlan0` - 1 agree; the phones then pair CarPlay once more), and the uninstall keeps
+  it. **Recovery from a wrong identity:** delete `/mnt/persist/wlcp/identity/` and restart the unit; the guard makes it again from
+  `bt-local-addr` (the phones then pair again).
+* **WL bundle** for the joint installer of the companion project: `card/build_bundle.py OUT --jar pmcp-wl.jar [--allow-dirty]
+  [--skip-tests]` writes `OUT/wl-bundle-YYYYMMDDHHMM.tar` (format 1: `MANIFEST`, the same `wlcp/` tree as the card, `jar/pmcp-wl.jar`,
+  `NOTICE/`), deterministic, and prints its sha256 and size for the pin. There `wlcp.sh` runs from `pmcp/payload/wlcp/` as
+  `/bin/ksh .../wlcp.sh wl-install|wl-uninstall|wl-status|logs-clear`: non-interactive, exit status 0 when done, exactly one result
+  line (`..._OK` or `WLCP_FAIL=REASON`).
 * **WL install** (`wlcp.sh wl-install`, button "WL install: ..."), from zero or over ANY earlier WL install (an install of an earlier
   development level, the current one, a half-finished one), in this order; running it again finishes any interrupted
   run:
@@ -324,8 +349,7 @@ update. ONE button installs or updates everything in place; what protects the ca
   never waits on a live watcher: 15 s after close, SIGTERM, then SIGKILL; a close that cannot run (exit status 126/127) makes the
   guard write `fw-watch.stop`. Right before each load the live rules and NAT are read once more. The GEM firewall buttons are gone;
   "WL status" shows the watcher.
-* **Mac test (V3-5).** `--start-target IP:PORT` (the private wlcpd config must set `start_public_key` or `start_public_key_file` and
-  `start_source_version` of the TEST receiver) adds `bt/wlcpd-mac.conf` and the button "WL Mac test". The button (guard running)
+* **Mac test (V3-5).** `--start-target IP:PORT` (the wlcpd template sets `start_public_key_file` and `start_source_version`) adds `bt/wlcpd-mac.conf` and the button "WL Mac test". The button (guard running)
   writes `/ramdisk/wlcp/mac-test`; the guard stops airplayd and wlcp-bonjour, starts `wlcpd -c wlcpd.conf -o wlcpd-mac.conf`, creates
   `receiver-ready` itself and writes `mode=mac`; a restart ends the mode. On the Mac: `python3 -I pairing/test/mac_receiver.py --port
   <port> --mode homekit` before the phone connects.
@@ -346,7 +370,7 @@ update. ONE button installs or updates everything in place; what protects the ca
 | where | what |
 |---|---|
 | `/mnt/app/wlcp/` | installed files: `bt/real/btstack` (kept factory copy), `bt/libwlcp_bthook_bridge.so`, `bt/wlcpd`, `bt/wlcpd.conf`, `bt/wlcp-guard.sh`, `bt/airplayd`, `bt/airplayd.conf`, `bt/airplayd-{video,audio,mic,display}.conf`, `bt/wlcp-bonjour`, `bt/wlcp-bonjour.conf`, `bt/wlcp-fw.sh` (automatic firewall), `bt/wlcpd-mac.conf` (Mac test card only), `bt/INSTALLED` (install record); `logs/` (at most 5 saved WL logs); `.bt-new` / `.bt-old` only while installing |
-| `/mnt/persist/wlcp/` | switches and markers (no logs: those are in `/mnt/ota/wlcp/logs`): `ENABLED`, `BT_DISABLED` (rescue card), the switch files `RECEIVER_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`, `MDNSD_DISABLED`, `HMI_DISABLED`, `BT_DELETE_WATCH_OFF` (exists = off) and `METADATA_TRIAL`, `VIDEO_ON`, `AUDIO_ON`, `MIC_ON`, `DISPLAY_ON`, `BT_CLIENT_ON`, `BT_RELEASE_ON` (exists = on), `WIRED_PROBE_OFF` (exists = off); `gem.log` (+ `.1`); `pairing/` (`pi`, `pk.hex`, `ltsk`, `peers` and the guard's `.bak` copies: the receiver's identity, written by airplayd; never deleted by a button); `telnet-minutes` (optional, read only). Left by earlier cards and deleted by WL install: `stage-ok.*`, `bt-ok.*`, `bt-trial.*`, `BT_ACCEPT_NO_DAEMON`; logs of earlier cards (`wifi-test.log`, `probe.log`) are deleted by "Delete all WL logs" |
+| `/mnt/persist/wlcp/` | switches and markers (no logs: those are in `/mnt/ota/wlcp/logs`): `ENABLED`, `BT_DISABLED` (rescue card), the switch files `RECEIVER_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`, `MDNSD_DISABLED`, `HMI_DISABLED`, `BT_DELETE_WATCH_OFF`, `BT_PRIO_OFF`, `BT_TRACE_OFF`, `SI_SEED_OFF` (exists = off) and `METADATA_TRIAL`, `VIDEO_ON`, `AUDIO_ON`, `MIC_ON`, `DISPLAY_ON`, `BT_CLIENT_ON`, `BT_RELEASE_ON` (exists = on); `gem.log` (+ `.1`); `pairing/` (`pi`, `pk.hex`, `ltsk`, `peers` and the guard's `.bak` copies: the receiver's identity, written by airplayd; never deleted by a button); `telnet-minutes` (optional, read only). Left by earlier cards and deleted by WL install: `stage-ok.*`, `bt-ok.*`, `bt-trial.*`, `BT_ACCEPT_NO_DAEMON`; logs of earlier cards (`wifi-test.log`, `probe.log`) are deleted by "Delete all WL logs" |
 | `/mnt/ota/wlcp/logs/` | every WL log (design decision 2026-11-28: no logs in `/ramdisk`): `wlcpd.log`, `airplayd.log`, `airplayd-stats.log`, `wlcp-bonjour.log` (+ `.old`), `bthook.log` (bridge library), `wlcp-guard.log`, `hmi.log`, `bt-wrapper.log`, `fw-watch.log`, each with its `.1`; made by the guard |
 | `/ramdisk/wlcp/` | volatile files only, no logs: `log-space-ok` (the guard's marker: `/mnt/ota` has 1024 KB free, the scripts and the HMI package log only while it exists); the wrapper's `bt-pending`, `bt-off`, `bt-last`, `bt-count`; the library's markers (`bt-registering`, `bt-release`, `bt-release-trying`, `bt-client-trying`, `bt-reopen`); `wlcpd.pid`, `bt-phone`, `phone-gone`; the guard's `wlcp-guard.pid`, `.state`, `.stop`, `.pidin` (+ `.r`), `<name>.started`; `wlcpd.hb`; `airplayd.pid`, `receiver-state`, `airplayd.hb`; `wlcp-bonjour.pid`, `wlcp-bonjour.hb`; `receiver-ready`, `mac-test`, `hmi-hint`, `hmi/session`, `hmi/request`, `reset.request`, `reset.result`; the watcher's `fw-watch.pid`, `.count`, `.stop`, `.rules`, `fw-watch.tmp.*`; telnet's `inetd-wifi.conf`, `telnet-wifi.pid`, `telnet-wifi.on`, `telnet-wifi.last`; `bt-op.pid` while installing |
 | `/mnt/app/eso/bin/apps/btstack` | replaced by the wrapper script (factory file kept verified); the one factory file touched |
@@ -420,8 +444,8 @@ The unit-script tests run against a fake unit tree in a temp dir with fake tools
 mdnsd ...), a fake btstack (the test build pins it; no firmware file is needed) and fake daemons. Sections:
 
 * **static:** the generator (reproducible version, exactly the 21 buttons with their labels, the payload and manifest, the switch
-  table), the builder's refusals of the private configs (no value ever printed; the in-session link keys accepted, a mismatch
-  refused), the pins of the prebuilt files, every log name of the sources matching the patterns of logs-clear, and the unit-side rules:
+  table), the builder's refusals of the templates (identity keys, secrets; no value ever printed; the in-session link keys
+  accepted, a mismatch refused), the identity derivation, the bundle (checked with the companion project's loader), the pins of the prebuilt files, every log name of the sources matching the patterns of logs-clear, and the unit-side rules:
   `bash --posix -n`, `ksh -n`, `mksh -n`; no printf, tr, cut, rmdir; no double quote in backticks inside double quotes
   (`test/check_backticks.py`); no apostrophe in `${x:-..}`; only `/mnt/persist/pmcp/DISABLED` of the other project, read only; no
   write to the protected factory files; no slay, pkill, killall.
@@ -564,10 +588,8 @@ reader key means `prio_audio`; these threads are created at that priority, not a
 dmdt, spawned from the video thread, starts at the loop's priority. Every thread sets its own priority at start; a failure is
 logged and never stops the daemon. On other systems nothing is set and one line at start says so. A tuning overlay
 (`tune_path`, default `/mnt/persist/wlcp/airplayd-tune.conf`) changes the priorities, `audio_latency_ms`, `audio_jitter_ms`,
-`keyframe_min_ms`, `alt_keyframe_frames`, `main_keyframe_frames`, `queue_max_age_ms`, `main_fps` and `alt_fps` (the frame rates the
-phone is offered in `/info`) `cluster_owner_idle_ms` (no AID frames this long: the map is given back; default 30000) and `wired_probe` (the loopback probe of
-the control port for the factory receiver; also off when `wired_probe_off_path`, default `/mnt/persist/wlcp/WIRED_PROBE_OFF`, exists:
-GEM "WL switch wired-probe") without a card: read once at start (not by `airplayd -n`), regular files only, each
+`keyframe_min_ms`, `alt_keyframe_frames`, `main_keyframe_frames`, `queue_max_age_ms`, `main_fps`, `alt_fps` (the frame rates the
+phone is offered in `/info`) and `cluster_owner_idle_ms` (no AID frames this long: the map is given back; default 30000) without a card: read once at start (not by `airplayd -n`), regular files only, each
 applied `key=value` logged, a damaged file changes nothing. Per-session statistics go to `stats_log_path` (one line every
 `stats_log_interval_s`, a summary at the session end; the fields, including the latency ones `touch_ms`, `age110_ms`, `age111_ms`
 and `rtt_ms`, are listed in `airplayd/IPC.md`).
@@ -676,8 +698,8 @@ party, not in this repository; unzip `MIB_V3.6.0.zip`, give the folder that hold
 chain is M.I.B.'s. Their builder refuses a tree whose menu file, `stuff.sh` or `finalScript.sh` differ from the pinned hashes.
 
 ```
-python3 -I card/build_card.py OUT --wlcpd-conf PRIVATE --airplayd-conf PRIVATE_AP [--bonjour-conf PRIVATE_BJ] \
-        [--no-auto-fw] [--start-target IP:PORT] [--skip-tests]           # the WL card (OUT outside the repo; runs the quick tests first)
+python3 -I card/build_card.py OUT [--no-auto-fw] [--start-target IP:PORT] [--skip-tests]   # the WL card (OUT outside the repo; quick tests first)
+python3 -I card/build_bundle.py OUT --jar pmcp-wl.jar [--allow-dirty] [--skip-tests]       # the WL bundle for the joint installer
 python3 -I card/verify_card.py OUT                                      # check a built or written card against its manifest
 python3 -I card/write_card.py OUT CARD ARCHIVE [--write]                # move an existing WL card to the tree OUT (dry run without --write)
 python3 -I card/build_service_card.py OUT2 --mib MIB_TREE --mode rescue # autorun card: rescue (own card, keep out of the car)
@@ -713,8 +735,8 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
 10. "WL uninstall: factory Bluetooth stack back (verified); switches, pairing and logs stay"
 11. "WL switch NAME on/off (toggles /mnt/persist/wlcp/FILE; shows every switch)" for NAME / FILE: receiver / RECEIVER_DISABLED,
     auto-fw / AUTO_FW_DISABLED (not on a `--no-auto-fw` card), fw-watch / FW_WATCH_DISABLED, mdnsd / MDNSD_DISABLED, hmi /
-    HMI_DISABLED, bt-delete / BT_DELETE_WATCH_OFF, metadata / METADATA_TRIAL, video / VIDEO_ON, audio / AUDIO_ON, mic / MIC_ON, display / DISPLAY_ON, bt-client /
-    BT_CLIENT_ON, bt-release / BT_RELEASE_ON, wired-probe / WIRED_PROBE_OFF (exists = airplayd's loopback probe off; read at every start of airplayd)
+    HMI_DISABLED, bt-delete / BT_DELETE_WATCH_OFF, bt-prio / BT_PRIO_OFF, metadata / METADATA_TRIAL, video / VIDEO_ON, audio / AUDIO_ON, mic / MIC_ON, display / DISPLAY_ON, bt-client /
+    BT_CLIENT_ON, bt-release / BT_RELEASE_ON
 
 Gone since the later simplification: the Wi-Fi tests, CarPlay cable diagnostics, the BT level buttons and BT confirm / try
 again, the firewall buttons (the automatic firewall stays), WL wifi shape, the video and code probes and display back.

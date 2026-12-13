@@ -23,12 +23,20 @@ public final class AppView implements MenuExtension {
     private AppModel.Ui ui;
     private AppRuntime rt;
     private boolean off;
+    /** The extension API agreed with pmcp-ui (SettingsEntry.apiVersion): 1 = 6 rows, 2 = 24 rows (scrolling). */
+    private final int api;
 
     public AppView() {
+        this(SettingsEntry.hostApi());
+    }
+
+    /** Host tests: a fixed API. */
+    AppView(int api) {
+        this.api = api == 2 ? 2 : 1;
     }
 
     public int apiVersion() {
-        return 1;
+        return api;
     }
 
     public String id() {
@@ -46,13 +54,15 @@ public final class AppView implements MenuExtension {
                 return;
             }
             ui = new AppModel.Ui();
+            ui.maxRows = api == 2 ? AppModel.MAX_ROWS_2 : AppModel.MAX_ROWS;
             rt = AppRuntime.start(true);
             if (rt == null) {
                 off = true;
                 return;
             }
             entry = h.addEntry(Texts.ENTRY, AppModel.entryValue(rt.snapshot()), new Act(this, AppModel.A_NONE, -1));
-            rt.log(entry == null ? "attach: no entry (the host took an earlier one)" : "attach: entry added");
+            rt.log(entry == null ? "attach: no entry (the host took an earlier one)"
+                    : "attach: entry added (api ".concat(String.valueOf(api)).concat(")"));
         } catch (Throwable t) {
             fail(t);
         }
@@ -162,6 +172,10 @@ public final class AppView implements MenuExtension {
             if (ui.view == AppModel.VIEW_CONFIRM) {
                 ui.view = ui.backView;
                 show();
+            } else if (ui.view == AppModel.VIEW_CONSENT) {
+                ui.view = AppModel.VIEW_PHONES;
+                ui.consent = null;
+                show();
             } else if (ui.view != AppModel.VIEW_MAIN) {
                 ui.view = AppModel.VIEW_MAIN;
                 show();
@@ -183,11 +197,28 @@ public final class AppView implements MenuExtension {
         } else if (action == AppModel.A_PHONES) {
             ui.view = AppModel.VIEW_PHONES;
             show();
+        } else if (action == AppModel.A_CONSENT) {
+            ui.consent = readConsent();
+            ui.view = AppModel.VIEW_CONSENT;
+            show();
         } else if (action == AppModel.A_RESTART) {
             ask(AppModel.Q_RESTART);
         } else if (action >= AppModel.A_CHOICE && page != null && rows != null && row < rows.length && rows[row] != null) {
             AppModel.RowSpec spec = specs[row];
             page.setChoices(rows[row], spec.choices, spec.selected, new Act(this, action, row));
+        }
+    }
+
+    /** The factory consent list, read once when its page opens (an in-memory copy, no I/O); any Throwable: null
+     *  ("Not available yet"), logged, the app stays on. */
+    private ConsentList.Entry[] readConsent() {
+        try {
+            ConsentList.Entry[] c = ConsentList.read();
+            rt.log(c == null ? "consent list: not available" : "consent list: ".concat(String.valueOf(c.length)).concat(" entries shown"));
+            return c;
+        } catch (Throwable t) {
+            rt.log("consent list: read failed: ".concat(String.valueOf(t)));
+            return null;
         }
     }
 

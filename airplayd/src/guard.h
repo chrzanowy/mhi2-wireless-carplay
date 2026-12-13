@@ -4,7 +4,8 @@
  *   - binds new pairings to the phone wlcpd authenticated over Bluetooth/iAP2: pair-setup M1 is accepted only within
  *     pair_window_s after the Wi-Fi handover of the Bluetooth phone record (wifi_ts_ms, the time wlcpd answered 0x5703; the
  *     record's refreshed ts_ms does not keep the window open), from the address it names (ip=, else the hotspot client MAC mac=
- *     through the ARP table, else any client during the window), and once per handover: a successful pair-setup uses it up;
+ *     through the ARP table, else any client during the window), and at most GUARD_PAIR_PER_HANDOVER successful pair-setups per
+ *     handover (the phone pairs again on the same Bluetooth link when a session failed before RECORD: car visit 2026-12-11);
  *   - limits pair-setup M1 (two 3072-bit exponentiations each) and pair-verify M1 per peer address and backs a peer off after its
  *     own failures (2, 4, 8 .. 60 s). The totals over all peers are only a high safety ceiling; a known peer (one that paired or
  *     verified in this run) is never held back by the total pair-verify ceiling or by other addresses' failures;
@@ -17,6 +18,7 @@
 
 #define GUARD_PEERS 16
 #define GUARD_WIN_NS 10000000000ull       /* rate window: 10 s */
+#define GUARD_PAIR_PER_HANDOVER 3          /* successful pair-setups per Bluetooth handover */
 #define GUARD_SETUP_PER_IP 3               /* pair-setup M1 per address and window */
 #define GUARD_SETUP_TOTAL 12               /* safety ceiling over all peers (CPU), far above one phone's need */
 #define GUARD_VERIFY_PER_IP 6
@@ -44,9 +46,9 @@ typedef struct {
     unsigned auth_gap_s;
     char path[200];
     unsigned window_s;
-    /* one pairing per handover: the handover time (wifi_ts_ms) a successful pair-setup used up */
+    /* pairings per handover: the handover time (wifi_ts_ms) of the last successful pair-setup and how many used it */
     uint64_t used_t, pending_t;
-    int used;
+    unsigned used;
     /* the hotspot client's MAC for an IPv4 address (host order); 0 found. Default: the ARP table (guard_arp_mac). */
     int (*mac_of)(uint32_t ip, uint8_t mac[6]);
     /* CLOCK_MONOTONIC in ms (the clock of the record's t=); tests replace it */

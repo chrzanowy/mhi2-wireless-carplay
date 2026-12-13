@@ -1524,6 +1524,43 @@ static int last_store(const uint8_t *a)
     return ok;
 }
 
+#ifndef WLCP_BTHOOK_LOCALADDR
+#define WLCP_BTHOOK_LOCALADDR "/mnt/persist/wlcp/bt-local-addr"   /* the unit's own BD_ADDR, read by wlcp-guard for the identity of the WL configs, 0600 */
+#endif
+/* the stack's local BD_ADDR (6 bytes, least significant byte first as the HCI Read_BD_ADDR completion delivers it): the handler 0x1d3e60
+ * copies the event into it, the accessor 0x1db6f0 reads it, 0x1db470 compares remote addresses with it. A data offset of the stack context,
+ * valid only for the btstack build whose text hash was checked before this is called. */
+#define A_LOCAL_ADDR    (A_BT + 0x1b4cu)
+
+/* bt-local-addr: "XX:XX:XX:XX:XX:XX\n", most significant byte first (as a phone shows the address). Read only (one pipe read, no btstack
+ * function); written only when missing or different (no persist write at every boot). 1 = the file holds the address */
+static int local_addr_store(void)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    uint8_t a[6];
+    char t[18], o[32];
+    int fd, ok, i, z = 1, f = 1, same = 1;
+    if (!bt_read(A_LOCAL_ADDR, a, 6)) { blog("local address: not readable"); return 0; }
+    for (i = 0; i < 6; i++) { z &= a[i] == 0; f &= a[i] == 0xff; }
+    if (z || f) { blog("local address: not set yet"); return 0; }
+    if (a[5] & 1) blog("local address: unusual (multicast bit set in the first octet): check the byte order");   /* review M1 */
+    for (i = 0; i < 6; i++) {
+        uint8_t b = a[5 - i];
+        t[i * 3] = hx[b >> 4]; t[i * 3 + 1] = hx[b & 15]; t[i * 3 + 2] = i < 5 ? ':' : '\n';
+    }
+    if (small_read(WLCP_BTHOOK_LOCALADDR, o, sizeof o) == (int)sizeof t) {
+        for (i = 0; i < (int)sizeof t; i++) same &= o[i] == t[i];
+        if (same) { blog("local address: unit #%04x, file up to date", phone_id(a)); return 1; }
+    }
+    unlink(WLCP_BTHOOK_LOCALADDR);                        /* a fresh file, 0600, never through a planted entry (as bt-last-phone) */
+    fd = open(WLCP_BTHOOK_LOCALADDR, O_WRONLY | O_CREAT | O_EXCL | WLCP_O_NOFOLLOW, 0600);
+    ok = fd >= 0 && write(fd, t, sizeof t) == (ssize_t)sizeof t;
+    if (fd >= 0) close(fd);
+    if (!ok) unlink(WLCP_BTHOOK_LOCALADDR);
+    blog("local address: unit #%04x, %s", phone_id(a), ok ? "stored for the WL identity" : "could not be written");
+    return ok;
+}
+
 /* the phone that opened our server channel becomes the last iAP2 phone */
 static void cl_learn(void)
 {
@@ -2365,6 +2402,9 @@ static int do_register(void)
 #endif
 static void reg_main(void)
 {
+#ifdef WLCP_BTHOOK_BRIDGE
+    int la_ok = 0;
+#endif
     sigset_t all;
     struct sched_param sp;
     int pol;
@@ -2411,7 +2451,13 @@ static void reg_main(void)
     if (bt_identity(1) != 0) return;
     if (bt_text_check() != 0) return;
     if (g_rmode == M_ARM) { blog("level 2a done: interposers, trigger, identity and text hash ok; no btstack function was called"); return; }
+#ifdef WLCP_BTHOOK_BRIDGE
+    la_ok = local_addr_store();                       /* the text hash matched: the data offset is this build's (not at level 2a: log only) */
+#endif
     if (do_register() != 0) return;
+#ifdef WLCP_BTHOOK_BRIDGE
+    if (!la_ok) (void)local_addr_store();             /* not set before the registration: one more try (review L2) */
+#endif
     if (g_rmode == M_REGISTER) { blog("level 2b done: registered; no daemon traffic at this level"); return; }
     bridge_loop();
 }

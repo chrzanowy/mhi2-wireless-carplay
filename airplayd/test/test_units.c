@@ -88,6 +88,17 @@ static void conf_tests(void)
     CHECK(ap_conf_set(&c, "alt_audio_min_ms", "0", err, sizeof err) == 0 && c.alt_audio_min_ms == 0, "alt_audio_min_ms 0 = off");
     CHECK(ap_conf_set(&c, "alt_audio_min_ms", "500", err, sizeof err) == 0 && c.alt_audio_min_ms == 500, "alt_audio_min_ms 500 ok");
     CHECK(ap_conf_set(&c, "alt_audio_min_ms", "501", err, sizeof err) != 0, "alt_audio_min_ms 501 refused");
+    /* car visit 2026-12-11: call_audio_min_ms, default 100, range 0..500, tunable */
+    CHECK(c.call_audio_min_ms == 100, "call_audio_min_ms default 100 (%u)", c.call_audio_min_ms);
+    CHECK(ap_conf_set(&c, "call_audio_min_ms", "0", err, sizeof err) == 0 && c.call_audio_min_ms == 0, "call_audio_min_ms 0 = off");
+    CHECK(ap_conf_set(&c, "call_audio_min_ms", "501", err, sizeof err) != 0, "call_audio_min_ms 501 refused");
+    {
+        const char *const *tk = ap_conf_tune_keys();
+        int found = 0;
+        for (; *tk; tk++)
+            found |= !strcmp(*tk, "call_audio_min_ms");
+        CHECK(found, "call_audio_min_ms is tunable without a card");
+    }
     put_file("d.conf", "night_mode = maybe\n");
     path(p, "d.conf");
     CHECK(ap_conf_load(&c, p, err, sizeof err) == -1, "bad boolean");
@@ -300,7 +311,12 @@ static void guard_tests(void)
     CHECK(guard_window(&g, 0x0a000005u, &why) == 0, "fresh handover, the phone's address: allowed");
     CHECK(guard_window(&g, 0x0a000006u, &why) == -1, "another hotspot client: refused (%s)", why ? why : "-");
     guard_consume(&g);
-    CHECK(guard_window(&g, 0x0a000005u, &why) == -1, "the handover is used up by one pairing (%s)", why ? why : "-");
+    CHECK(guard_window(&g, 0x0a000005u, &why) == 0, "the same phone pairs again on the same handover (a failed session): allowed");
+    CHECK(guard_window(&g, 0x0a000006u, &why) == -1, "after a pairing, another hotspot client: still refused");
+    guard_consume(&g);
+    CHECK(guard_window(&g, 0x0a000005u, &why) == 0, "third pairing on the same handover: allowed");
+    guard_consume(&g);
+    CHECK(guard_window(&g, 0x0a000005u, &why) == -1, "the handover is used up by three pairings (%s)", why ? why : "-");
     g_fake_ms += 10000;
     snprintf(rec, sizeof rec, "v=1\nt=%llu\nwifi_ts_ms=%llu\nmac=021122334455\n", (unsigned long long)g_fake_ms,
              (unsigned long long)(g_fake_ms - 1000));
@@ -351,7 +367,7 @@ static void guard_tests(void)
         put_file("bt-phone", rec);
         CHECK(guard_window(&g, 0x0a000005u, &why) == -1, "121 s after the handover, link still up and refreshed: refused (%s)",
               why ? why : "-");
-        /* a new handover (new 0x5703 reply) opens a new window, used up once */
+        /* a new handover (new 0x5703 reply) opens a new window, counted on its own */
         snprintf(rec, sizeof rec, "v=1 bt=AA:BB:CC:DD:EE:FF id=usb1 ts_ms=%llu wifi_ts_ms=%llu mac=02:11:22:33:44:55\n",
                  (unsigned long long)g_fake_ms, (unsigned long long)g_fake_ms);
         put_file("bt-phone", rec);
@@ -365,6 +381,9 @@ static void guard_tests(void)
         snprintf(rec, sizeof rec, "v=1 bt=AA:BB:CC:DD:EE:FF id=usb1 ts_ms=%llu wifi_ts_ms=%llu mac=02:11:22:33:44:55\n",
                  (unsigned long long)g_fake_ms, (unsigned long long)(g_fake_ms - 5000));
         put_file("bt-phone", rec);
+        CHECK(guard_window(&g, 0x0a000005u, &why) == 0, "refreshed record of the same handover, second pairing: allowed");
+        guard_consume(&g);
+        guard_consume(&g);
         CHECK(guard_window(&g, 0x0a000005u, &why) == -1, "refreshed record of the same handover: used up (%s)", why ? why : "-");
     }
 }
@@ -376,10 +395,6 @@ static void presence_tests(void)
     char d[300], f[300], st[300], buf[256], addr[40];
     FILE *fp;
     size_t n;
-    int fd, one = 1;
-    struct sockaddr_in sa;
-    socklen_t sl = sizeof sa;
-    uint16_t port;
     ap_conf_defaults(&c);
     path(d, "wired");
     mkdir(d, 0700);
@@ -405,42 +420,22 @@ static void presence_tests(void)
         static ap_conf tc;
         struct timespec ts = {0, 50000000L};
         uint64_t age = 0;
-        int k = PRESENCE_WAIT, i, lfd;
-        uint16_t lport = 0;
+        int k = PRESENCE_WAIT, i;
         tc = c;
-        /* our own receiver's stand-in on 127.0.0.1 (the thread's port check runs once no wired iPhone is seen) */
-        lfd = net_tcp_listen("127.0.0.1", 0, 1, &lport);
-        CHECK(lfd >= 0 && lport, "a listener for the thread's port check");
-        CHECK(presence_start(&tc, lport, 1) == 0, "cable check thread started");
-        for (i = 0; i < 60 && (k = presence_get("", ap_now_ns(), &age)) == PRESENCE_WAIT; i++)
+        CHECK(presence_start(&tc) == 0, "cable check thread started");
+        for (i = 0; i < 60 && (k = presence_get(ap_now_ns(), &age)) == PRESENCE_WAIT; i++)
             nanosleep(&ts, NULL);
         CHECK(k == PRESENCE_DEV && age < (uint64_t)PRESENCE_STALE_MS * 1000000ull, "thread: device node seen, fresh result");
         unlink(tc.wired_ipod_dev);
-        for (i = 0; i < 60 && (k = presence_get("", ap_now_ns(), &age)) == PRESENCE_DEV; i++)
+        for (i = 0; i < 60 && (k = presence_get(ap_now_ns(), &age)) == PRESENCE_DEV; i++)
             nanosleep(&ts, NULL);
         CHECK(k == PRESENCE_FS, "thread: node gone, /fs entry seen in a later round");
-        CHECK(presence_get("", ap_now_ns() + (uint64_t)(PRESENCE_STALE_MS + 1000) * 1000000ull, &age) == PRESENCE_STALE,
+        CHECK(presence_get(ap_now_ns() + (uint64_t)(PRESENCE_STALE_MS + 1000) * 1000000ull, &age) == PRESENCE_STALE,
               "thread: a result older than PRESENCE_STALE_MS is stale (state kept)");
-        /* visit 5 (car 2026-11-29): with no wired iPhone the port check finds the listener while it is not ours (skip ""); once
-           the receiver says it is ours (skip 127.0.0.1) the old result is never handed out and a new probe follows at once */
         { char dd[300]; path(dd, "wired/fs/ipod-0"); rmdir(dd); path(dd, "wired/pps/dev2"); unlink(dd); }
-        for (i = 0; i < 80 && (k = presence_get("", ap_now_ns(), &age)) != PRESENCE_PORT; i++)
+        for (i = 0; i < 60 && (k = presence_get(ap_now_ns(), &age)) != PRESENCE_NONE; i++)
             nanosleep(&ts, NULL);
-        CHECK(k == PRESENCE_PORT, "thread: no wired iPhone, a listener that is not ours: another receiver");
-        {
-            int saw_port = 0, none = 0;
-            for (i = 0; i < 40 && !none; i++) {
-                k = presence_get("127.0.0.1", ap_now_ns(), &age);
-                if (k == PRESENCE_PORT)
-                    saw_port = 1;
-                none = k == PRESENCE_NONE;
-                if (!none)
-                    nanosleep(&ts, NULL);
-            }
-            CHECK(!saw_port, "thread: a port result probed with the old skip is never handed out for our own listener");
-            CHECK(none && i < 20, "thread: the new skip is probed at once (well before PRESENCE_PROBE_MS)");
-        }
-        close(lfd);
+        CHECK(k == PRESENCE_NONE, "thread: no wired iPhone left, none");
         { char dd[300]; path(dd, "wired/fs/ipod-0"); mkdir(dd, 0700); }
         put_file("wired/pps/dev2", "[n]vendor_id::0x05ac\nproduct_id::0x12a8\n");
         put_file("wired/ipod0", "");
@@ -460,39 +455,6 @@ static void presence_tests(void)
     }
     c.wired_ipod_dev[0] = c.wired_fs_dir[0] = c.wired_pps_dir[0] = 0;
     CHECK(presence_wired(&c) == PRESENCE_NONE, "empty paths: checks off");
-    /* another receiver on the port */
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_ANY);
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(fd, 8) == 0 &&
-              getsockname(fd, (struct sockaddr *)&sa, &sl) == 0, "a wildcard listener (the factory receiver's stand-in)");
-    port = ntohs(sa.sin_port);
-    CHECK(presence_port_busy(port, "") == 1, "wildcard listener on the port: busy (answers on loopback)");
-    CHECK(presence_port_busy(port, "10.255.255.1") == 1, "wildcard listener: busy whatever our own address is");
-    {   /* reviews A-R1/B-R5: the probe never binds the port, so another process can bind it exclusively during the probes */
-        struct sockaddr_in sb;
-        int k, bound = 1;
-        close(fd);
-        memset(&sb, 0, sizeof sb);
-        sb.sin_family = AF_INET;
-        sb.sin_port = htons((uint16_t)port);
-        sb.sin_addr.s_addr = htonl(INADDR_ANY);
-        CHECK(presence_port_busy(port, "") == 0, "listener gone: free");
-        for (k = 0; k < 50; k++) { /* without SO_REUSEADDR, between probes: never EADDRINUSE because of us */
-            int t = socket(AF_INET, SOCK_STREAM, 0);
-            presence_port_busy(port, "");
-            if (bind(t, (struct sockaddr *)&sb, sizeof sb) != 0)
-                bound = 0;
-            close(t);
-        }
-        CHECK(bound, "a factory-style bind without SO_REUSEADDR always succeeds next to the probe");
-    }
-    fd = net_tcp_listen("127.0.0.1", 0, 1, &port);
-    CHECK(fd >= 0 && presence_port_busy(port, "127.0.0.1") == 0, "our own listener (skipped address) is not the factory");
-    CHECK(presence_port_busy(port, "") == 1, "a listener on a local address counts when it is not ours");
-    close(fd);
     CHECK(net_tcp_listen("0.0.0.0", 0, 1, NULL) < 0 && net_tcp_listen("", 0, 1, NULL) < 0 && net_udp_bind("0.0.0.0", 0, NULL) < 0,
           "the wildcard address is never bound");
     CHECK(presence_if_addr("no-such-if0", addr) == -1, "unknown interface: no address");
@@ -630,6 +592,36 @@ static void info_tests(void)
               "oemIcons[0]: a PNG of 120 x 120 (%zu B)", dl);
     }
     c.oem_icon_label[0] = 0;
+    /* the car's day/night (ctl "night", also without a session) overrides the config's night_mode in /info */
+    {
+        int nm = -1;
+        uint64_t um = 9, mm = 9;
+        c.night_mode = 0;
+        c.alt.enable = 1;
+        CHECK(info_car_night() == -1, "no car day/night yet after a start");
+        info_set_car_night(1);
+        n = info_build(&c, "x", pk, out, sizeof out);
+        CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK, "night variant parses");
+        r = bp_root(&d);
+        arr = bp_dict_get(&d, r, "displays");
+        CHECK(bp_bool(&d, bp_dict_get(&d, r, "nightMode"), &nm) == 0 && nm == 1 &&
+                  bp_get_uint(&d, bp_array_at(&d, arr, 0), "uiAppearanceMode", &um) == 0 && um == 1 &&
+                  bp_get_uint(&d, bp_array_at(&d, arr, 1), "mapAppearanceMode", &mm) == 0 && mm == 1,
+              "car night 1: nightMode true, main UI and alt map dark (config says day)");
+        info_set_car_night(0);
+        c.night_mode = 1;
+        n = info_build(&c, "x", pk, out, sizeof out);
+        CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK, "day variant parses");
+        r = bp_root(&d);
+        CHECK(bp_bool(&d, bp_dict_get(&d, r, "nightMode"), &nm) == 0 && nm == 0 &&
+                  bp_get_uint(&d, bp_array_at(&d, bp_dict_get(&d, r, "displays"), 0), "uiAppearanceMode", &um) == 0 && um == 0,
+              "car night 0 wins over config night_mode yes");
+        info_set_car_night(-1);
+        n = info_build(&c, "x", pk, out, sizeof out);
+        CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK && bp_bool(&d, bp_dict_get(&d, bp_root(&d), "nightMode"), &nm) == 0 && nm == 1,
+              "unknown again: the config's night_mode");
+        c.night_mode = 0;
+    }
 }
 
 /* ---- in-process phone for the event channel ---- */

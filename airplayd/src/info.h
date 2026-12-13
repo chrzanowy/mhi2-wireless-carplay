@@ -18,6 +18,11 @@
 /* Serialized bplist into out; returns the length or a negative bplist error. pi: pairing identifier string; pk: 32-byte
    Ed25519 public key, added as "pk" (data) only when c->info_pk. */
 long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t *out, size_t cap);
+
+/* The car's day/night as the HMI last said it (command "night 0|1", also without a session): /info's nightMode and the
+   displays' appearance modes use it; -1 (none yet, after a start) = the config's night_mode. */
+void info_set_car_night(int night);
+int info_car_night(void);
 /* HID report descriptors (also used by tests to decode reports). Touch: two contacts, logical maximum = the display pixels. */
 size_t info_touch_descriptor(unsigned x_max, unsigned y_max, uint8_t *out, size_t cap);
 extern const uint8_t INFO_KNOB_DESCRIPTOR[70];

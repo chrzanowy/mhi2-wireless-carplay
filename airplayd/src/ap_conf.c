@@ -39,10 +39,7 @@ static const key_def KEYS[] = {
     {"wired_ipod_dev", S(wired_ipod_dev)},
     {"wired_fs_dir", S(wired_fs_dir)},
     {"wired_pps_dir", S(wired_pps_dir)},
-    {"wired_probe", B(wired_probe)},
-    {"wired_probe_off_path", S(wired_probe_off_path)},
     {"wired_quiet_s", U(wired_quiet_s, 1, 3600)},
-    {"wired_port_quiet_ms", U(wired_port_quiet_ms, 0, 60000)},
     {"receiver_state_path", S(receiver_state_path)},
     {"heartbeat_path", S(heartbeat_path)},
     {"phone_gone_path", S(phone_gone_path)},
@@ -93,6 +90,7 @@ static const key_def KEYS[] = {
     {"audio_latency_ms", U(audio_latency_ms, 0, 1000)},
     {"audio_jitter_ms", U(audio_jitter_ms, 0, 5000)},
     {"alt_audio_min_ms", U(alt_audio_min_ms, 0, 500)},
+    {"call_audio_min_ms", U(call_audio_min_ms, 0, 500)},
     {"music_servo_max_ppm", U(music_servo_max_ppm, 0, 10000)},
     {"pi_file", S(pi_file)},
     {"pk_file", S(pk_file)},
@@ -235,10 +233,7 @@ void ap_conf_defaults(ap_conf *c)
     strcpy(c->wired_ipod_dev, "/dev/ipod0");
     strcpy(c->wired_fs_dir, "/fs");
     strcpy(c->wired_pps_dir, "/ramdisk/pps/device");
-    c->wired_probe = 1;
-    strcpy(c->wired_probe_off_path, "/mnt/persist/wlcp/WIRED_PROBE_OFF");
     c->wired_quiet_s = 6;       /* as wlcpd's start_wired_quiet_ms (V5-7: was 10) */
-    c->wired_port_quiet_ms = 1500;
     strcpy(c->receiver_state_path, "/ramdisk/wlcp/receiver-state");
     strcpy(c->heartbeat_path, "/ramdisk/wlcp/airplayd.hb");
     strcpy(c->phone_gone_path, "/ramdisk/wlcp/phone-gone");
@@ -366,6 +361,7 @@ void ap_conf_defaults(ap_conf *c)
     c->audio_opus_rtp_clock = 48000;
     c->music_servo_max_ppm = 3000; /* visit 6 live drive (2026-12-04): rate servo of stream 102 */
     c->alt_audio_min_ms = 150; /* visit 6 live drive (2026-12-04): the phone's 80 ms gave 6-33 underruns per voice prompt */
+    c->call_audio_min_ms = 100; /* car visit 2026-12-11: a call shrank 80 -> 40 ms and then lost 5-10 packets per 10 s (1.3 %) */
     strcpy(c->nvaudio_lib, "/mnt/app/armle/usr/lib/libnvaudio.so");
     strcpy(c->nvaudio_media, "MPL5");
     strcpy(c->nvaudio_alert, "ANN3");
@@ -522,9 +518,9 @@ int ap_conf_load(ap_conf *c, const char *path, char *err, size_t errlen)
 
 static const char *const TUNE_KEYS[] = {"prio_main",      "prio_video_thread", "prio_cluster",    "prio_audio",
                                          "prio_audio_writer", "prio_audio_reader", "audio_latency_ms", "audio_jitter_ms",
-                                         "alt_audio_min_ms", "music_servo_max_ppm",
+                                         "alt_audio_min_ms", "call_audio_min_ms", "music_servo_max_ppm",
                                          "keyframe_min_ms", "alt_keyframe_frames", "queue_max_age_ms",
-                                         "main_keyframe_frames", "main_fps", "alt_fps", "cluster_owner_idle_ms", "wired_probe", NULL};
+                                         "main_keyframe_frames", "main_fps", "alt_fps", "cluster_owner_idle_ms", NULL};
 
 const char *const *ap_conf_tune_keys(void) { return TUNE_KEYS; }
 
@@ -787,13 +783,13 @@ int ap_conf_validate(const ap_conf *c, char *err, size_t errlen)
                             c->hmi_session_path, c->hmi_request_path, c->hmi_hint_path, c->wired_ipod_dev, c->wired_fs_dir,
                             c->wired_pps_dir, c->receiver_state_path, c->bt_phone_path, c->heartbeat_path, c->phone_gone_path,
                             c->bt_release_path, c->bt_reopen_path, c->peer_seen_path, c->policy_path, c->phones_path,
-                            c->forget_pending_path, c->err_path, c->tune_path, c->stats_log_path, c->wired_probe_off_path};
+                            c->forget_pending_path, c->err_path, c->tune_path, c->stats_log_path};
         const char *on[] = {"video_file", "video_kd_lib", "video_nvss_lib", "video_dmdt_path", "cluster_src_dir",
                             "cluster_ring_path", "cluster_idr_path", "audio_wav_dir", "nvaudio_lib", "mic_wav",
                             "hmi_session_path", "hmi_request_path", "hmi_hint_path", "wired_ipod_dev", "wired_fs_dir",
                             "wired_pps_dir", "receiver_state_path", "bt_phone_path", "heartbeat_path", "phone_gone_path",
                             "bt_release_path", "bt_reopen_path", "peer_seen_path", "policy_path", "phones_path",
-                            "forget_pending_path", "err_path", "tune_path", "stats_log_path", "wired_probe_off_path"};
+                            "forget_pending_path", "err_path", "tune_path", "stats_log_path"};
         for (i = 0; i < sizeof op / sizeof op[0]; i++)
             if (op[i][0] && !path_ok(op[i])) {
                 seterr(err, errlen, "%s: absolute path without . or .. expected", on[i]);

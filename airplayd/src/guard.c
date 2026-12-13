@@ -273,8 +273,8 @@ int guard_window(ap_guard *g, uint32_t ip, const char **why)
         *why = "outside the pairing window of the Bluetooth handover";
         return -1;
     }
-    if (g->used && g->used_t == r.wifi_t) {
-        *why = "this Bluetooth handover was already used by a pairing";
+    if (g->used >= GUARD_PAIR_PER_HANDOVER && g->used_t == r.wifi_t) {
+        *why = "this Bluetooth handover was already used by three pairings";
         return -1;
     }
     if (r.have_ip) {
@@ -331,7 +331,7 @@ int guard_phone_bt(ap_guard *g, uint32_t ip, char bt[18])
 void guard_consume(ap_guard *g)
 {
     if (g->path[0]) {
-        g->used = 1;
+        g->used = g->used && g->used_t == g->pending_t ? g->used + 1 : 1;
         g->used_t = g->pending_t;
     }
 }

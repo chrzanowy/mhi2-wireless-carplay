@@ -23,8 +23,8 @@
 #stats_log_kb = 16
 #stats_log_interval_s = 10
 # tuning without a card: read at start after this file (not by airplayd -n); only prio_main, prio_video_thread, prio_cluster,
-# prio_audio, prio_audio_writer, prio_audio_reader (at most 30 there), audio_latency_ms, audio_jitter_ms, alt_audio_min_ms, music_servo_max_ppm, keyframe_min_ms,
-# alt_keyframe_frames, queue_max_age_ms, main_keyframe_frames, main_fps, alt_fps, cluster_owner_idle_ms and wired_probe are taken (other keys: one log line, ignored; each applied key=value is logged); only a regular file is read
+# prio_audio, prio_audio_writer, prio_audio_reader (at most 30 there), audio_latency_ms, audio_jitter_ms, alt_audio_min_ms, call_audio_min_ms, music_servo_max_ppm, keyframe_min_ms,
+# alt_keyframe_frames, queue_max_age_ms, main_keyframe_frames, main_fps, alt_fps and cluster_owner_idle_ms are taken (other keys: one log line, ignored; each applied key=value is logged); only a regular file is read
 # (opened without blocking); a damaged file (bad value, a priority above 30, line without '=', more than 4 KB, not a regular
 # file) is ignored as a whole. "" = off.
 #tune_path = /mnt/persist/wlcp/airplayd-tune.conf
@@ -34,22 +34,14 @@
 # address is for host tests; 0.0.0.0 is refused.
 #listen_addr =
 #listen_if = uap0
-# The cable wins: while a wired iPhone is present (the same checks as wlcpd's start_block_wired; "" turns one off) or, with
-# wired_probe, another process (the factory receiver) listens on listen_port, airplayd closes every session and listener and
-# comes back wired_quiet_s after the cable is gone (at least 2 x MSL after a yield, see IPC.md). The state goes to
+# The cable wins: while a wired iPhone is present (the same checks as wlcpd's start_block_wired; "" turns one off), airplayd
+# closes every session and listener and comes back wired_quiet_s after the cable is gone (at least 2 x MSL after a yield, see IPC.md). The state goes to
 # receiver_state_path, which wlcp-bonjour reads to withdraw its advertisement ("" = not written).
 #wired_ipod_dev = /dev/ipod0
 #wired_fs_dir = /fs
 #wired_pps_dir = /ramdisk/pps/device
-#wired_probe = yes
-# The probe is a loopback connect + close to listen_port. Visit 6 (2026-12-04): the factory dio_manager faulted 0.5 s after such a
-# connect during its own tear-down (11 s black screen). wired_probe is also a tuning-overlay key; this file at start turns it off
-# (GEM "WL switch wired-probe"); "" = no switch file
-#wired_probe_off_path = /mnt/persist/wlcp/WIRED_PROBE_OFF
+# counted from the first check that saw no wired iPhone
 #wired_quiet_s = 6
-# counted from the last check that saw a wired iPhone; when the factory receiver still held the port after that, also this long
-# after it let the port go
-#wired_port_quiet_ms = 1500
 #receiver_state_path = /ramdisk/wlcp/receiver-state
 # Heartbeat for the supervisor (unit/wlcp-guard.sh): a counter rewritten every 2 s from the main loop; the guard restarts airplayd
 # (SIGTERM, then SIGKILL; counted towards its crash latch) when the counter has not moved for 15 s. "" = off.
@@ -157,7 +149,7 @@
 #mfi_device = /dev/i2c8
 #mfi_addr = 0x11
 # Pairing guard (reviews A-W4, B-W3, B-R2; IPC.md "Bluetooth phone record"): pair-setup is accepted only within pair_window_s
-# after wlcpd's Wi-Fi reply on the Bluetooth link (wifi_ts_ms, once per handover), from the phone's hotspot MAC when wlcpd named
+# after wlcpd's Wi-Fi reply on the Bluetooth link (wifi_ts_ms, at most three pairings per handover), from the phone's hotspot MAC when wlcpd named
 # it; "" = no binding (host tests only, needs test_hooks). Pair-setup and pair-verify are rate limited per address, with only a
 # high ceiling in total (guard.h).
 #bt_phone_path = /ramdisk/wlcp/bt-phone
@@ -318,6 +310,9 @@ device_id = 00:11:22:33:44:55
 # phone asks for (80 gave 6-33 underruns per prompt in the visit 6 drive); range 0..500, 0 = the phone's latency as before.
 # audio_jitter_ms, when set, takes precedence.
 #alt_audio_min_ms = 150
+# stream 100 with audioType telephony (calls; adaptive jitter buffer): start target and adaptive floor at least this many ms (the
+# phone asks 80 and the buffer shrank to 40 ms, losing 1.3 % of the packets in the car, 2026-12-11); range 0..500, 0 = as before.
+#call_audio_min_ms = 100
 # stream 102 (music; fixed 1000 ms jitter buffer): rate servo. The play-out clock and the PCM length follow the phone's rate within
 # +-this many ppm so the buffer holds its target instead of draining (the phone sent 0.18 % slow in the visit 6 drive, then refilled
 # in a burst the listener heard); a timestamp jump of under a second is played through without a gap. 0..10000, 0 = off

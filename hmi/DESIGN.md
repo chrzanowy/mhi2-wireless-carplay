@@ -107,11 +107,25 @@ is removed, the states end before the list is published.
 
 ### Virtual device
 
-`Device(0x574C = 22348, <name>, 2 WLAN, <phone BT address "AA:BB:CC:DD:EE:FF">, 4 CARPLAYVERIFIED)`. Why 0x574C ("WL"):
+`Device(0x574C = 22348, <name>, 2 WLAN, "02:57:4C:43:50:01", 4 CARPLAYVERIFIED)`. The address is fixed since 2026-12-12
+(`WlRuntime.CONSENT_ADDRESS`, locally administered, "WLCP"): it used to be the phone's address from the session file
+(the AirPlay SETUP `deviceID`, else `macAddress`), which need not stay the same between sessions. Why 0x574C ("WL"):
 the factory uses -1 as its invalid id, so we do not use it; 0 is avoided; 22339 and 200 are taken by the two other
 known wireless implementations, so both can stay installed without a clash; the value fits 16 bits; native SI ids are
 small counters (assumption). If a native list or state ever uses 22348, `wl` switches itself off until the next start.
 The device goes after the native entries. It is not added while a native entry has the same address.
+
+**Consent ("new device" popup).** The factory `SmartPhoneIntegrationPersistence` keeps 10 slots (placeholder address
+`"empty"`), newest first, and persists only address, connection method, last method and blacklisted (namespace 5028,
+key 200, version 6; a load failure clears it). `DSIHandler.handleDsiApiupdateDiscoveredDevices` takes the first entry
+whose address (exact string) is among the discovered devices: last method 4, not blacklisted -> connect without a
+popup; no entry -> `connectionHandlingNewDevice` -> the popup (car 2026-12-11: after every restart). Before our
+device is listed in a session, `SiPort.ensureKnown` makes sure the fixed address is there: added at the front when
+missing; repaired in place (not blacklisted, last method 4) when needed; else nothing is written. One entry thus covers
+every phone, and the old per-phone entries roll out. Switch `SI_SEED_OFF` (next to the kill switch) turns it off.
+hmi.log: `consent list: added with last method 4 (N other entries)` / `already listed with last method 4` /
+`repaired (...)` / `failed: ...`. The settings app shows the list (Paired phones -> CarPlay consent list (car)),
+our entry as "Wireless CarPlay (all phones)".
 
 ### Intercepted calls (everything else passes unchanged)
 
@@ -209,7 +223,7 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
 
 | DSICarplay call | Command |
 |---|---|
-| `startService(cfg)` | `hmi start <xResolution> <yResolution>`; from then on the modes go to the HMI |
+| `startService(cfg)` | `hmi start <xResolution> <yResolution>`, then `night 1\|0` from `cfg.startInNightMode` (the car's day/night at the start; the factory's `ASLHandler.handleDayNightMode` calls `requestNightMode` only on a change while connected); from then on the modes go to the HMI |
 | `postButtonEvent(b, s)` | `s` 0 pressed / 1 released. SELECT `knob down`/`knob up`; VOICE `siri down`/`siri up`; LEFT/RIGHT/UP/DOWN (pressed) `knob nudge ±1 0`/`0 ±1`; on release: HOME `button home`, BACK `button back`, SKIP/SEEK_FORWARD `button next`, SKIP/SEEK_BACKWARD `button prev`, ACCEPT_CALL `button hook`, END_CALL `button drop`, FLASH_CALL `button flash`, PLAY_PAUSE / PLAY / PAUSE `button playpause`/`play`/`pause`; PRIMARY, SECONDARY: logged |
 | `postTouchEvent(src, st, ev[])` | factory caller `ASLHandler.handleHmiSimpleTouchEvent`: `(1, 1 pressed / 0 released, {TouchEvent(x, y)})`, 2 = two fingers. `touch down X Y`, a press while down `touch move X Y`, `touch up X Y` (first finger) |
 | `postRotaryEvent(n)` | `knob rotate n` (clamped ±127, 0 dropped); the factory sends ±1 |
@@ -428,6 +442,70 @@ private research notes (2026-11-29); supervisor review with fixes R1-R3, F4-F10:
   concurrently with the poll thread), `HMI_DISABLED`, install / resolve / uninstall faults, throwing reads. `TestWl`: `FactoryBt`
   reads the map of target 5259's own class by reflection and touches `ASLPhoneData` only after a device was listed.
 
+## Bluetooth reconnect (backlog 6 and 7): trace and priorised device
+
+The factory reconnect policy is native (btstack). The stock Java HMI:
+- never subscribes the reconnect indicator (attribute 10) or the priorised device (17); it subscribes only 12, 6 and 14;
+- handles `deviceDisonnectionInfo` in no state;
+- never calls `requestSetPriorizedDeviceReconnect`.
+
+Research: javap on the MU1161 lsd.jar (private notes). Classes: `BtReconnect`,
+`BtReconnectPort`, `FactoryBtReconnect`.
+
+**A. Trace** (switch `BT_TRACE_OFF`, file only):
+- One listener interceptor on `DSIBluetoothListener` instance 0. Several interceptors per interface are fine: the skeleton
+  keeps a copy-on-write array. It observes six methods and changes nothing:
+  - `deviceDisonnectionInfo(address, name, reason)`: 0 other, 1 link loss, 2 by the phone (airplane mode is expected here);
+  - `updateReconnectIndicator(ReconnectInfo, validity)`: indicator, device names, service types;
+  - `updatePriorizedDeviceReconnect(on, address, validity)`;
+  - `responseSetPriorizedDeviceReconnect(result)`;
+  - `responseConnectService(address, name, service, role, result)`;
+  - `responseDisconnectService(address, service, result)`.
+- 30 s after the phone module's target 5259 was first seen, wl calls `dsiBluetooth.setNotification({10, 17},
+  dsiBluetoothListener)` with the phone module's own objects (protected fields of `HsmPhoneBluetoothServiceConnect`).
+  - The listener is the module's `HsmMethodAdapter`. When no state has the method, the adapter walks up the states and calls
+    nothing, which is the path every `deviceDisonnectionInfo` already takes today.
+  - If it returns false, the module is not up and it is retried after 5 s. A failure is logged once and not retried; the
+    trace goes on without the two attributes.
+- Log: `hmi.log`, ` | btrc `, at most 200 events a start.
+  - Addresses are masked (`AA:BB:..:..:..:FF`).
+  - The phone of the last wireless session is marked `[session phone]` in either byte order.
+  - A full queue (16) counts lost events.
+
+**B. Priorised device** (switch `BT_PRIO_OFF`, GEM "WL switch bt-prio"; default on):
+- 5 s after a session went live (as HFP drop), wl takes the session phone (`bt=`) and looks for it among the trusted
+  devices in both byte orders. Only exactly one match counts.
+- It then calls `requestSetPriorizedDeviceReconnect(true, <that address exactly as the phone module keeps it>)`.
+- Limits:
+  - once per address a start, at most 3 requests a start;
+  - nothing when attribute 17 already names that phone (either byte order). With the trace on, naming waits for the first
+    attribute 17 or 10 s after the subscription. Only updates with validity 1 (`ATTRVALIDFLAG_VALID`) are believed, and
+    the value is forgotten at detach;
+  - an exception from the request is counted. After 3, part B is off for the start and the trace goes on.
+- With the switch present:
+  - nothing is named;
+  - when attribute 17 reports a named device, it is cleared once (`false`, that address);
+  - without attribute 17 (trace off), nothing can be cleared;
+  - whatever the attribute names is cleared, not only what wl named in this start: the stock HMI never names a device, so
+    a named device comes from wl (an earlier start) or from btstack itself; the switch means "no priorised device".
+- Expected effect, to be confirmed in the car:
+  - at the next ignition, btstack reconnects that phone first (item 7);
+  - possibly it keeps trying to reach it after the phone turned airplane mode off (item 6).
+- Whether btstack on MU1161 implements it at all shows in `set priorised answer: result=N` and in the attribute.
+
+Any Throwable switches only this part off for the start: the interceptor is removed. wl off (the kill switch or a fault)
+switches it off too. Phases 1 and 2, HFP drop and the delete watch are independent of it.
+
+Not done (item 6, active reconnect): `requestConnectService` from wl. In the idle state, a failed answer the module did not
+ask for is handled like its own failed connect: `setBTBondingError` plus HMI event 133. That is likely the "connection
+failed" popup. It is decided only after the trace from the car.
+
+Car checks:
+1. Airplane mode on for 1 min, then off. Read the `disconnect info` reason, the `reconnect indicator` lines and whether any
+   `connect answer` shows up.
+2. A cold start with another phone in range: is the session phone the first to connect?
+3. The `set priorised answer` result and the `priorised device` attribute after a session.
+
 ## OEM icon (visit 5): the phone's requestUI to the car's UI
 
 airplayd announces the OEM icon in `/info` (`oemIconVisible`, `oemIconLabel`, `oemIcons`). A tap on it makes the phone send
@@ -467,7 +545,8 @@ from our private notes; none of its code is used.
    `getNotificationListener` is not null when we publish.
 4. Does the HMI call `connectDevice` by itself for a known device (persistence of 22348 in the last-connected list),
    and how does it react to `FAILED_TIMEOUT` and to `ENDED` (no auto-reconnect loop)?
-5. Which address format makes the HMI and the phone module treat the entry as the same phone (BT MAC as given now).
+5. Since 2026-12-12 the address is fixed (see "Virtual device"): no "new device" popup after a restart, one entry
+   "Wireless CarPlay (all phones)" on the consent page, and nothing in the factory relies on it being the phone's.
 6. The J9 accepts the version-46 copy of the version-49 SI `HsmTarget` (the same as CP's ui package, which is proven in the car).
 
 Phase 2 (route B):

@@ -10,6 +10,12 @@ final class Texts {
     static final String TITLE_MAIN = "Wireless CarPlay";
     static final String TITLE_STATUS = "Wireless CarPlay status";
     static final String TITLE_PHONES = "Paired phones";
+    static final String TITLE_CONSENT = "CarPlay consent list";
+    static final String ROW_CONSENT = "CarPlay consent list (car)";
+    static final String CONSENT_NA = "Not available yet";
+    static final String CONSENT_OURS = "Wireless CarPlay (all phones)";
+    static final String CONSENT_EMPTY = "The list is empty";
+    static final String MORE_CONSENT = " more";
 
     static final String ROW_STATUS = "Status";
     static final String ROW_WIRELESS = "Wireless CarPlay";

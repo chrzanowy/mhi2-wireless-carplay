@@ -205,18 +205,6 @@ def port_free(port):
         s.close()
 
 
-def local_ipv4():
-    # a local non-loopback IPv4 address (UDP connect sends nothing), or None
-    try:
-        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        u.connect(('10.255.255.255', 9))
-        a = u.getsockname()[0]
-        u.close()
-        return None if a.startswith('127.') or a == '0.0.0.0' else a
-    except OSError:
-        return None
-
-
 # ---- iAP2 inside the session: a stand-in for wlcpd's session-link listener (IPC.md "In-session iAP2 link") ----
 DETECT = bytes.fromhex('ff550200ee10')
 
@@ -636,8 +624,7 @@ try:
     c2.sock.close()
     c3.sock.close()
     st, _, body = raw_request(PORT, hdr_ps % len(M1), M1)
-    check(st == 200 and tlv_error(body) == 6 and wait_log(LOG, 'already used by a pairing'),
-          'a second pair-setup on the same Bluetooth handover: refused')
+    check(st == 200 and tlv_error(body) != 6, 'a second pair-setup on the same Bluetooth handover (a failed session): allowed')
     stranger = rtspclient.connect('127.0.0.1', PORT, 'lo0')
     try:
         airplaypair.pair_verify(stranger, '99999999-2222-4333-8444-555555555555', bytes(32), paired)
@@ -705,20 +692,6 @@ try:
     check(ro.startswith('v=1\nts_ms=') and wait_log(LOG, 'back from the cable: Bluetooth reopen request written'),
           'back from the cable: Bluetooth reopen request for the bridge library written (v=1, ts_ms)')
     os.unlink(BTRO)
-    # another receiver (the factory dio_manager) listening on the control port: yield as well. The probe connects (it never
-    # binds) to 127.0.0.1 and the other local addresses except ours; here ours is 127.0.0.1, so the wildcard stand-in is seen
-    # on another local IPv4 address only (on the unit ours is the uap0 address and loopback is probed)
-    if local_ipv4():
-        fake = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        fake.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        fake.bind(('0.0.0.0', PORT))
-        fake.listen(1)
-        check(wait_for_state('yielded', 4) and wait_log(LOG, 'another receiver listens on the control port'),
-              'a wildcard listener of another process on the control port: yielded')
-        fake.close()
-        check(wait_for_state('listening', 6), 'the other listener gone: listening again')
-    else:
-        print('skipped: no local IPv4 address besides loopback for the other-listener check')
 
     # ---- iAP2 inside the session (IPC.md "In-session iAP2 link"): wlcpd's link carried on the event and control channels ----
     with open(LOG, errors='replace') as f:

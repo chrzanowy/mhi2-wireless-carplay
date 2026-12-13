@@ -54,6 +54,16 @@ public final class TestApp {
         return new String(Files.readAllBytes(new File(d, name).toPath()), StandardCharsets.UTF_8);
     }
 
+    /** pmcp-ui's API 2 interface on the test class path (built against CP's API 2 sources). */
+    static boolean page2() {
+        try {
+            Class.forName("com.pmcp.ui.ext.Page2");
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
+
     public static void main(String[] a) throws Exception {
         tmp = Files.createTempDirectory("wlapp").toFile();
         fixtures(new File(a[0]));
@@ -61,7 +71,9 @@ public final class TestApp {
         statusAndFiles();
         model();
         phonesView();
+        consentView();
         entryFlow();
+        api2Flow();
         failures();
         classLoad(new File(a[1]), new File(a[2]));
         System.out.println("TestApp OK " + checks + " checks");
@@ -192,7 +204,7 @@ public final class TestApp {
             check(st[4].kind == AppModel.TEXT && st[4].label.equals("Licence") && st[4].value.equals("GPL-3.0-or-later. Based on LIVI by Lasse Heitgres (github.com/f-io/LIVI)"), "licence row (LIVI 7(b) notice)");
             check(st[1].value.equals(c[1] == null ? "-" : c[1]), "phone row");
             ui.view = AppModel.VIEW_PHONES;
-            check(texts(AppModel.rows(s, ui, now)).equals(List.of("No phones known yet=")), "phones view empty");
+            check(texts(AppModel.rows(s, ui, now)).equals(List.of("No phones known yet=", "CarPlay consent list (car)=")), "phones view empty");
         }
         ui.view = AppModel.VIEW_MAIN;
         // errors and app reasons
@@ -237,6 +249,44 @@ public final class TestApp {
                 && AppModel.index(SettingsFile.K_HOTSPOT, 1) == 0, "choice index mapping");
     }
 
+    /** Car 2026-12-11: the factory CarPlay consent list, read only (newest first, 6-row limit, method names, blocked). */
+    static void consentView() {
+        AppModel.Ui ui = new AppModel.Ui();
+        ui.view = AppModel.VIEW_CONSENT;
+        AppModel.Snapshot s = snap("waiting", null);
+        check(AppModel.title(AppModel.VIEW_CONSENT).equals("CarPlay consent list"), "consent title");
+        ui.consent = null;
+        check(texts(AppModel.rows(s, ui, 0)).equals(List.of("Not available yet=")), "consent n/a");
+        ui.consent = new ConsentList.Entry[0];
+        check(texts(AppModel.rows(s, ui, 0)).equals(List.of("The list is empty=")), "consent empty");
+        ui.consent = new ConsentList.Entry[] {
+            new ConsentList.Entry("iPhone A", "02:00:00:00:00:7A", 4, false),
+            new ConsentList.Entry(null, "02:00:00:00:00:E3", 4, true),
+            new ConsentList.Entry("", "usb-serial-x9", 8, false),
+            new ConsentList.Entry(null, null, 64, false),
+            new ConsentList.Entry("", "02:57:4C:43:50:01", 4, false)};
+        List<String> t = texts(AppModel.rows(s, ui, 0));
+        check(t.equals(List.of("iPhone A ..:7A=CarPlay", "Phone ..:E3=CarPlay  blocked", "Phone ..:x9=Android Auto",
+                "Phone ..:?=method 64", "Wireless CarPlay (all phones)=CarPlay")), "consent rows " + t);
+        check(ConsentList.free("empty") && ConsentList.free("") && ConsentList.free(null) && !ConsentList.free("02:57:4C:43:50:01"),
+                "free factory slots are not shown");
+        ConsentList.Entry[] ten = new ConsentList.Entry[10];
+        for (int i = 0; i < 10; i++) ten[i] = new ConsentList.Entry(null, "00:00:00:00:00:0" + i, 2, false);
+        ui.consent = ten;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 6 && t.get(0).equals("Phone ..:00=CarPlay (unverified)") && t.get(5).equals("+5 more="), "consent 6-row limit " + t);
+        for (AppModel.RowSpec r : AppModel.rows(s, ui, 0)) check(r.kind == AppModel.TEXT && r.action == AppModel.A_NONE, "consent rows read only");
+        // API 2 (scrolling page, 24 rows): the factory's 10 entries all shown, no "+K more"
+        ui.maxRows = AppModel.MAX_ROWS_2;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 10 && t.get(9).equals("Phone ..:09=CarPlay (unverified)"), "consent api 2: all ten " + t);
+        ConsentList.Entry[] many = new ConsentList.Entry[30];
+        for (int i = 0; i < 30; i++) many[i] = new ConsentList.Entry(null, "00:00:00:00:00:" + (10 + i), 4, false);
+        ui.consent = many;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 24 && t.get(22).equals("Phone ..:32=CarPlay") && t.get(23).equals("+7 more="), "consent api 2: 24-row limit " + t);
+    }
+
     static void phonesView() {
         AppModel.Ui ui = new AppModel.Ui();
         ui.view = AppModel.VIEW_PHONES;
@@ -249,7 +299,8 @@ public final class TestApp {
         s.trusted = new String[] {"02:00:00:00:10:E3", "55:44:33:22:11:00"};
         List<String> t = texts(AppModel.rows(s, ui, 0));
         check(t.equals(List.of("My iPhone=CP yes  BT yes  connected", "Phone ..:BB=CP no  BT no  forget now",
-                "Phone ..:55=CP yes  BT yes  forget 1/3", "Other CarPlay pairings: 1=")), "phones view rows " + t);
+                "Phone ..:55=CP yes  BT yes  forget 1/3", "Other CarPlay pairings: 1=", "CarPlay consent list (car)=")), "phones view rows " + t);
+        check(AppModel.rows(s, ui, 0)[4].kind == AppModel.BUTTON && AppModel.rows(s, ui, 0)[4].action == AppModel.A_CONSENT, "consent button");
         ui.view = AppModel.VIEW_MAIN;
         check(AppModel.rows(s, ui, 0)[5].value.equals("CarPlay 3, Bluetooth 2"), "paired counts");
         // more than 6 rows: 5 and "+K more"
@@ -258,20 +309,37 @@ public final class TestApp {
         s.phones = PhonesFile.parse(b.toString().getBytes());
         ui.view = AppModel.VIEW_PHONES;
         t = texts(AppModel.rows(s, ui, 0));
-        check(t.size() == 6 && t.get(0).startsWith("Phone ..:07=") && t.get(5).equals("+6 more (see GEM status)="),
+        check(t.size() == 6 && t.get(0).startsWith("Phone ..:07=") && t.get(4).equals("+7 more (see GEM status)=") && t.get(5).equals("CarPlay consent list (car)="),
                 "6-row limit " + t);
+        // API 2: all eight phones, then the consent button
+        ui.maxRows = AppModel.MAX_ROWS_2;
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 12 && t.get(0).startsWith("Phone ..:07=") && t.get(7).startsWith("Phone ..:00=") && t.get(10).equals("Other CarPlay pairings: 3=")
+                && t.get(11).equals("CarPlay consent list (car)="), "api 2: all phones " + t);
+        // 16 phones (the phones file's limit), 12 Bluetooth-only, other pairings: 29 rows -> 22 and "+7 more", the button
+        StringBuilder b16 = new StringBuilder("v=1\nn=16\n");
+        for (int i = 0; i < 16; i++) b16.append("p").append(i).append(".bt=00:00:00:00:00:").append(10 + i).append("\n");
+        s.phones = PhonesFile.parse(b16.toString().getBytes());
+        String[] tr = s.trusted;
+        s.trusted = new String[12];
+        for (int i = 0; i < 12; i++) s.trusted[i] = "02:00:00:00:30:" + (10 + i);
+        t = texts(AppModel.rows(s, ui, 0));
+        check(t.size() == 24 && t.get(0).startsWith("Phone ..:25=") && t.get(16).equals("Phone ..:10=CP no  BT yes")
+                && t.get(22).equals("+7 more (see GEM status)=") && t.get(23).equals("CarPlay consent list (car)="), "api 2: 24-row limit " + t);
+        s.trusted = tr;
+        ui.maxRows = AppModel.MAX_ROWS;
         s.phones = new PhonesFile();
         check(texts(AppModel.rows(s, ui, 0)).equals(List.of("Phone ..:E3=CP no  BT yes", "Phone ..:00=CP no  BT yes",
-                "Other CarPlay pairings: 3=")), "pairings without phones entries " + texts(AppModel.rows(s, ui, 0)));
+                "Other CarPlay pairings: 3=", "CarPlay consent list (car)=")), "pairings without phones entries " + texts(AppModel.rows(s, ui, 0)));
         // car 2026-12-04: iPhone known to wlcpd, an Android paired by Bluetooth only: both rows
         s.phones = PhonesFile.parse("v=1\nn=1\np0.bt=02:00:00:00:10:E3\np0.peer=bb\np0.name=My%20iPhone\n".getBytes());
         s.peers = PhonesFile.peers(("bb " + key + "\n").getBytes());
         s.trusted = new String[] {"02:00:00:00:20:56", "02:00:00:00:10:E3"};
         t = texts(AppModel.rows(s, ui, 0));
-        check(t.equals(List.of("My iPhone=CP yes  BT yes  connected", "Phone ..:56=CP no  BT yes")), "bluetooth-only phone row " + t);
+        check(t.equals(List.of("My iPhone=CP yes  BT yes  connected", "Phone ..:56=CP no  BT yes", "CarPlay consent list (car)=")), "bluetooth-only phone row " + t);
         s.trusted = null;
         t = texts(AppModel.rows(s, ui, 0));
-        check(t.equals(List.of("My iPhone=CP yes  BT ?  connected")), "trusted unknown: no extra rows " + t);
+        check(t.equals(List.of("My iPhone=CP yes  BT ?  connected", "CarPlay consent list (car)=")), "trusted unknown: no extra rows " + t);
         s.trusted = new String[] {"02:00:00:00:10:E3", "55:44:33:22:11:00"};
         s.peers = null;
         ui.view = AppModel.VIEW_MAIN;
@@ -287,6 +355,8 @@ public final class TestApp {
         Runnable entryOpen;
         FakePage page;
         boolean noPage;
+        /** Rows a page takes: 6 (API 1) or 24 (API 2). */
+        int rowLimit = Page.MAX_ROWS;
         RuntimeException throwOnAddRow;
         final List<String> log = new ArrayList<>();
 
@@ -385,7 +455,7 @@ public final class TestApp {
         public Row addRow(int kind, String label, String value, Runnable onPress) {
             h.widget();
             if (h.throwOnAddRow != null) throw h.throwOnAddRow;
-            if (rows.size() >= MAX_ROWS) return null;
+            if (rows.size() >= h.rowLimit) return null;
             FakeRow r = new FakeRow(h);
             r.kind = kind;
             r.label = label;
@@ -480,12 +550,46 @@ public final class TestApp {
         check(c.getAsBoolean(), what);
     }
 
+    /** API 2 (pmcp-ui with scrolling pages): a page takes 24 rows; the phones page lists all phones, no "+K more". An API 1
+     *  host with the same app keeps 6 (entryFlow). */
+    static void api2Flow() throws Exception {
+        File[] d = appDirs("api2");
+        put(d[1], "status", "v=1\nwriter=wlcpd\nhb=1\nver=wlcpd x\nstate=waiting\napplied=0\nerr=-\n");
+        StringBuilder b = new StringBuilder("v=1\nn=8\n");
+        for (int i = 0; i < 8; i++) b.append("p").append(i).append(".bt=00:00:00:00:00:0").append(i).append("\n");
+        put(d[0], "phones", b.toString());
+        AppView v1 = new AppView(1);
+        check(v1.apiVersion() == 1, "app view api 1");
+        AppView v = new AppView(2);
+        check(v.apiVersion() == 2, "app view api 2");
+        FakeHost h = new FakeHost();
+        h.rowLimit = AppModel.MAX_ROWS_2;
+        h.cb(() -> v.attach(h));
+        check(h.entries == 1, "api 2: entry added");
+        java.lang.reflect.Field f = AppView.class.getDeclaredField("rt");
+        f.setAccessible(true);
+        AppRuntime rt = (AppRuntime) f.get(v);
+        waitFor(() -> rt.snapshot().phones.n == 8, "api 2: worker read the phones");
+        h.cb(h.entryOpen);
+        FakePage p = h.page;
+        check(p.rows.size() == 6, "api 2: main page unchanged");
+        p.tap(5);
+        List<String> t = p.texts();
+        check(p.title.equals("Paired phones") && t.size() == 9 && t.get(8).equals("CarPlay consent list (car)=")
+                && !String.join(",", t).contains("more"), "api 2: all phones on one page " + t);
+        p.tap(8);
+        check(p.title.equals("CarPlay consent list"), "api 2: consent button is row 8");
+        h.cb(v::detach);
+        waitFor(() -> AppRuntime.liveWorkers() == 0, "api 2: detach stops the worker");
+    }
+
     static void entryFlow() throws Exception {
         File[] d = appDirs("flow");
         put(d[1], "status", "v=1\nwriter=wlcpd\nhb=1\nver=wlcpd x\nstate=connected\nname=iPhone\napplied=0\nerr=-\n");
         FakeHost h = new FakeHost();
         SettingsEntry e = new SettingsEntry();
-        check(e.apiVersion() == MenuHost.API && e.id().equals("wlcp"), "api and id");
+        int want = page2() ? MenuHost.API + 1 : MenuHost.API;
+        check(e.apiVersion() == want && SettingsEntry.hostApi() == want && e.id().equals("wlcp"), "api (Page2 present: 2, else 1) and id");
         h.cb(() -> e.attach(h));
         check(h.entries == 1 && h.entryLabel.equals("Wireless CarPlay"), "entry added");
         AppRuntime rt = runtime(e);
@@ -515,7 +619,12 @@ public final class TestApp {
         check(p.title.equals("Wireless CarPlay") && p.rows.size() == 6 && p.open, "back to main");
         // phones view
         p.tap(5);
-        check(p.title.equals("Paired phones") && p.texts().equals(List.of("No phones known yet=")), "phones view");
+        check(p.title.equals("Paired phones") && p.texts().equals(List.of("No phones known yet=", "CarPlay consent list (car)=")), "phones view");
+        // the consent list: no factory SI on the host -> "Not available yet"; back returns to the phones page
+        p.tap(1);
+        check(p.title.equals("CarPlay consent list") && p.texts().equals(List.of("Not available yet=")) && p.open, "consent view on the host");
+        p.goBack();
+        check(p.title.equals("Paired phones"), "back from the consent list to the phones page");
         p.goBack();
         // choice: Off while connected asks first
         p.tap(1);
@@ -625,7 +734,8 @@ public final class TestApp {
             Object o = c.getDeclaredConstructor().newInstance();
             Class<?> me = cl.loadClass("com.pmcp.ui.ext.MenuExtension");
             check(me.isInstance(o), "a MenuExtension");
-            check(((Integer) me.getMethod("apiVersion").invoke(o)) == 1, "apiVersion without wl internals");
+            int wantApi = new File(ext, "com/pmcp/ui/ext/Page2.class").exists() ? 2 : 1;
+            check(((Integer) me.getMethod("apiVersion").invoke(o)) == wantApi, "apiVersion without wl internals");
             check("wlcp".equals(me.getMethod("id").invoke(o)), "id without wl internals");
             Class<?> hostType = cl.loadClass("com.pmcp.ui.ext.MenuHost");
             final List<String> calls = new ArrayList<>();

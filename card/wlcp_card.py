@@ -26,15 +26,33 @@ STOCK_BT_SIZE = 1846500
 # The bridge library of prebuilt/ (bthook/build.sh output, the register source built with -DWLCP_BTHOOK_BRIDGE, two byte-identical
 # builds). Installed as /mnt/app/wlcp/bt/libwlcp_bthook_bridge.so; the wrapper preloads it with WLCP_BTHOOK=bridge. A card is built
 # only from exactly this file. (prebuilt/ also keeps the libraries and probes of the earlier staged levels; no card carries them.)
-PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "97a996dd18b2a992ca9131dc829fbc6961b131a5af73f6d31c9e5a69060bb5be", 58698)
+PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "d061b571820cf516c288918f1b02039325351bd0e2d347fd9b03db5487f982db", 59783)
 
 # The daemon wlcpd (wlcpd/build.sh output, two byte-identical builds; NEEDED libsocket.so.3 + libc.so.3); a card is built only from
 # exactly this file.
 PINNED_WLCPD = ("wlcpd", "f41c7acb662f44f1bb10e6479e5713b71e33d2cd2ff1c1d04b4374c9e3d9fb8f", 162647)
 
-# wlcpd's config is the user's private file (never in this repository): the builder takes it only from an explicit path. On the unit
-# the WL install appends ONE line "uaputl_path = DIR/uaputl" for the first of these directories that holds an executable uaputl (the
-# daemon takes the last value of a key); each composed file is pinned at build time, so the installed config is checked by hash too.
+# The daemons' configs on the card are neutral templates (card/templates/*.conf): every key the card needs, never the per-car
+# identity (IDENTITY_KEYS) and never a secret (NEVER_IN_TEMPLATE). The identity lives only on the unit, in IDENTITY_DIR (made by
+# wlcp-guard from the unit's Bluetooth address, or kept from an earlier WL install by WL install); wlcp-guard composes the configs
+# the daemons read (/ramdisk/wlcp/run/NAME.conf = the installed template + the identity lines) at every start of a daemon.
+# On the unit the WL install appends ONE line "uaputl_path = DIR/uaputl" to wlcpd's template for the first of these directories that
+# holds an executable uaputl (the daemon takes the last value of a key); each composed file is pinned at build time, so the
+# installed template is checked by hash too.
+TEMPLATES = HERE / "templates"
+IDENTITY_DIR = "/mnt/persist/wlcp/identity"
+BT_LOCAL_ADDR = "/mnt/persist/wlcp/bt-local-addr"     # written by the bridge library: "XX:XX:XX:XX:XX:XX" LF (upper case)
+IDENTITY_KEYS = {"wlcpd": ("name", "model", "manufacturer", "serial", "firmware", "hardware", "bt_addr", "start_device_id"),
+                 "airplayd": ("name", "model", "manufacturer", "device_id", "bt_id"),
+                 "wlcp-bonjour": ("name", "device_id", "host_name")}
+# secrets that are never in a template either (wlcpd reads the hotspot's name and passphrase from uaputl on the unit)
+NEVER_IN_TEMPLATE = {"wlcpd": ("wifi_ssid", "wifi_passphrase", "wifi_bssid"), "airplayd": (), "wlcp-bonjour": ()}
+# the identity made on a fresh unit (identity_from_bt; wlcp-guard writes the same bytes)
+IDENTITY_NAME = "MHI2 CarPlay"
+IDENTITY_MODEL = "MHI2-WCP"
+IDENTITY_MANUFACTURER = "mhi2-wireless-carplay"
+IDENTITY_FIRMWARE = "1.0"
+IDENTITY_HARDWARE = "MHI2"
 UAPUTL_DIRS = ("/mnt/app/armle/sbin", "/sbin", "/usr/sbin", "/bin", "/usr/bin")
 WLCPD_CONF_MAX = 16384           # wlcpd refuses a larger config (CONF_MAX_BYTES in wlcpd/wlcp_conf.c)
 WLCPD_CONF_LINE_MAX = 297        # its line buffer is 300 bytes with the newline
@@ -46,10 +64,13 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 
 # The own receiver: airplayd (airplayd/build.sh) and wlcp-bonjour (bonjour/build.sh), each two byte-identical QNX builds; a card is
 # built only from exactly these files. The supervisor unit/wlcp-guard.sh starts them (and wlcpd) at every unit start with WL on.
-PINNED_AIRPLAYD = ("airplayd", "b76aa51cf31798346ce5d603871cf13f41d2c9ae68ce4c2422a8a053820de6bf", 889725)
+# The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
+# 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
+OEM_ICON_MAX = 8192
+PINNED_AIRPLAYD = ("airplayd", "32f115a4327e9ac56a7eeed1a4494477c33bb28ab5e6ca152bceb1b40005eca0", 888105)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
-# Their configs are the user's private files (never in this repository). The card appends these lines to each (both daemons take
-# the last value of a key); a private config may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
+# Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
+# take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
 # by airplayd at run time; /mnt/app is not assumed writable outside a card action); logs, pid files and the HMI files in /ramdisk.
 # Logs (user decision 2026-11-28): /mnt/ota/wlcp/logs, all WL logs together at most 512 KB (wlcpd 2x64, airplayd 2x64, its
 # stats 2x16, wlcp-bonjour 32, bthook 2x32, guard 2x32, hmi 2x24, wrapper 2x4, fw-watch 2x4), nothing written below 1024 KB free.
@@ -82,6 +103,7 @@ FW_DEFS_END = "# <<< fw definitions"
 MAC_KEYS = ("send_start_session", "start_ip", "start_port")
 RX_CONF_MAX = 16384             # far below what either daemon reads; the card's lines are added
 RX_CONF_LINE_MAX = 500          # both read lines of at most 511 bytes
+IDENTITY_MAX = 2048             # room left in every composed config for the identity lines (wlcp-guard refuses a larger identity)
 
 BASE_VERSION = "wlcp"
 STAMP_RE = re.compile(r"^20[0-9]{10}$")
@@ -142,35 +164,44 @@ def read_pinned(path, want_sha, want_size, label):
     return data
 
 
+def template_refuse(label, n, key):
+    """Dies when KEY (line N of LABEL's template) is an identity key or a secret: those never come from a card."""
+    if key in IDENTITY_KEYS[label]:
+        die("%s template: line %d sets %s, a key of the per-car identity (made on the unit, never on a card)" % (label, n, key))
+    if key in NEVER_IN_TEMPLATE[label]:
+        die("%s template: line %d sets %s, a secret (never on a card)" % (label, n, key))
+
+
 def wlcpd_conf_bytes(path):
-    """The private wlcpd config, checked the way wlcpd reads it, ending in a newline. Error texts name line numbers and key names
+    """wlcpd's template, checked the way wlcpd reads it, ending in a newline. Error texts name line numbers and key names
     only: no value of the file is ever printed."""
     p = pathlib.Path(path)
     if not p.is_file():
-        die("wlcpd config not found (give the path of the private file with --wlcpd-conf)")
+        die("wlcpd template not found: %s" % p.name)
     data = p.read_bytes()
     if not data.endswith(b"\n"):
         data += b"\n"
     if b"\0" in data:
-        die("wlcpd config: contains a NUL byte")
+        die("wlcpd template: contains a NUL byte")
     longest = max(len("uaputl_path = %s/uaputl\n" % d) for d in UAPUTL_DIRS)
-    if len(data) + longest > WLCPD_CONF_MAX:
-        die("wlcpd config: too large (wlcpd reads at most %d bytes, the unit adds one line)" % WLCPD_CONF_MAX)
+    if len(data) + longest + IDENTITY_MAX > WLCPD_CONF_MAX:
+        die("wlcpd template: too large (wlcpd reads at most %d bytes, the unit adds the uaputl line and the identity)" % WLCPD_CONF_MAX)
     for n, raw in enumerate(data.split(b"\n")[:-1], 1):
         if len(raw) > WLCPD_CONF_LINE_MAX:
-            die("wlcpd config: line %d is too long for wlcpd" % n)
+            die("wlcpd template: line %d is too long for wlcpd" % n)
         line = raw.strip(b" \t\r")
         if not line or line.startswith(b"#"):
             continue
         if b"=" not in line:
-            die("wlcpd config: line %d has no '='" % n)
+            die("wlcpd template: line %d has no '='" % n)
         key, val = line.split(b"=", 1)
         key = key.strip(b" \t").decode("ascii", "replace")
         val = val.strip(b" \t\r")
         if len(val) >= 2 and val[:1] == b'"' and val[-1:] == b'"':
             val = val[1:-1]
+        template_refuse("wlcpd", n, key)
         if key in WLCPD_FIXED and val.decode("ascii", "replace") != WLCPD_FIXED[key]:
-            die("wlcpd config: line %d sets %s to another value than %s (the card relies on that one)" % (n, key, WLCPD_FIXED[key]))
+            die("wlcpd template: line %d sets %s to another value than %s (the card relies on that one)" % (n, key, WLCPD_FIXED[key]))
     return data
 
 
@@ -181,11 +212,11 @@ def conf_keys(example):
 
 
 def rx_conf_lines(path, label):
-    """The private config of a receiver daemon as [(line number, key, raw value text, value)] after the checks both daemons apply;
+    """The template of a receiver daemon as [(line number, key, raw value text, value)] after the checks both daemons apply;
     error texts name line numbers and keys only, never a value."""
     p = pathlib.Path(path)
     if not p.is_file():
-        die("%s config not found (give the path of the private file)" % label)
+        die("%s template not found: %s" % (label, p.name))
     data = p.read_bytes()
     if b"\0" in data:
         die("%s config: contains a NUL byte" % label)
@@ -213,6 +244,7 @@ def rx_check(lines, label, known, fixed, prefixes=()):
     last = {}
     fixed = dict(fixed)
     for n, key, _, val in lines:
+        template_refuse(label, n, key)
         if key not in known and not key.startswith(prefixes):
             die("%s config: line %d: unknown key %s" % (label, n, key))
         if key in fixed and val != fixed[key]:
@@ -269,35 +301,50 @@ def card_tail(fixed):
             + "".join("%s = %s\n" % kv for kv in fixed)).encode("ascii")
 
 
-def rx_confs(airplayd_conf, bonjour_conf=None):
-    """(airplayd.conf, wlcp-bonjour.conf) as installed: each private file + the card's lines. Without a bonjour config one is made
-    from airplayd's: name, device_id, port = listen_port, TXT features and srcvers equal to what airplayd puts in /info."""
-    adata, alines = rx_conf_lines(airplayd_conf, "airplayd")
+def rx_confs(airplayd_tpl):
+    """(airplayd.conf, wlcp-bonjour.conf) as installed: airplayd's template + the card's lines, and wlcp-bonjour's made from it:
+    port = listen_port, TXT features and srcvers equal to what airplayd puts in /info. Neither holds a name or device_id: those
+    come from the unit's identity (IDENTITY_DIR), which wlcp-guard adds at every start."""
+    adata, alines = rx_conf_lines(airplayd_tpl, "airplayd")
+    if len(adata) + len(card_tail(AIRPLAYD_CARD)) + IDENTITY_MAX > RX_CONF_MAX:
+        die("airplayd template: too large (at most %d bytes with the card's lines and the identity)" % RX_CONF_MAX)
     a = rx_check(alines, "airplayd", conf_keys("airplayd/airplayd.conf.example") | {"hmi_hint_path"}, AIRPLAYD_CARD)
     rx_fw_check(a)
-    for k in ("name", "device_id"):
-        if not a.get(k):
-            die("airplayd config: %s is not set (wlcp-bonjour must advertise the same value)" % k)
-    raw = dict((k, t) for _, k, t, _ in alines)
     port = a.get("listen_port", "5000")
     feat = a.get("features", "0x6144540380")
     try:
         f = int(feat, 0)
     except ValueError:
-        die("airplayd config: features is not a number")
+        die("airplayd template: features is not a number")
     txt_features = "0x%08X,0x%X" % (f & 0xFFFFFFFF, f >> 32)
     srcvers = a.get("source_version", "950.7.1")
     bfixed = BONJOUR_CARD + (("port", port), ("txt.features", txt_features), ("txt.srcvers", srcvers))
-    if bonjour_conf is None:
-        bdata = ("# made by the card builder from the private airplayd config (no wlcp-bonjour config was given)\n"
-                 "name = %s\ndevice_id = %s\n" % (raw["name"].decode("utf-8"), raw["device_id"].decode("utf-8"))).encode("utf-8")
-    else:
-        bdata, blines = rx_conf_lines(bonjour_conf, "wlcp-bonjour")
-        b = rx_check(blines, "wlcp-bonjour", conf_keys("bonjour/wlcp-bonjour.conf.example"), bfixed, ("txt.", "header."))
-        for k in ("name", "device_id"):
-            if b.get(k) != a[k]:
-                die("wlcp-bonjour config: %s differs from the airplayd config or is not set (the phone matches them)" % k)
+    bdata = (b"# wlcp-bonjour config made by the card builder from the airplayd template; name and device_id come from the unit's\n"
+             b"# identity (" + IDENTITY_DIR.encode("ascii") + b"/wlcp-bonjour.conf), which wlcp-guard adds at every start\n")
     return adata + card_tail(AIRPLAYD_CARD), bdata + card_tail(bfixed)
+
+
+def mac_text(octets):
+    return ":".join("%02X" % o for o in octets)
+
+
+def identity_from_bt(addr):
+    """The identity of a fresh unit, from its Bluetooth address ("XX:XX:XX:XX:XX:XX", upper-case hex): {daemon: bytes of
+    IDENTITY_DIR/<daemon>.conf}. device_id = start_device_id is a locally administered unicast MAC derived from the address (first
+    octet: the two low bits 10, the other five octets XOR 0x5A): stable and unique per car without randomness on the unit.
+    bt_addr = bt_id is the address itself (user decision 2026-12-11 23:55).
+    The reference of what wlcp-guard writes (the host tests compare the bytes)."""
+    if not re.fullmatch(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", addr) or addr in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"):
+        raise ValueError("not a Bluetooth address")
+    o = [int(x, 16) for x in addr.split(":")]
+    dev = mac_text([(o[0] & 0xFC) | 0x02] + [x ^ 0x5A for x in o[1:]])
+    bt = addr
+    common = [("name", IDENTITY_NAME), ("model", IDENTITY_MODEL), ("manufacturer", IDENTITY_MANUFACTURER)]
+    w = common + [("serial", "WL" + addr.replace(":", "")), ("firmware", IDENTITY_FIRMWARE), ("hardware", IDENTITY_HARDWARE),
+                  ("bt_addr", bt), ("start_device_id", dev)]
+    a = common + [("device_id", dev), ("bt_id", bt)]
+    b = [("name", IDENTITY_NAME), ("device_id", dev)]
+    return dict((n, "".join("%s = %s\n" % kv for kv in kvs).encode("ascii")) for n, kvs in (("wlcpd", w), ("airplayd", a), ("wlcp-bonjour", b)))
 
 
 def fww_body():
@@ -341,7 +388,7 @@ YES = ("yes", "1", "true", "on")
 
 
 def session_check(wconf, aconf):
-    """The in-session iAP2 link (wlcpd session_port, airplayd iap2_session / iap2_session_port; both in the private configs): when
+    """The in-session iAP2 link (wlcpd session_port, airplayd iap2_session / iap2_session_port; both in the templates): when
     airplayd's is on, wlcpd must listen on exactly that port, and never on the bridge port. Texts name keys only, never values."""
     w, a = conf_last(wconf), conf_last(aconf)
     try:
@@ -360,7 +407,7 @@ def session_check(wconf, aconf):
 
 
 def start_target_overlay(target, wlcpd_conf):
-    """bt/wlcpd-mac.conf for --start-target IP:PORT; the private wlcpd config must carry what CarPlayStartSession needs besides."""
+    """bt/wlcpd-mac.conf for --start-target IP:PORT; wlcpd's template (bytes) must carry what CarPlayStartSession needs besides."""
     import ipaddress
     if not isinstance(target, str) or target.count(":") != 1:
         die("--start-target must be IPv4:PORT (the Mac's address on the car's hotspot and the port of its test receiver)")
@@ -373,12 +420,12 @@ def start_target_overlay(target, wlcpd_conf):
     if not a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified or ip.endswith(".255") or not 0 < n < 65536:
         die("--start-target: not a usable hotspot client address and port")
     keys = set()
-    for raw in pathlib.Path(wlcpd_conf).read_bytes().split(b"\n"):
+    for raw in wlcpd_conf.split(b"\n"):
         line = raw.strip(b" \t\r")
         if line and not line.startswith(b"#") and b"=" in line:
             keys.add(line.split(b"=", 1)[0].strip(b" \t").decode("ascii", "replace"))
     if not ({"start_public_key", "start_public_key_file"} & keys) or "start_source_version" not in keys:
-        die("--start-target: the wlcpd config must set start_public_key (or start_public_key_file) and start_source_version "
+        die("--start-target: the wlcpd template must set start_public_key (or start_public_key_file) and start_source_version "
             "(those of the test receiver), CarPlayStartSession needs them")
     return ("# Mac test overlay (card option --start-target): wlcpd -o reads it after wlcpd.conf while the Mac test mode is on\n"
             "send_start_session = yes\nstart_ip = %s\nstart_port = %d\n" % (ip, n)).encode("ascii")
@@ -421,14 +468,14 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("mdnsd", "MDNSD_DISABLED", "mdnsd for the hotspot, started by wlcp-guard; read every round by wlcp-guard"),
             ("hmi", "HMI_DISABLED", "the HMI package wl; read at the next HMI start"),
             ("bt-delete", "BT_DELETE_WATCH_OFF", "emergency stop of the immediate Bluetooth delete path: wl's delete watch, bt-trusted and its reads (read every poll, off until the next HMI start); wlcpd takes no bt-deleted and holds its deletion marks and forget all; airplayd holds a forget.pending all=1; the slow miss-count path is not stopped"),
+            ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
             ("metadata", "METADATA_TRIAL", "the metadata trial of wlcpd (exists = ON, default off); read by wlcp-guard at every start of wlcpd"),
             ("video", "VIDEO_ON", "picture of the own receiver through NVIDIA (exists = ON); read at every start of airplayd"),
             ("audio", "AUDIO_ON", "sound of the own receiver through libnvaudio (exists = ON, default off); read at every start of airplayd"),
             ("mic", "MIC_ON", "microphone of the own receiver for calls and Siri (exists = ON, default off); read at every start of airplayd"),
             ("display", "DISPLAY_ON", "airplayd switches the display to the CarPlay context itself while a session shows video (exists = ON, default off; until the HMI package does it); read at every start of airplayd"),
             ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
-            ("bt-release", "BT_RELEASE_ON", "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks (disableBluetooth) (exists = ON); read at every request"),
-            ("wired-probe", "WIRED_PROBE_OFF", "airplayd's loopback probe of the control port for the factory receiver (exists = OFF; the cable is then seen only by its device checks); read at every start of airplayd"))
+            ("bt-release", "BT_RELEASE_ON", "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks (disableBluetooth) (exists = ON); read at every request"))
 INVERTED = ("metadata", "video", "audio", "mic", "display", "bt-client", "bt-release")
 # the switches a NEW install turns on, and the ones every install over an earlier one turns on when absent (owner, visit 3)
 DEFAULT_ON_FRESH = ("VIDEO_ON", "BT_CLIENT_ON", "BT_RELEASE_ON")
@@ -486,11 +533,12 @@ def esd_file(version, entries):
 
 
 # ---- the wlcp/ folder -----------------------------------------------------------------------------------------------
-def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wlcpd_bin=None, airplayd_conf=None,
-             bonjour_conf=None, airplayd_bin=None, bonjour_bin=None, bridge_lib=None, auto_fw=True, start_target=None):
+def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlcpd_bin=None, airplayd_tpl=None,
+             airplayd_bin=None, bonjour_bin=None, bridge_lib=None, auto_fw=True, start_target=None):
     """Write the wlcp/ folder into OUT (must not exist): wlcp.sh, bin/selftest.bin, payload/bt/*, menu/*.sh.
-    Returns (version, menu entries). WLCPD_CONF, AIRPLAYD_CONF: the private configs (paths; required). BONJOUR_CONF: the private
-    wlcp-bonjour config (else made from airplayd's). STOCK, TEST_BUILD, WLCPD_BIN, AIRPLAYD_BIN, BONJOUR_BIN, BRIDGE_LIB: tests only.
+    Returns (version, menu entries). The daemons' configs come from the templates of card/templates (no identity, nothing
+    private: the identity is made on the unit). STOCK, TEST_BUILD, WLCPD_TPL, AIRPLAYD_TPL (other templates), WLCPD_BIN,
+    AIRPLAYD_BIN, BONJOUR_BIN, BRIDGE_LIB: tests only.
     AUTO_FW (default on): bt/wlcp-fw.sh, the firewall that wlcp-guard opens. START_TARGET "IP:PORT": bt/wlcpd-mac.conf and the
     button "WL Mac test"."""
     out = pathlib.Path(out)
@@ -499,16 +547,15 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wl
     libdir = pathlib.Path(libdir) if libdir else PROJ / "prebuilt"
     if stock is not None and not test_build:
         die("a different btstack pin is for test builds only")
-    if (wlcpd_bin is not None or airplayd_bin is not None or bonjour_bin is not None or bridge_lib is not None) and not test_build:
-        die("other daemon or library files are for test builds only")
-    if wlcpd_conf is None or airplayd_conf is None:
-        die("a WL card needs both private configs: --wlcpd-conf and --airplayd-conf")
-    if bonjour_conf is not None and airplayd_conf is None:
-        die("a wlcp-bonjour config without --airplayd-conf has no use")
+    if (wlcpd_bin is not None or airplayd_bin is not None or bonjour_bin is not None or bridge_lib is not None
+            or wlcpd_tpl is not None or airplayd_tpl is not None) and not test_build:
+        die("other daemon, library or template files are for test builds only")
+    wlcpd_tpl = TEMPLATES / "wlcpd.conf" if wlcpd_tpl is None else wlcpd_tpl
+    airplayd_tpl = TEMPLATES / "airplayd.conf" if airplayd_tpl is None else airplayd_tpl
     if not test_build:
         o = out.resolve()
         if o == PROJ or PROJ in o.parents:
-            die("the output must lie outside the repository (the configs are private)")
+            die("the output must lie outside the repository (a build output, never committed)")
     st_sha1, st_sha256, st_size = (STOCK_BT_SHA1, STOCK_BT_SHA256, STOCK_BT_SIZE) if stock is None else stock
 
     def pinned(pin, other, what):
@@ -520,9 +567,9 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wl
 
     wrapper = (PROJ / "unit/btstack.wrapper.sh").read_bytes()
     lib = pinned(PINNED_BRIDGE_LIB, bridge_lib, "bridge library")
-    conf = wlcpd_conf_bytes(wlcpd_conf)
+    conf = wlcpd_conf_bytes(wlcpd_tpl)
     wd = pinned(PINNED_WLCPD, wlcpd_bin, "daemon")
-    aconf, bconf = rx_confs(airplayd_conf, bonjour_conf)
+    aconf, bconf = rx_confs(airplayd_tpl)
     session_check(conf, aconf)
     ap = pinned(PINNED_AIRPLAYD, airplayd_bin, "airplayd")
     bj = pinned(PINNED_BONJOUR, bonjour_bin, "wlcp-bonjour")
@@ -538,13 +585,13 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wl
     items.append(("WLDRV", "bt/wlcp-wldrv.sh", (PROJ / "unit/wlcp-wldrv.sh").read_bytes()))
     # the CarPlay OEM icon (user choice 2026-12-09: the car with Wi-Fi arcs; tools/icon/oem_icon.swift draws it)
     icon = (HERE / "assets/oem-icon.png").read_bytes()
-    if icon[:8] != b"\x89PNG\r\n\x1a\n" or len(icon) > 65536:
-        die("card/assets/oem-icon.png: a PNG of at most 64 KB expected (airplayd reads at most that)")
+    if icon[:8] != b"\x89PNG\r\n\x1a\n" or len(icon) > OEM_ICON_MAX:
+        die("card/assets/oem-icon.png: a PNG of at most %d bytes expected (airplayd puts it into the /info answer, 16 KB in all)" % OEM_ICON_MAX)
     items.append(("OEM_ICON", "bt/oem-icon.png", icon))
     if auto_fw:
         items.append(("RX_FW", "bt/wlcp-fw.sh", fw_script()))
     if start_target is not None:
-        items.append(("MAC_CONF", "bt/wlcpd-mac.conf", start_target_overlay(start_target, wlcpd_conf)))
+        items.append(("MAC_CONF", "bt/wlcpd-mac.conf", start_target_overlay(start_target, conf)))
     rows = [(k, sha256(d), len(d), rel) for k, rel, d in items]
     files = dict((rel, d) for _, rel, d in items)
     uap_rows = []
@@ -562,6 +609,10 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wl
     entries = menu_entries(auto_fw=bool(auto_fw), mac=start_target is not None)
     uaptext = "\n".join("%s %s %d" % (d, h, n) for d, h, n, _ in uap_rows)
     tpl = (HERE / "wlcp.sh.in").read_text()
+    gtext = guard.decode("ascii")
+    m = re.search(r"^ID_AWK='[^']*'$", gtext, re.M)
+    if not m or gtext.count("\nID_AWK=") != 1:
+        die("unit/wlcp-guard.sh: the identity check ID_AWK='...' must be there exactly once")
     sw = "\n".join("%s %s %s" % (n, f, "on" if n in INVERTED else "off") for n, f, _ in SWITCHES)
     menu_text = esd_file("@@", entries) + "".join(n + a + l for n, a, l in entries)
     build_id = sha256((manifest + uaptext + tpl + sw + menu_text + MENU_SCRIPT).encode())[:8]
@@ -569,7 +620,8 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_conf=None, wl
     subs = {"@@WLCP_VERSION@@": version, "@@WLCP_BUILD@@": build_id, "@@MANIFEST@@": manifest, "@@SELFTEST_SHA@@": sha256(selftest),
             "@@SELFTEST_SIZE@@": str(len(selftest)), "@@HASHMAP@@": hashmap,
             "@@STOCK_BT_SHA@@": st_sha256, "@@STOCK_BT_SIZE@@": str(st_size), "@@WLCPD_UAP@@": uaptext,
-            "@@SWITCHES@@": sw, "@@DEFAULT_ON_FRESH@@": " ".join(DEFAULT_ON_FRESH), "@@DEFAULT_ON_UPDATE@@": " ".join(DEFAULT_ON_UPDATE)}
+            "@@SWITCHES@@": sw, "@@DEFAULT_ON_FRESH@@": " ".join(DEFAULT_ON_FRESH), "@@DEFAULT_ON_UPDATE@@": " ".join(DEFAULT_ON_UPDATE),
+            "@@ID_AWK@@": m.group(0)}
     for k, v in subs.items():
         if k not in tpl:
             die("template lacks " + k)

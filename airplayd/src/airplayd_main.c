@@ -10,8 +10,8 @@
  *   -n  check the configuration and exit (the tuning overlay, tune_path, is not read then: it is applied only at a real start)
  *
  * The phone-facing sockets bind only the hotspot address (listen_if, resolved at start and every PRESENCE_CHECK_MS; nothing is
- * bound while it has none) and the cable wins (review A-K1, IPC.md "Receiver state"): while a wired iPhone is present or another
- * process listens on listen_port, every control connection and session is closed and the control listener too; airplayd comes
+ * bound while it has none) and the cable wins (review A-K1, IPC.md "Receiver state"): while a wired iPhone is present, every
+ * control connection and session is closed and the control listener too; airplayd comes
  * back wired_quiet_s after the cable is gone. The state goes to receiver_state_path for wlcp-bonjour.
  *
  * One process; the main screen, the cluster and the audio streams run in threads of their own (media.h); one poll() loop: the control listener, up to max_conns control connections with their sessions
@@ -73,7 +73,7 @@ static ap_callbacks g_cbs; /* media's callbacks, plus session_closed for the iAP
 enum { RX_IDLE, RX_LISTENING, RX_YIELDED };
 static const char *const RX_NAME[] = {"idle", "listening", "yielded"};
 static int g_rx = RX_IDLE, g_lfd = -1, g_yield_kind, g_idle_logged;
-static uint64_t g_next_check, g_cable_gone_ns, g_wired_seen_ns; /* g_wired_seen_ns: last check that saw a wired iPhone */
+static uint64_t g_next_check, g_cable_gone_ns;
 /* after an HMI disconnect: control connections from that phone are refused until this time */
 static uint32_t g_hold_ip;
 static uint64_t g_hold_until_ns;
@@ -539,8 +539,6 @@ static void heartbeat(uint64_t now)
         g_hb_warned = 0;
 }
 
-static uint64_t g_probe_ns;
-static int g_probe_busy;
 static int g_presence_thread, g_presence_stale;
 /* wlcpd writes phone_gone_path (v=1, ts_ms=.., mac=<station>) when the station bound to the pairing window left the hotspot. A
    session ends at once (instead of after idle_timeout_s) only when that station is its phone: the SETUP macAddress of the session
@@ -592,11 +590,10 @@ static void rx_check(uint64_t now)
 {
     char addr[40];
     int kind;
-    const char *want, *skip;
-    skip = g_rx == RX_LISTENING ? g_env.bind_addr : g_conf.listen_addr[0] ? g_conf.listen_addr : NULL;
+    const char *want;
     if (g_presence_thread) { /* the checks run in presence.c's thread; a missing or old result keeps the state as it is */
         uint64_t age = 0;
-        kind = presence_get(skip, now, &age);
+        kind = presence_get(now, &age);
         if (kind == PRESENCE_WAIT)
             return;
         if (kind == PRESENCE_STALE) {
@@ -612,19 +609,9 @@ static void rx_check(uint64_t now)
         goto have_kind;
     }
     kind = presence_wired(&g_conf);
-    if (!kind && g_conf.wired_probe) { /* connect probe (no bind), at most every PRESENCE_PROBE_MS */
-        if (!g_probe_ns || now - g_probe_ns >= (uint64_t)PRESENCE_PROBE_MS * 1000000ull) {
-            g_probe_ns = now ? now : 1;
-            g_probe_busy = presence_port_busy(g_conf.listen_port, skip);
-        }
-        if (g_probe_busy)
-            kind = PRESENCE_PORT;
-    }
 have_kind:
     if (kind) {
         g_cable_gone_ns = 0;
-        if (kind != PRESENCE_PORT)
-            g_wired_seen_ns = now ? now : 1;
         if (g_rx != RX_YIELDED || kind != g_yield_kind) {
             if (g_rx != RX_YIELDED) {
                 rx_unbind("the cable wins");
@@ -637,27 +624,18 @@ have_kind:
         return;
     }
     if (g_rx == RX_YIELDED) {
-        /* V5-7 (visit 4: unplug -> picture ~20 s): the quiet counts from the last time a wired iPhone was seen, not from the
-           moment the factory receiver let the port go (~5 s later); after a port-only release wired_port_quiet_ms is enough */
-        uint64_t quiet_ns = (uint64_t)g_conf.wired_quiet_s * 1000000000ull, need;
+        /* the quiet counts from the first check that saw no wired iPhone */
+        uint64_t need;
         int first = !g_cable_gone_ns;
         if (first)
             g_cable_gone_ns = now ? now : 1;
-        if (g_yield_kind == PRESENCE_PORT) {
-            /* visit 5: a port-only yield without a wired iPhone seen in this run waits wired_port_quiet_ms too (was the whole
-               wired_quiet_s) */
-            uint64_t a = g_wired_seen_ns ? g_wired_seen_ns + quiet_ns : 0,
-                     b = g_cable_gone_ns + (uint64_t)g_conf.wired_port_quiet_ms * 1000000ull;
-            need = a > b ? a : b;
-        } else
-            need = g_cable_gone_ns + quiet_ns;
+        need = g_cable_gone_ns + (uint64_t)g_conf.wired_quiet_s * 1000000000ull;
         if (first)
             wlcp_log(WL_INFO, "receiver: %s gone, back in %llu ms", presence_kind(g_yield_kind),
                      (unsigned long long)(need > now ? (need - now) / 1000000u : 0));
         if (now < need)
             return;
         g_cable_gone_ns = 0;
-        g_wired_seen_ns = 0;
         g_yield_kind = 0;
         rx_state(RX_IDLE, "quiet period over");
     }
@@ -690,8 +668,6 @@ have_kind:
         return;
     }
     g_idle_logged = 0;
-    g_probe_ns = 0; /* the synchronous port check: the next round probes again, skipping our own new address */
-    g_probe_busy = 0;
     snprintf(g_env.bind_addr, sizeof g_env.bind_addr, "%s", want);
     rx_state(RX_LISTENING, g_conf.listen_addr[0] ? "configured address" : "hotspot address");
 }
@@ -783,11 +759,6 @@ int main(int argc, char **argv)
             wlcp_log(WL_WARN, "tuning overlay: keys not tunable there, ignored: %s", ig);
         if (tr < 0)
             wlcp_log(WL_WARN, "tuning overlay ignored, nothing of it applied (%s)", err);
-    }
-    if (g_conf.wired_probe && g_conf.wired_probe_off_path[0] && access(g_conf.wired_probe_off_path, F_OK) == 0) {
-        /* GEM "WL switch wired-probe" (visit 6: the factory dio_manager faulted right after our probe connect in its tear-down) */
-        g_conf.wired_probe = 0;
-        wlcp_log(WL_INFO, "wired probe off (%s exists): the cable is seen only by its device checks", g_conf.wired_probe_off_path);
     }
     if (ap_ident_load(&g_ident, g_conf.pi_file, g_conf.pk_file, g_conf.ltsk_file, g_conf.peers_file, err, sizeof err)) {
         wlcp_log(WL_ERROR, "identity: %s", err);
@@ -882,7 +853,7 @@ int main(int argc, char **argv)
         wlcp_log(WL_INFO, "iAP2 session link on: wlcpd on TCP port %u, per session after RECORD", g_conf.iap2_session_port);
     heartbeat(ap_now_ns());
     rx_state(RX_IDLE, "start");
-    g_presence_thread = presence_start(&g_conf, g_conf.listen_port, g_conf.wired_probe) == 0;
+    g_presence_thread = presence_start(&g_conf) == 0;
     if (!g_presence_thread)
         wlcp_log(WL_WARN, "%s", "receiver: no thread for the cable check, it runs in the main loop");
     rx_check(ap_now_ns());

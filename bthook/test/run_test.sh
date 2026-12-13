@@ -109,7 +109,7 @@ regbuild() {   # OUT [extra cc flags...]; LOGP overrides the log path compiled i
         -DWLCP_BTHOOK_RELEASE_ON="\"$W/relon\"" -DWLCP_BTHOOK_RELEASE_REQ="\"$W/relreq\"" -DWLCP_BTHOOK_RGUARD="\"$W/rguard\"" \
         -DWLCP_BTHOOK_RELEASE_DELAY_MS=300u -DWLCP_BTHOOK_RELEASE_POLL_MS=50u \
         -DWLCP_BTHOOK_REOPEN_REQ="\"$W/roreq\"" -DWLCP_BTHOOK_REOPEN_POLL_MS=50u -DWLCP_BTHOOK_REOPEN_WAIT_MS=1500u -DWLCP_BTHOOK_REOPEN_GAP_MS=2000u \
-        -DWLCP_BTHOOK_RECV_STATE="\"$W/recv\"" -DWLCP_BTHOOK_SESSION_STATE="\"$W/sess\"" -DWLCP_BTHOOK_LATCH_POLL_MS=50u \
+        -DWLCP_BTHOOK_RECV_STATE="\"$W/recv\"" -DWLCP_BTHOOK_LOCALADDR="\"$W/localaddr\"" -DWLCP_BTHOOK_SESSION_STATE="\"$W/sess\"" -DWLCP_BTHOOK_LATCH_POLL_MS=50u \
         -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u "$@" -I"$H" "$H/wlcp_bthook.c" "$H/test/bthook_reg_test.c" -o "$out"
 }
 regbuild "$RT"
@@ -117,7 +117,7 @@ reg() {   # reg <case> [pre-existing marker files...]
     local c=$1; shift
     rm -f "$W/log" "$W/guard" "$W/off" "$W/kill1" "$W/accept" "$W/clienton" "$W/lastphone" "$W/lastphone.tmp" "$W/cguard" \
           "$W/relon" "$W/relreq" "$W/relreq.new" "$W/rguard" "$W/roreq" "$W/roreq.new" "$W/recv" "$W/recv.new" "$W/sess" "$W/sess.new" \
-          "$W/ro_target" "$W/recv_target" "$W/cg_target" "$W/rg_target" "$W/last_target" "$W/log.1"
+          "$W/ro_target" "$W/la_target" "$W/localaddr" "$W/recv_target" "$W/cg_target" "$W/rg_target" "$W/last_target" "$W/log.1"
     for m in "$@"; do : > "$W/$m"; done
     "$RT" "$c" "$W" > "$W/out" 2> "$W/err" & local pid=$!
     ( sleep 60; kill -9 $pid 2>/dev/null ) & local wd=$!
@@ -130,6 +130,9 @@ for c in pkt_layout preinit trig_wrong trig_a trig_b trig_c trig_logmode fds thr
 done
 reg happy
 ! grep -q "bridge worker:" "$W/log" || fail "register library: no bridge worker priority line"
+! grep -aq "local address:" "$RT" || fail "register library: has the local address code (bridge build only)"
+[ ! -e "$W/localaddr" ] || fail "register library: wrote bt-local-addr"
+echo "ok    register: no local address code, no bt-local-addr (bridge library only)"
 echo "ok    register: worker priority unchanged (lowered to 5, no bridge line)"
 reg l2b_allow accept; echo "ok    register: l2b_allow (config marker accepts the phone at level 2b, data dropped, credits advanced)"
 reg guard_exists guard; echo "ok    register: guard_exists (marker present at start: passive, wlcp-bt-off created)"
@@ -140,7 +143,7 @@ reg kill off;           echo "ok    register: kill switch wlcp-bt-off (nothing a
 BT="$W/bt"
 regbuild "$BT" -DWLCP_BTHOOK_BRIDGE
 RT_SAVE=$RT; RT=$BT
-for c in pkt_layout preinit happy real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor env_cleared bridge bridge_noreal bridge_noreal_kill bridge_noreal_off bridge_kill_fwd; do
+for c in pkt_layout preinit happy real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor env_cleared bridge bridge_noreal bridge_noreal_kill bridge_noreal_off bridge_kill_fwd localaddr_store localaddr_same localaddr_diff localaddr_zero localaddr_ff localaddr_mcast localaddr_l2a localaddr_link localaddr_fifo localaddr_dir; do
     reg $c; echo "ok    bridge library: $c"
 done
 reg happy

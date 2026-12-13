@@ -6,9 +6,10 @@
 # and with LD_PRELOAD and WLCP_BTHOOK removed (a library meant for btstack crashes other processes).
 #
 # It starts and watches, in this order:
-#   wlcpd         /mnt/app/wlcp/bt/wlcpd -c bt/wlcpd.conf                (the wrapper waits at most about 3 s for it to listen)
-#   airplayd      /mnt/app/wlcp/bt/airplayd -c bt/airplayd.conf          (the receiver)
-#   wlcp-bonjour  /mnt/app/wlcp/bt/wlcp-bonjour -c bt/wlcp-bonjour.conf  (the _airplay._tcp advertisement)
+#   wlcpd         /mnt/app/wlcp/bt/wlcpd -c run/wlcpd.conf                (the wrapper waits at most about 3 s for it to listen)
+#   airplayd      /mnt/app/wlcp/bt/airplayd -c run/airplayd.conf          (the receiver)
+#   wlcp-bonjour  /mnt/app/wlcp/bt/wlcp-bonjour -c run/wlcp-bonjour.conf  (the _airplay._tcp advertisement)
+# (run/ = /ramdisk/wlcp/run, see "identity" below)
 # every one with an empty environment preload, stdin/stdout/stderr on /dev/null. Identity of a process = the pid this script got
 # from "$!" (recorded in /ramdisk/wlcp/<name>.started); never a pidin name (pidin cuts names to 18 characters). The daemons write
 # their own pid files (<name>.pid) and logs.
@@ -75,6 +76,30 @@
 #   orphans   a small background watch of this guard's pid: if the guard disappears without its own stop (SIGKILL, no memory), it
 #             ends the three daemons by their two pid files (<name>.pid and <name>.started agree), removes hint and gate and closes
 #             the firewall it opened. The wrapper does the same for the daemons at the next start of btstack.
+#   identity  the per-car identity is never on a card: /mnt/persist/wlcp/identity/{wlcpd,airplayd,wlcp-bonjour}.conf hold only its
+#             lines (mode 0600; card/wlcp_card.py IDENTITY_KEYS). Before every start of a daemon the guard writes
+#             /ramdisk/wlcp/run/<name>.conf (0600) = the installed template bt/<name>.conf + that daemon's identity lines and starts it
+#             with -c on that file (the overlays -o as before). No identity/ yet (a fresh unit): the guard waits for
+#             /mnt/persist/wlcp/bt-local-addr (one line "XX:XX:XX:XX:XX:XX", written by the bridge library inside btstack), checked
+#             every round, and then writes identity/ itself (identity.new, then one rename): name "MHI2 CarPlay", model MHI2-WCP,
+#             manufacturer mhi2-wireless-carplay, serial "WL" + the 12 hex digits, firmware 1.0, hardware MHI2, bt_addr = bt_id = the
+#             address, device_id = start_device_id = a locally administered unicast MAC made from it (first octet AND 0xFC OR 0x02,
+#             the other five XOR 0x5A). Until then, with a malformed address file or a malformed identity, wlcpd, airplayd and
+#             wlcp-bonjour do not start (the factory side of btstack runs as always); one log line per state, never a value.
+#             identity/ is never changed or deleted here once it exists (a changed bt_addr makes the phone pair CarPlay again:
+#             car visit 2026-12-11) (WL install keeps it, WL uninstall leaves it), with one exception: bt_addr and bt_id are
+#             the unit's own address; another value is set to it once, only when bt-local-addr and the Wi-Fi chip (mlan0 - 1)
+#             agree (g_idreal; user decision 2026-12-11 23:55).
+#             The car check of the bridge library's address: once per guard start, as soon as identity/ exists and bt-local-addr is
+#             well-formed, one log line "bt-local-addr vs identity bt_addr: same|reversed|different" (case and colons ignored;
+#             reversed = the six bytes in the opposite order; never a value). Then a second line "Wi-Fi chip address (mlan0 - 1) vs
+#             bt-local-addr: same|different|not read (mlan0)": the unit's Marvell combo chip numbers its addresses Bluetooth, mlan0,
+#             uap0 one after the other (car visit 2026-12-11: bt-local-addr = mlan0 - 1 = uap0 - 2), so this checks the bridge
+#             library's read independently. Fallback: when no usable bt-local-addr exists CHIP_WAIT rounds after the guard start
+#             (the bridge library not loaded, e.g. level 2a or the factory btstack after the crash guard), identity/ is made from
+#             mlan0 - 1 instead (ifconfig mlan0, read only), with its own log line.
+#             Recovery from a wrong identity: delete /mnt/persist/wlcp/identity/ (the whole folder) and restart the unit: the guard
+#             makes it again from bt-local-addr (the phones then pair again).
 #   descriptors 3..9 inherited from the launcher are closed at the start (the daemons close their own above 2).
 #   pidin     the process list (mdnsd rules below) comes from pidin -f an, run in the background with its output in
 #             wlcp-guard.pidin and ended after PIDIN_MAX rounds; a list that cannot be read (no pidin, a failure, no answer, or a
@@ -147,6 +172,13 @@ STATUSF=$R/status
 GERR=$R/wlcp-guard.err
 APPF=$R/app-state
 POLICYF=$R/policy
+IDD=$P/identity
+BTLA=$P/bt-local-addr
+RUND=$R/run
+IDMAX=2048
+IFCONFIG=ifconfig
+CHIP_IF=mlan0
+CHIP_WAIT=120
 LD_PRELOAD=
 unset LD_PRELOAD WLCP_BTHOOK
 LC_ALL=C   # ${#var} in the settings parser counts bytes (the unit is C locale anyway)
@@ -197,6 +229,11 @@ S_WAS=
 HS_WAS=on
 GE_WAS=
 GS_ON=
+ID_OK=
+ID_SAID=
+ID_T=-1
+ID_NEXT=0
+ID_CMP=
 
 # one line into the guard log; at GCAP bytes the log becomes wlcp-guard.log.1 (an unreadable size: no line, the cap must hold)
 glog() {
@@ -208,12 +245,15 @@ glog() {
 wd_NAME=wlcpd
 wd_BIN=$BT/wlcpd
 wd_CONF=$BT/wlcpd.conf
+wd_RUN=$RUND/wlcpd.conf
 ap_NAME=airplayd
 ap_BIN=$BT/airplayd
 ap_CONF=$BT/airplayd.conf
+ap_RUN=$RUND/airplayd.conf
 bj_NAME=wlcp-bonjour
 bj_BIN=$BT/wlcp-bonjour
 bj_CONF=$BT/wlcp-bonjour.conf
+bj_RUN=$RUND/wlcp-bonjour.conf
 for c in wd ap bj; do
     eval "${c}_PID= ${c}_T0=0 ${c}_NEXT=0 ${c}_B=1 ${c}_CR= ${c}_ST=0 ${c}_LATCH=no ${c}_MISS=no ${c}_XARGS= ${c}_STUCK="
     eval "${c}_HBV= ${c}_HBT=0 ${c}_HBOK=no"
@@ -344,6 +384,208 @@ g_status() {
     GS_ON=1
 }
 
+# ---- the per-car identity (see the head of this file). Log lines name files and keys, never a value.
+g_idsay() { test "$ID_SAID" = "$1" && return 0; ID_SAID=$1; glog "identity: $1"; }
+g_nib() { case $1 in 10) NB=A ;; 11) NB=B ;; 12) NB=C ;; 13) NB=D ;; 14) NB=E ;; 15) NB=F ;; *) NB=$1 ;; esac; }
+g_hex2() { g_nib $(($1 / 16)); _h_a=$NB; g_nib $(($1 % 16)); H2=$_h_a$NB; }
+# g_btla: BTLA_V = the address of bt-local-addr when the file is well-formed (exactly one line XX:XX:XX:XX:XX:XX, upper-case hex, not
+# all 00 or FF), else empty. Builtins only (no fork).
+g_btla() {
+    BTLA_V=; _b_x=
+    test -r $BTLA || return 0
+    { IFS= read -r BTLA_V; IFS= read -r _b_x; } < $BTLA 2>/dev/null
+    test -n "$_b_x" && BTLA_V=
+    case "$BTLA_V" in
+        00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) BTLA_V= ;;
+        [0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]) ;;
+        *) BTLA_V= ;;
+    esac
+    _b_x=
+}
+# the program of g_chip: the first "address:" of ifconfig CHIP_IF minus one, as XX:XX:XX:XX:XX:XX (nothing when it is not a MAC or 0)
+CHIP_AWK='$1 == "address:" && !d { d = 1; s = toupper($2); gsub(/:/, "", s); if (length(s) != 12 || s ~ /[^0-9A-F]/) exit
+    v = 0; for (i = 1; i <= 12; i++) v = v * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1
+    if (v < 1) exit; v = v - 1; o = ""
+    for (i = 0; i < 6; i++) { b = v % 256; v = (v - b) / 256; o = sprintf("%02X", b) (i ? ":" o : "") }
+    print o }'
+# g_chip: CHIP_V = the Bluetooth address the Wi-Fi chip implies (CHIP_IF's MAC - 1), checked like bt-local-addr, else empty
+g_chip() {
+    CHIP_V=`$IFCONFIG $CHIP_IF 2>/dev/null | awk "$CHIP_AWK" 2>/dev/null`
+    case "$CHIP_V" in
+        00:00:00:00:00:00|FF:FF:FF:FF:FF:FF) CHIP_V= ;;
+        [0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]:[0-9A-F][0-9A-F]) ;;
+        *) CHIP_V= ;;
+    esac
+}
+# the program of g_idcmp: bt-local-addr (first file) against the last bt_addr of identity/wlcpd.conf
+CMP_AWK='function hx(s) { s = toupper(s); gsub(/[:-]/, "", s); return s }
+    FNR == 1 { n++ }
+    n == 1 { a = hx($0); next }
+    { l = $0; sub(/^[ \t]+/, "", l); e = index(l, "="); if (e < 2) next; k = substr(l, 1, e - 1); sub(/[ \t]+$/, "", k)
+      if (k != "bt_addr") next; v = substr(l, e + 1); sub(/^[ \t]+/, "", v); sub(/[ \t\r]+$/, "", v)
+      if (length(v) >= 2 && substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") v = substr(v, 2, length(v) - 2); b = hx(v) }
+    END { r = ""; for (i = 11; i >= 1; i -= 2) r = r substr(a, i, 2)
+          if (b == a) print "same"; else if (b == r) print "reversed"; else print "different" }'
+# g_idcmp: the car check of the bridge library's address (see the head of this file), once per guard start; the values stay in awk
+g_idcmp() {
+    test -d $IDD || return 0
+    g_btla
+    test -n "$BTLA_V" || return 0
+    BTLA_V=
+    ID_CMP=done
+    _i_c=`awk "$CMP_AWK" $BTLA $IDD/wlcpd.conf 2>/dev/null`
+    glog "identity: bt-local-addr vs identity bt_addr: ${_i_c:-not compared (awk)}"
+    g_chip
+    if test -z "$CHIP_V"; then _i_c="not read ($CHIP_IF)"
+    else g_btla; if test "$CHIP_V" = "$BTLA_V"; then _i_c=same; else _i_c=different; fi; fi
+    CHIP_V=; BTLA_V=
+    glog "identity: Wi-Fi chip address ($CHIP_IF - 1) vs bt-local-addr: $_i_c"
+    _i_c=
+}
+# the programs of g_idreal: set bt_addr and bt_id to a (files .new), check the new wlcpd.conf, read the last value of key k
+FIX_AWK='$1 == "bt_addr" { $0 = "bt_addr = " a } $1 == "bt_id" { $0 = "bt_id = " a } { print > (FILENAME ".new") }'
+FIXCHK_AWK='$1 == "bt_addr" && $3 == a { n++ } END { exit n != 1 }'
+GETKEY_AWK='$1 == k && $2 == "=" { v = toupper($3) } END { print v }'
+# g_idreal: bt_addr and bt_id are the unit's own Bluetooth address (user decision 2026-12-11 23:55: the factory "new device"
+# popup after every restart came from the factory consent list, not from the address). Another value (the made-up addresses of
+# earlier cards) is set to it once, only when bt-local-addr and the Wi-Fi chip (mlan0 - 1) agree (device_id, name and serial
+# kept; the phones pair CarPlay once more). Quiet when nothing is to be done or the address is not confirmed
+g_idreal() {
+    g_btla; g_chip
+    _r_v=
+    test -n "$BTLA_V" && test "$BTLA_V" = "$CHIP_V" && _r_v=$BTLA_V
+    BTLA_V=; CHIP_V=
+    test -n "$_r_v" || return 0
+    _r_b=`awk -v k=bt_addr "$GETKEY_AWK" $IDD/wlcpd.conf 2>/dev/null`
+    _r_i=`awk -v k=bt_id "$GETKEY_AWK" $IDD/airplayd.conf 2>/dev/null`
+    if test "$_r_b" = "$_r_v" && { test -z "$_r_i" || test "$_r_i" = "$_r_v"; }; then _r_b=; _r_i=; _r_v=; return 0; fi
+    _r_b=; _r_i=
+    rm -f $IDD/wlcpd.conf.new $IDD/airplayd.conf.new 2>/dev/null
+    if ( umask 077
+         awk -v a="$_r_v" "$FIX_AWK" $IDD/wlcpd.conf $IDD/airplayd.conf || exit 1
+         awk -v a="$_r_v" "$FIXCHK_AWK" $IDD/wlcpd.conf.new || exit 1
+         mv -f $IDD/airplayd.conf.new $IDD/airplayd.conf && mv -f $IDD/wlcpd.conf.new $IDD/wlcpd.conf ) 2>/dev/null; then
+        _r_v=
+        glog "identity: bt_addr and bt_id set to the unit's Bluetooth address (confirmed by the Wi-Fi chip; device_id, name and serial kept; the phones pair CarPlay once more)"
+    else
+        rm -f $IDD/wlcpd.conf.new $IDD/airplayd.conf.new 2>/dev/null
+        _r_v=
+        glog "identity: setting bt_addr to the unit's Bluetooth address failed: identity kept as it was"
+    fi
+}
+# g_idgen: identity/ from bt-local-addr (true when written)
+g_idgen() {
+    _i_a=; _i_w="the unit's Bluetooth address"
+    if test -e $BTLA; then g_btla; _i_a=$BTLA_V; BTLA_V=; fi
+    if test -z "$_i_a" && test $T -ge $CHIP_WAIT; then
+        g_chip; _i_a=$CHIP_V; CHIP_V=
+        _i_w="the Wi-Fi chip address ($CHIP_IF - 1; no usable $BTLA after $CHIP_WAIT rounds)"
+    fi
+    if test -z "$_i_a" && test ! -e $BTLA; then
+        g_idsay "none yet ($IDD): waiting for the unit's Bluetooth address ($BTLA, written by the bridge library in btstack; after $CHIP_WAIT rounds $CHIP_IF - 1); wlcpd, airplayd and wlcp-bonjour start only then"
+        return 1
+    fi
+    if test -z "$_i_a"; then
+        g_idsay "the Bluetooth address file $BTLA is malformed (one line XX:XX:XX:XX:XX:XX expected): no identity made yet; wlcpd, airplayd and wlcp-bonjour do not start"
+        return 1
+    fi
+    _i_o=$IFS; IFS=:; set -- $_i_a; IFS=$_i_o
+    _i_s=$1$2$3$4$5$6
+    g_hex2 $(( (16#$1 & 252) | 2 )); _i_d=$H2
+    for _i_x in $2 $3 $4 $5 $6; do g_hex2 $(( 16#$_i_x ^ 90 )); _i_d=$_i_d:$H2; done
+    rm -rf $IDD.new 2>/dev/null
+    if ( umask 077
+         mkdir $IDD.new || exit 1
+         { echo "name = MHI2 CarPlay"; echo "model = MHI2-WCP"; echo "manufacturer = mhi2-wireless-carplay"; echo "serial = WL$_i_s"
+           echo "firmware = 1.0"; echo "hardware = MHI2"; echo "bt_addr = $_i_a"; echo "start_device_id = $_i_d"; } > $IDD.new/wlcpd.conf || exit 1
+         { echo "name = MHI2 CarPlay"; echo "model = MHI2-WCP"; echo "manufacturer = mhi2-wireless-carplay"; echo "device_id = $_i_d"
+           echo "bt_id = $_i_a"; } > $IDD.new/airplayd.conf || exit 1
+         { echo "name = MHI2 CarPlay"; echo "device_id = $_i_d"; } > $IDD.new/wlcp-bonjour.conf || exit 1
+         chmod 600 $IDD.new/wlcpd.conf $IDD.new/airplayd.conf $IDD.new/wlcp-bonjour.conf ) 2>/dev/null \
+       && test ! -e $IDD && mv $IDD.new $IDD 2>/dev/null; then
+        _i_a=; _i_d=; _i_s=
+        glog "identity: made from $_i_w ($IDD/wlcpd.conf, airplayd.conf, wlcp-bonjour.conf; values not logged)"
+        return 0
+    fi
+    _i_a=; _i_d=; _i_s=
+    rm -rf $IDD.new 2>/dev/null
+    g_idsay "$IDD could not be written: wlcpd, airplayd and wlcp-bonjour do not start"
+    return 1
+}
+# The check of identity/ (one awk, no value printed): only identity keys, each file at most IDMAX bytes; wlcpd needs name, model,
+# manufacturer, serial, firmware, hardware and a bt_addr; airplayd and wlcp-bonjour a name and a device_id, the same in both (the phone
+# matches them). Prints one line: "ok", "ok note <what>" or "bad <what>". A bt_id that is not bt_addr, a start_device_id that is not device_id or a wlcpd name that
+# is not airplayd's (an identity kept from an earlier install may hold such) is only a note: the daemons start.
+ID_AWK='function nv(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); if (length(s) >= 2 && substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"") s = substr(s, 2, length(s) - 2); return s }
+function mac(s,  t) { t = toupper(s); gsub(/[:-]/, "", t); if (length(t) != 12 || t ~ /[^0-9A-F]/) return ""; return t }
+BEGIN { K["wlcpd.conf"] = " name model manufacturer serial firmware hardware bt_addr start_device_id "
+        K["airplayd.conf"] = " name model manufacturer device_id bt_id "; K["wlcp-bonjour.conf"] = " name device_id host_name " }
+FNR == 1 { f = FILENAME; sub(/.*\//, "", f) }
+{ B[f] += length($0) + 1; l = $0; sub(/^[ \t]+/, "", l); sub(/[ \t\r]+$/, "", l) }
+l == "" || substr(l, 1, 1) == "#" { next }
+{ e = index(l, "="); if (e < 2) { bad = bad " " f ":line" FNR; next }
+  k = nv(substr(l, 1, e - 1)); if (index(K[f], " " k " ") == 0) { bad = bad " " f ":line" FNR; next }
+  V[f, k] = nv(substr(l, e + 1)); H[f, k] = 1 }
+END {
+    for (f in K) if (B[f] > IDMAX) bad = bad " " f ":size"
+    split("name model manufacturer serial firmware hardware", q, " ")
+    for (i = 1; i <= 6; i++) if (V["wlcpd.conf", q[i]] == "") bad = bad " wlcpd.conf:" q[i]
+    if (mac(V["wlcpd.conf", "bt_addr"]) == "") bad = bad " wlcpd.conf:bt_addr"
+    for (i = 0; i < 2; i++) { f = i ? "wlcp-bonjour.conf" : "airplayd.conf"
+        if (V[f, "name"] == "") bad = bad " " f ":name"
+        if (mac(V[f, "device_id"]) == "") bad = bad " " f ":device_id" }
+    if (V["airplayd.conf", "name"] != V["wlcp-bonjour.conf", "name"]) bad = bad " name(airplayd/wlcp-bonjour)"
+    if (mac(V["airplayd.conf", "device_id"]) != mac(V["wlcp-bonjour.conf", "device_id"])) bad = bad " device_id(airplayd/wlcp-bonjour)"
+    if (bad != "") { print "bad" bad; exit 0 }
+    n = ""
+    if (H["airplayd.conf", "bt_id"] && mac(V["airplayd.conf", "bt_id"]) != mac(V["wlcpd.conf", "bt_addr"])) n = n " bt_id!=bt_addr"
+    if (H["wlcpd.conf", "start_device_id"] && mac(V["wlcpd.conf", "start_device_id"]) != mac(V["airplayd.conf", "device_id"])) n = n " start_device_id!=device_id"
+    if (V["wlcpd.conf", "name"] != V["airplayd.conf", "name"]) n = n " name(wlcpd/airplayd)"
+    print "ok" (n == "" ? "" : " note" n)
+}'
+# g_ident: true when identity/ exists and checks (once per guard run); else false, at most one try per round (an awk check that
+# failed: again after 30 rounds)
+g_ident() {
+    test "$ID_OK" = yes && return 0
+    test "$ID_T" = "$T" && return 1
+    ID_T=$T
+    test $T -lt $ID_NEXT && return 1
+    if test ! -d $IDD; then
+        g_idgen || return 1
+    elif test -r $IDD/wlcpd.conf && test -r $IDD/airplayd.conf; then
+        g_idreal
+    fi
+    for _i_f in wlcpd airplayd wlcp-bonjour; do
+        if test ! -r $IDD/$_i_f.conf; then
+            g_idsay "$IDD/$_i_f.conf is missing or not readable: wlcpd, airplayd and wlcp-bonjour do not start"
+            ID_NEXT=$((T + 30))
+            return 1
+        fi
+    done
+    _i_r=`awk -v IDMAX=$IDMAX "$ID_AWK" $IDD/wlcpd.conf $IDD/airplayd.conf $IDD/wlcp-bonjour.conf 2>/dev/null`
+    case "$_i_r" in
+        ok|"ok note "*) ;;
+        bad*) g_idsay "$IDD is malformed ($_i_r): wlcpd, airplayd and wlcp-bonjour do not start"; ID_NEXT=$((T + 30)); return 1 ;;
+        *) g_idsay "$IDD could not be checked (awk): wlcpd, airplayd and wlcp-bonjour do not start"; ID_NEXT=$((T + 30)); return 1 ;;
+    esac
+    case "$_i_r" in "ok note "*) glog "identity: note:${_i_r#ok note} (kept as it is)" ;; esac
+    glog "identity: $IDD checked (values not logged)"
+    ID_OK=yes
+    ID_SAID=
+    return 0
+}
+# g_compose C: run/<name>.conf = the installed template + the identity lines (0600), written .new + mv
+g_compose() {
+    eval "_c_n=\$${1}_NAME _c_t=\$${1}_CONF _c_r=\$${1}_RUN"
+    test -d $RUND || mkdir -p $RUND 2>/dev/null
+    if ( umask 077; cat $_c_t $IDD/$_c_n.conf > $_c_r.new ) 2>/dev/null && chmod 600 $_c_r.new 2>/dev/null && mv -f $_c_r.new $_c_r 2>/dev/null; then
+        return 0
+    fi
+    rm -f $_c_r.new 2>/dev/null
+    g_idsay "$_c_r could not be written: $_c_n not started"
+    return 1
+}
+
 # a pid file NAME.pid of a daemon that no longer runs is removed when it names that very pid (the daemon could not do it itself)
 stale_pid() {
     _q_f=
@@ -363,6 +605,9 @@ g_start() {
         DIRTY=1
         return 1
     fi
+    g_ident || return 1
+    g_compose $1 || return 1
+    eval "_s_c=\$${1}_RUN"
     hb_clear $_s_n
     eval "${1}_HBV= ${1}_HBT=$T ${1}_HBOK=no"
     test "$1" = ap && ap_GS=
@@ -1217,6 +1462,7 @@ while :; do
     else
         g_check wd
     fi
+    test -z "$ID_CMP" && g_idcmp
     g_cpause
     g_gate
     g_status

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Draws the CarPlay OEM icon (our own artwork, no brand marks) as PNG files: swift tools/icon/oem_icon.swift OUTDIR
-// card/assets/oem-icon.png is the 180 px output (the phone scales it down).
+// card/assets/oem-icon.png is the 80 px output (the phone scales it): airplayd sends it inside the /info answer, which has to fit
+// its 16 KB buffer; the 180 px PNG (18.8 KB) made /info fail and the phone left every session (car visit 2026-12-11).
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -87,7 +88,7 @@ func waves(_ c: CGContext, cx: CGFloat, cy: CGFloat, r: CGFloat, color: CGColor,
 let white = rgb(255, 255, 255)
 let tealTop = rgb(30, 150, 160), tealBot = rgb(12, 80, 100)
 
-for px in [120, 180] {
+for px in [80, 120, 180] {
     // the CarPlay OEM icon: the car with Wi-Fi arcs (wireless CarPlay; a tap gives the screen back to the car)
     let c = makeCtx(px)
     background(c, tealTop, tealBot)

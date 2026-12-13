@@ -26,4 +26,16 @@ public interface SiPort {
 
     /** updateDeviceConnectionState(deviceId, state, method, valid=1) to the HMI through the factory notification path. */
     void reportState(int deviceId, int state, int method) throws Exception;
+
+    /**
+     * The factory SI last-connected list (SmartPhoneIntegrationPersistence), so the HMI connects our device without the
+     * "new device" popup ("always consent"): no entry with this address -> one is added with lastConnectionMethod =
+     * method; an entry with this address that is blacklisted or has another last method -> repaired in place (not
+     * blacklisted, last method = method; its place in the list is kept); else nothing is written. Returns a short text
+     * for the log, never the address.
+     * Car 2026-12-11: the popup came at every first connection after a restart. The factory compares entries by address
+     * only, and our device's address was the phone's AirPlay deviceID, which need not stay the same; since 2026-12-12 our
+     * device always has one fixed address (WlRuntime.CONSENT_ADDRESS), so one entry covers every wireless session.
+     */
+    String ensureKnown(int deviceId, String name, int type, String address, int method) throws Exception;
 }

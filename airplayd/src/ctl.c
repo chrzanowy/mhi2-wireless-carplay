@@ -268,7 +268,12 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
         return "ok";
     }
     if (!strcmp(w[0], "status")) {
+        size_t l;
+        int nm = info_car_night();
         media_status(t->m, reply, cap);
+        l = strlen(reply);
+        if (l + 1 < cap)
+            snprintf(reply + l, cap - l, " night=%s", nm < 0 ? "?" : nm ? "1" : "0");
         return reply;
     }
     if (!strcmp(w[0], "forget")) { /* from wlcpd (settings app): the pairing of a phone removed from the car's Bluetooth */
@@ -286,6 +291,13 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
         return cmd_audio(t, w, n);
     if (!strcmp(w[0], "hmi"))
         return cmd_hmi(t, w, n);
+    if (!strcmp(w[0], "night")) { /* the car's day/night from the HMI: kept for the next /info, sent to a running session */
+        if (n != 2 || (strcmp(w[1], "0") && strcmp(w[1], "1")))
+            return "err usage: night 0|1";
+        info_set_car_night(w[1][0] == '1');
+        ss = t->active ? t->active(t->ctx) : NULL;
+        return ss ? q(events_set_night_mode(&ss->ev, w[1][0] == '1')) : "ok";
+    }
     ss = t->active ? t->active(t->ctx) : NULL;
     if (!ss)
         return "err no session";
@@ -294,11 +306,6 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
         return q(events_force_keyframe(ev, n > 1 && !strcmp(w[1], "alt") ? t->c->alt.uuid : t->c->main.uuid));
     if (!strcmp(w[0], "ui") || !strcmp(w[0], "showui"))
         return q(events_request_ui(ev, n > 1 ? w[1] : NULL));
-    if (!strcmp(w[0], "night")) {
-        if (n != 2 || (strcmp(w[1], "0") && strcmp(w[1], "1")))
-            return "err usage: night 0|1";
-        return q(events_set_night_mode(ev, w[1][0] == '1'));
-    }
     if (!strcmp(w[0], "siri")) {
         if (n == 1)
             return q(events_request_siri(ev, EV_SIRI_DOWN) | events_request_siri(ev, EV_SIRI_UP));

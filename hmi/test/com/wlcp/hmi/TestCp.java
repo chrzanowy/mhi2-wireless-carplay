@@ -210,11 +210,14 @@ public final class TestCp {
             return (StandIn) cp.registered;
         }
 
+        boolean night;
+
         void start() throws Exception {
             standIn().setNotification(new int[] {9, 12}, GIVEN);
             ServiceConfiguration c = new ServiceConfiguration();
             c.xResolution = 800;
             c.yResolution = 480;
+            c.startInNightMode = night;
             standIn().startService(c);
             step();
         }
@@ -231,6 +234,7 @@ public final class TestCp {
         sessionKeys();
         routeGate();
         registrationOrder();
+        startNight();
         nativeWins();
         registrationRace();
         everyMethod();
@@ -282,6 +286,25 @@ public final class TestCp {
         check(!e.cpr.registered(), "route back to a: not registered");
     }
 
+    /** The car's day/night at the start of a session: ServiceConfiguration.startInNightMode -> "night 1|0" after "hmi start"
+     *  (the factory calls requestNightMode only on a change while connected). */
+    static void startNight() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(OFFER_B);
+        e.step();
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        e.night = true;
+        e.start();
+        check(e.cmds().equals("hmi start 800 480; night 1"), "started at night: night 1 after hmi start");
+        StandIn s = e.standIn();
+        s.requestNightMode(false);
+        e.step();
+        check(e.cmds().equals("night 0"), "a later change as before");
+    }
+
     static void registrationOrder() throws Exception {
         Env e = new Env();
         e.rt.attach(false);
@@ -294,7 +317,7 @@ public final class TestCp {
         check(e.ev().equals("state 22348 2 4; state 22348 1 4"), "the CarPlay service exists before SI says CONNECTED");
         e.start();
         checkEq(e.ev(), "cp updateMode " + MODE_KEYS + " (given)", "startService: the modes to the HMI through the given listener");
-        check(e.cmds().equals("hmi start 800 480"), "startService -> hmi start");
+        check(e.cmds().equals("hmi start 800 480; night 0"), "startService -> hmi start, then the car's day/night (day)");
         e.session.delete();
         e.step();
         check(e.ev().equals("state 22348 0 4; list []; cp unregister"), "session end: SI ends first, then the stand-in goes");
@@ -716,7 +739,7 @@ public final class TestCp {
         String ev = e.ev();
         check(ev.equals("cp updateMode S2 A2 | 3/0/1 1/0/0 2/2/0 (given); cp audioType 3"),
                 "started: audio resource at the device, then updateMainAudioType(telephony) (" + ev + ")");
-        check(e.cmds().equals("hmi start 800 480"), "no grant yet (pending)");
+        check(e.cmds().equals("hmi start 800 480; night 0"), "no grant yet (pending)");
         e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_TELEPHONY);
         e.step();
         check(e.cmds().equals("audio granted phone 3") && e.cpr.granted() == 3, "the HMI's answer -> audio granted phone");

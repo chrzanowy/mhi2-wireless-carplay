@@ -38,14 +38,10 @@ overlap ours. airplayd therefore gives everything back while a wired iPhone is t
 
 - Checked every 500 ms in the loop: the wired iPhone detection of wlcpd (`wired_ipod_dev` `/dev/ipod0` exists, an `ipod-*`
   entry in `wired_fs_dir` `/fs`, a regular file in `wired_pps_dir` `/ramdisk/pps/device` holding `vendor_id::0x05ac`; an empty
-  path turns that check off) and, with `wired_probe`, whether another process listens on `listen_port`: a non-blocking
-  `connect()` (100 ms each, at most every 2 s) to 127.0.0.1 and to every other local IPv4 address except the one we listen on
-  (reviews A-R1, B-R5). Nothing is bound, so the probe can never make the factory receiver find the port taken; a wildcard
-  listener answers on loopback, our own listener has only the hotspot address and is never probed.
-- Either one: airplayd tears down every session (streams, decoder, video layer, loop priority, ring owner, audio, HMI session
+  path turns that check off). The checks run in a thread of their own; the loop reads the last result.
+- A wired iPhone: airplayd tears down every session (streams, decoder, video layer, loop priority, ring owner, audio, HMI session
   file: as at a TEARDOWN), closes every control connection and the control listener, and binds nothing phone-facing until no
-  wired iPhone was seen for `wired_quiet_s` (6 s) and, when the factory receiver still held the port after the iPhone left, no
-  foreign listener for `wired_port_quiet_ms` (1500 ms). The loopback ports (`ctl_port`, `hmi_nudge_port`)
+  wired iPhone was seen for `wired_quiet_s` (6 s). The loopback ports (`ctl_port`, `hmi_nudge_port`)
   stay: they are ours, not the factory receiver's.
 - Without a cable it binds the control listener on the current IPv4 address of `listen_if` (resolved every 500 ms; none =
   nothing bound, a new address = everything closed and bound again); session sockets bind the same address.
@@ -56,8 +52,7 @@ overlap ours. airplayd therefore gives everything back while a wired iPhone is t
 Log lines (for people; the supervisor keys the gate on the state file below): `airplayd started: port <listen_port> (listening
 on <listen_if>|the configured address)` after every successful listen (at start
 and after every return), and `airplayd stopped listening: <reason>` whenever the listener is closed, `<reason>` one of `wired
-iPhone: device node`, `wired iPhone: /fs entry`, `wired iPhone: PPS device object`, `another receiver listens on the control
-port`, `no address on the hotspot interface`, `daemon stops`. (A changed hotspot address rebinds without these lines.)
+iPhone: device node`, `wired iPhone: /fs entry`, `wired iPhone: PPS device object`, `no address on the hotspot interface`, `daemon stops`. (A changed hotspot address rebinds without these lines.)
 
 State file `receiver_state_path` (default `/ramdisk/wlcp/receiver-state`, empty = not written), written by airplayd with
 `.new` + rename at every change, removed at exit, at most 256 bytes, `key=value` lines, LF, unknown keys to be ignored:
@@ -236,7 +231,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `button home` / `button back` | knob report with AC Home / AC Back, then 0 |
 | `button siri` | `requestSiri` siriAction 2 (down) then 3 (up) |
 | `siri [down\|up]` | `requestSiri` 2 and 3; or only 2 or only 3 |
-| `night 0\|1` | `setNightMode` nightMode false / true |
+| `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true. `status` ends in `night=0\|1\|?` |
 | `ui [URL]`, `showui [URL]` | `requestUI` (params.url when given) |
 | `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display |
 | `modes screen\|audio take\|untake\|borrow\|unborrow [user\|nice]` | `changeModes` for that resource; the optional word is the HMI's transfer priority (`user` → transferPriority 500 userInitiated, `nice` → 100 niceToHave); without it a take is 100 and a borrow 500 (as before). Constraints unchanged (take: take/borrow/unborrow 100; borrow: unborrow 500) |
@@ -459,8 +454,8 @@ is logged and never stops the daemon. On other systems nothing is set and one li
 
 - `tune_path` (default `/mnt/persist/wlcp/airplayd-tune.conf`, "" = off): read once at start after the config and the `-o`
   overlays (`airplayd -n` does not read it). Only `prio_main`, `prio_video_thread`, `prio_cluster`, `prio_audio`,
-  `prio_audio_writer`, `prio_audio_reader` (at most 30 each), `audio_latency_ms`, `audio_jitter_ms`, `alt_audio_min_ms`, `music_servo_max_ppm`, `keyframe_min_ms`,
-  `alt_keyframe_frames`, `queue_max_age_ms`, `main_keyframe_frames`, `main_fps`, `alt_fps`, `cluster_owner_idle_ms` and `wired_probe` are taken: `tuning overlay applied: key=value key=value ...` (all numbers, none private). Other keys:
+  `prio_audio_writer`, `prio_audio_reader` (at most 30 each), `audio_latency_ms`, `audio_jitter_ms`, `alt_audio_min_ms`, `call_audio_min_ms`, `music_servo_max_ppm`, `keyframe_min_ms`,
+  `alt_keyframe_frames`, `queue_max_age_ms`, `main_keyframe_frames`, `main_fps`, `alt_fps` and `cluster_owner_idle_ms` are taken: `tuning overlay applied: key=value key=value ...` (all numbers, none private). Other keys:
   `tuning overlay: keys not tunable there, ignored: <names>` (never their values). Only a regular file is read, opened without
   blocking. A damaged file (a bad value, a priority above 30, a line without `=`, a line too long, more than 4 KB, not a regular
   file, or a result that does not validate) changes nothing: `tuning overlay ignored, nothing of it applied (<why>)`.
@@ -487,5 +482,5 @@ is logged and never stops the daemon. On other systems nothing is set and one li
 - The stand-in `DSICarplay` of `wl` maps the HMI's calls onto these commands (the full table is in hmi/DESIGN.md, "Phase 2"):
   `postTouchEvent` → `touch`, `postRotaryEvent` → `knob rotate`, `postButtonEvent` → `button`/`knob`/`siri`, `requestNightMode` →
   `night`, `requestSIRIAction` → `siri`, `requestUI`/`requestUI2` → `showui`, `requestModeChange` → `modes`, `startService` →
-  `hmi start`.
+  `hmi start`, then `night 1|0` from its `startInNightMode` (the factory sends `requestNightMode` only on a change while connected).
 - Holding stream 100 back until the HMI granted the source: not done; the car will show whether it is needed.

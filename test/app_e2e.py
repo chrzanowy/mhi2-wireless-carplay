@@ -98,7 +98,7 @@ put(ap_conf, '\n'.join([
     'listen_addr = 127.0.0.1', 'listen_port = %d' % PORT, 'ctl_port = %d' % CTL, 'hmi_nudge_port = 0', 'hmi_audio_port = 0',
     'pi_file = %s/pi' % PAIR, 'pk_file = %s/pk.hex' % PAIR, 'ltsk_file = %s/ltsk' % PAIR, 'peers_file = ' + PEERS,
     'bt_phone_path = ' + BTPHONE, 'wired_ipod_dev = ', 'wired_fs_dir = ' + os.path.join(WORK, 'fs'),
-    'wired_pps_dir = ' + os.path.join(WORK, 'pps'), 'wired_probe = no', 'receiver_state_path = ' + RSTATE,
+    'wired_pps_dir = ' + os.path.join(WORK, 'pps'), 'receiver_state_path = ' + RSTATE,
     'heartbeat_path = ' + os.path.join(WORK, 'airplayd.hb'), 'phone_gone_path = ', 'bt_release_path = ', 'bt_reopen_path = ',
     # airplayd's own HMI session file stays out of the way: the test fakes the one wlcpd reads
     'hmi_session_path = ' + os.path.join(WORK, 'air-session'), 'hmi_request_path = ' + os.path.join(WORK, 'air-request'),

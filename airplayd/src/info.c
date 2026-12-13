@@ -282,6 +282,18 @@ static void png_size(const uint8_t *p, size_t n, unsigned *w, unsigned *h)
     }
 }
 
+static int g_car_night = -1;
+
+void info_set_car_night(int night)
+{
+    g_car_night = night < 0 ? -1 : night != 0;
+}
+
+int info_car_night(void)
+{
+    return g_car_night;
+}
+
 long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t *out, size_t cap)
 {
     static bpw_node nodes[512];
@@ -290,6 +302,7 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
     bp_writer w;
     uint32_t root, arr;
     size_t tl;
+    int night = g_car_night >= 0 ? g_car_night : c->night_mode;
     bpw_init(&w, nodes, sizeof nodes / sizeof nodes[0], arena, sizeof arena);
     root = bpw_dict(&w);
     bpw_put_str(&w, root, "sourceVersion", c->source_version);
@@ -312,7 +325,7 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
         bpw_put_str(&w, root, "pi", pi);
     if (pk && c->info_pk)
         bpw_put_data(&w, root, "pk", pk, 32);
-    bpw_put_bool(&w, root, "nightMode", c->night_mode);
+    bpw_put_bool(&w, root, "nightMode", night);
     bpw_put_bool(&w, root, "rightHandDrive", c->right_hand_drive);
     bpw_put_bool(&w, root, "keepAliveLowPower", c->keepalive_low_power);
     bpw_put_bool(&w, root, "keepAliveSendStatsAsBody", c->keepalive_stats_as_body);
@@ -326,9 +339,9 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
     bpw_add(&w, arr, bpw_str(&w, "enhancedRequestCarUI"));
     bpw_put(&w, root, "extendedFeatures", arr);
     arr = bpw_array(&w);
-    bpw_add(&w, arr, display(&w, &c->main, STREAM_TYPE_MAIN_SCREEN, c->night_mode));
+    bpw_add(&w, arr, display(&w, &c->main, STREAM_TYPE_MAIN_SCREEN, night));
     if (c->alt.enable)
-        bpw_add(&w, arr, display(&w, &c->alt, STREAM_TYPE_ALT_SCREEN, c->night_mode));
+        bpw_add(&w, arr, display(&w, &c->alt, STREAM_TYPE_ALT_SCREEN, night));
     bpw_put(&w, root, "displays", arr);
     arr = bpw_array(&w);
     tl = info_touch_descriptor(c->main.width, c->main.height, touch, sizeof touch);

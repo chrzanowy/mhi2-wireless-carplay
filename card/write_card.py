@@ -165,6 +165,8 @@ def plan(tree, card, archive):
     if wl:
         raise Refused("not a WL card: " + "; ".join(wl))
     for dirpath, dirnames, filenames in os.walk(card):
+        if os.path.samefile(dirpath, card):
+            dirnames[:] = [d for d in dirnames if d not in V.VOLUME_META_DIRS]     # macOS's own: never ours, never walked
         for n in dirnames + filenames:
             if os.path.islink(os.path.join(dirpath, n)):
                 raise Refused("symbolic link on the card: %s" % os.path.relpath(os.path.join(dirpath, n), card))
@@ -198,7 +200,7 @@ def plan(tree, card, archive):
     remove = sorted(r for r in old if r not in new and not V.is_kept(r))
     gone = set(remove)
     dirs = prune_dirs(card, {(card / r).parent for r in remove}, gone=gone, dry=True)
-    unlisted_kept = sorted(r for r in V.files_on(card) if V.is_kept(r) and r not in old)
+    unlisted_kept = sorted(r for r in V.files_on(card) if V.is_kept(r) and not V.is_volume_meta(r) and r not in old)
     # wlcp-private/ files of the tree are never copied: say when the card's differ (or are missing)
     private_notes = []
     for r in sorted(r for r in V.files_on(tree) if r.startswith(V.PRIVATE + "/")):

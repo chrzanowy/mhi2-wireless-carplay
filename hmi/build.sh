@@ -4,7 +4,8 @@
 # DSICarplay of route B, audio grants, hotspot, all registered at run time, no further patched class) from the exact
 # MU1161 smartphoneintegration HsmTarget. Pattern and tools from the sister project's ui/build.sh (see DESIGN.md).
 #   ASM_DIR=/path/to/asm-9.7 PMCP_EXT_SRC=<CP's ui/src/com/pmcp/ui/ext> hmi/build.sh <converted MU1161 lsd.jar> <fresh work dir>
-# PMCP_EXT_SRC: CP's pmcp-ui extension point API 1 sources (read only; the six interfaces, not Pages.java). They are compiled
+# PMCP_EXT_SRC: CP's pmcp-ui extension point sources, API 1 or API 2 (read only; the six interfaces and Page2 if there,
+# not Pages.java). They are compiled
 # into a build-only class path for SettingsEntry, RefCheck, Verify and the host tests and are never put into the wl JAR: on the
 # unit these types come from the pmcp-ui JAR.
 # Requires JDK 11+ (javac --release 8; host tests) and Python 3. JAVA_HOME may select the JDK. Writes only into the work
@@ -60,7 +61,11 @@ echo "== 1. helpers (Java 8 language against the unit's own classes) and the pat
 EXT_SRC=$(cd "$PMCP_EXT_SRC" && pwd)
 for f in MenuExtension MenuHost Entry Page Row ChoiceListener; do [ -f "$EXT_SRC/$f.java" ] || fail "no $f.java in PMCP_EXT_SRC"; done
 grep -q 'int API = 1;' "$EXT_SRC/MenuHost.java" || fail "PMCP_EXT_SRC is not API 1"
-"$JAVAC" --release 8 -g:none -Xlint:-options -nowarn -d "$W/ext" "$EXT_SRC"/{MenuExtension,MenuHost,Entry,Page,Row,ChoiceListener}.java
+# Page2 (API 2, scrolling pages) when PMCP_EXT_SRC has it: build-only as well; wl names it only as a string
+# (SettingsEntry.hostApi), so the JAR is the same with API 1 or API 2 sources; the tests then check the API 2 choice
+EXT_FILES=("$EXT_SRC"/{MenuExtension,MenuHost,Entry,Page,Row,ChoiceListener}.java)
+[ ! -f "$EXT_SRC/Page2.java" ] || EXT_FILES+=("$EXT_SRC/Page2.java")
+"$JAVAC" --release 8 -g:none -Xlint:-options -nowarn -d "$W/ext" "${EXT_FILES[@]}"
 "$JAVAC" --release 8 -g:none -Xlint:-options -nowarn -cp "$STOCK_JAR:$W/ext" -d "$W/helpers" "$H"/src/com/wlcp/hmi/*.java
 "$JAVAC" -g:none -nowarn -cp "$CP" -d "$W/tools" "$H"/buildtools/*.java "$H"/patcher/*.java
 "$JAVA" -cp "$TOOLS_CP" PatchSiHook "$W/stock" "$W/helpers" "$W/patched"
@@ -128,6 +133,7 @@ echo "   OSGi/listener/WLAN side, a UDP socket as airplayd)"
 "$JAVA" -Xverify:all -cp "$W/tests:$JAR:$STOCK_JAR" com.wlcp.hmi.TestWl
 "$JAVA" -Xverify:all -cp "$W/tests:$JAR:$STOCK_JAR" com.wlcp.hmi.TestCp
 "$JAVA" -Xverify:all -cp "$W/tests:$JAR:$STOCK_JAR" com.wlcp.hmi.TestBt
+"$JAVA" -Xverify:all -cp "$W/tests:$JAR:$STOCK_JAR" com.wlcp.hmi.TestBtRe
 "$JAVA" -Xverify:all -cp "$W/tests:$JAR:$STOCK_JAR:$W/ext" com.wlcp.hmi.TestApp "$H/../test/fixtures/settings" "$JAR" "$W/ext"
 
 echo "== 5. the guard executed: hooked methods complete without WlHook, with a throwing one, and call order"

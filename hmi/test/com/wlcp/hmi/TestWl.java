@@ -63,6 +63,15 @@ public final class TestWl {
             events.add("list " + describe(list));
         }
 
+        final List<String> seeds = new ArrayList<>();
+        RuntimeException failSeed;
+
+        public String ensureKnown(int deviceId, String name, int type, String address, int method) {
+            if (failSeed != null) throw failSeed;
+            seeds.add(deviceId + ":" + name + ":" + type + ":" + address + ":" + method + " before list " + events.size());
+            return "added with last method " + method;
+        }
+
         public void reportState(int deviceId, int state, int method) {
             Object[] args = {deviceId, state, method, 1};
             if (reentrant && listener != null) check(listener.before(SIL, 0, ID_STATE, args), "own state passes");
@@ -157,7 +166,7 @@ public final class TestWl {
 
     static final String OFFER = "v=1\nid=s1\nstate=offered\nname=Test iPhone\nbt=a1b2c3d4e5f6\n";
     static final String UP = "v=1\nid=s1\nstate=up\nname=Test iPhone\nbt=A1:B2:C3:D4:E5:F6\n";
-    static final String OURS = "22348:Test iPhone:2:A1:B2:C3:D4:E5:F6:4";
+    static final String OURS = "22348:Test iPhone:2:02:57:4C:43:50:01:4";
 
     public static void main(String[] args) throws Exception {
         sessionParsing();
@@ -175,6 +184,8 @@ public final class TestWl {
         hfpDrop();
         factoryBt();
         logFiles();
+        consentSeed();
+        factoryConsent();
         System.out.println("WL_HOST_TESTS_PASS " + checks);
     }
 
@@ -837,4 +848,134 @@ public final class TestWl {
         f.log("gone");
         check(log.length() == before, "log: marker gone, nothing written");
     }
+
+    /** Car 2026-12-11: the factory "new device" popup after every restart; since 2026-12-12 our device has one fixed
+     *  address (WlRuntime.CONSENT_ADDRESS) and is made known in the factory last-connected list (SiPort.ensureKnown) before
+     *  it is listed, once per session, switch SI_SEED_OFF. */
+    static void consentSeed() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.port.take();
+        e.writeSession(OFFER);
+        e.step();
+        check(e.port.seeds.size() == 1 && e.port.seeds.get(0).equals(WlRuntime.DEVICE_ID + ":Test iPhone:2:02:57:4C:43:50:01:4 before list 0"),
+                "seed: the fixed address with method 4, before the list: " + e.port.seeds);
+        check(e.port.take().equals("list [" + OURS + "]"), "seed: our device listed with the fixed address");
+        check(e.read(e.log).contains("consent list: added with last method 4") && !e.read(e.log).contains("A1:B2")
+                && !e.read(e.log).contains("4C:43"), "seed: logged, no address");
+        e.writeSession(UP);
+        e.step();
+        check(e.port.seeds.size() == 1, "seed: once per session (offered -> up)");
+        e.session.delete();
+        e.step();
+        e.writeSession(OFFER.replace("id=s1", "id=s2"));
+        e.step();
+        check(e.port.seeds.size() == 2 && e.port.seeds.get(1).contains(":02:57:4C:43:50:01:4 "), "seed: again for a new session: " + e.port.seeds);
+        e.session.delete();
+        e.step();
+        e.writeSession(OFFER.replace("id=s1", "id=s3").replace("bt=a1b2c3d4e5f6", "bt=0a0b0c0d0e0f").replace("Test iPhone", "Other"));
+        e.step();
+        check(e.port.seeds.size() == 3 && e.port.seeds.get(2).startsWith(WlRuntime.DEVICE_ID + ":Other:2:02:57:4C:43:50:01:4 before list "),
+                "seed: another phone, the same fixed address: " + e.port.seeds);
+
+        Env f = new Env();
+        new File(f.kill.getParentFile(), WlRuntime.SEED_SWITCH).createNewFile();
+        f.rt.attach(false);
+        f.port.take();
+        f.writeSession(OFFER);
+        f.step();
+        check(f.port.seeds.isEmpty() && f.port.take().equals("list [" + OURS + "]") && f.read(f.log).contains("SI_SEED_OFF"),
+                "seed switch off: nothing added, list as before");
+
+        Env g = new Env();
+        g.port.failSeed = new IllegalStateException("factory says no");
+        g.rt.attach(false);
+        g.port.take();
+        g.writeSession(OFFER);
+        g.step();
+        check(g.port.take().equals("list [" + OURS + "]") && g.read(g.log).contains("consent list: failed: java.lang.IllegalStateException"),
+                "seed failure: logged, our device listed as before");
+    }
+
+    /** FactorySi.ensureKnown and ConsentList.read against the real factory SmartPhoneIntegrationPersistence (10 slots,
+     *  placeholder "empty", newest first): add once, leave a known entry unwritten, repair a blacklisted one in place. */
+    static void factoryConsent() throws Exception {
+        java.lang.reflect.Field uf = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        uf.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) uf.get(null);
+        FactorySi si = new FactorySi();
+        de.vw.mib.asl.internal.smartphoneintegration.common.SmartPhoneIntegrationHelper.setTarget(null);
+        check(si.ensureKnown(WlRuntime.DEVICE_ID, "x", 2, WlRuntime.CONSENT_ADDRESS, 4).startsWith("no SI target yet")
+                && ConsentList.read() == null, "no SI target: nothing done, page n/a");
+        // the factory's write trigger: count writeViaDsi calls
+        final int[] writes = {0};
+        Object api = java.lang.reflect.Proxy.newProxyInstance(TestWl.class.getClassLoader(),
+                new Class<?>[] {de.vw.mib.asl.framework.api.persistence.ASLPersistenceAPI.class}, (o, m, a) -> {
+                    if (m.getName().equals("writeViaDsi")) writes[0]++;
+                    return null;
+                });
+        java.lang.reflect.Field pf = de.vw.mib.asl.framework.api.persistence.ASLPersistenceFactory.class.getDeclaredField("persistenceApiInstance");
+        pf.setAccessible(true);
+        pf.set(null, api);
+        de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget t =
+                (de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget) unsafe.allocateInstance(
+                        de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget.class);
+        // the target's logger (a field of a framework superclass): tracing off
+        Object logger = java.lang.reflect.Proxy.newProxyInstance(TestWl.class.getClassLoader(),
+                new Class<?>[] {de.vw.mib.log4mib.Logger.class}, (o, m, a) -> m.getReturnType() == boolean.class ? Boolean.FALSE : null);
+        boolean loggerSet = false;
+        for (Class<?> k = t.getClass(); k != null && !loggerSet; k = k.getSuperclass()) {
+            for (java.lang.reflect.Field lf : k.getDeclaredFields()) {
+                if (lf.getName().equals("logger") && !java.lang.reflect.Modifier.isStatic(lf.getModifiers())) {
+                    lf.setAccessible(true);
+                    lf.set(t, logger);
+                    loggerSet = true;
+                }
+            }
+        }
+        check(loggerSet, "the target's logger field found");
+        de.vw.mib.asl.internal.smartphoneintegration.persistence.SmartPhoneIntegrationPersistence p =
+                new de.vw.mib.asl.internal.smartphoneintegration.persistence.SmartPhoneIntegrationPersistence(t);
+        java.lang.reflect.Field sp = de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget.class.getDeclaredField("persistence");
+        sp.setAccessible(true);
+        sp.set(null, p);
+        de.vw.mib.asl.internal.smartphoneintegration.common.SmartPhoneIntegrationHelper.setTarget(t);
+        try {
+            check(ConsentList.read().length == 0 && p.getLastConnectedDevicesList().length == 10, "fresh list: 10 placeholder slots, none shown");
+            // a wired phone known before
+            de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended wired =
+                    new de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended(
+                            new org.dsi.ifc.smartphoneintegration.Device(7, "Wired", 1, "usb-serial-1", 4));
+            wired.setLastConnectionMethod(4);
+            p.updateLastConnectedDevices(wired);
+            writes[0] = 0;
+            String r = si.ensureKnown(WlRuntime.DEVICE_ID, "Test iPhone", 2, WlRuntime.CONSENT_ADDRESS, 4);
+            de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended[] l = p.getLastConnectedDevicesList();
+            check(r.equals("added with last method 4 (1 other entries)") && l.length == 10 && l[0].getDeviceAddress().equals(WlRuntime.CONSENT_ADDRESS)
+                    && l[0].getLastConnectionMethod() == 4 && !l[0].isBlacklisted() && l[1] == wired && writes[0] == 1,
+                    "added at the front, wired kept, the factory write started: " + r + " writes " + writes[0]);
+            r = si.ensureKnown(WlRuntime.DEVICE_ID, "Other", 2, WlRuntime.CONSENT_ADDRESS, 4);
+            check(r.equals("already listed with last method 4") && writes[0] == 1, "known: nothing written: " + r);
+            // the HMI moved the wired phone to the front, then blacklisted ours (e.g. "No" in some factory popup)
+            p.updateLastConnectedDevices(wired);
+            l = p.getLastConnectedDevicesList();
+            l[1].setBlacklisted(true);
+            l[1].setLastConnectionMethod(8);   // (the factory stores 2 as 4)
+            writes[0] = 0;
+            r = si.ensureKnown(WlRuntime.DEVICE_ID, "Test iPhone", 2, WlRuntime.CONSENT_ADDRESS, 4);
+            l = p.getLastConnectedDevicesList();
+            check(r.equals("repaired (was last method 8, blacklisted; now 4)") && l[0] == wired && l[1].getDeviceAddress().equals(WlRuntime.CONSENT_ADDRESS)
+                    && !l[1].isBlacklisted() && l[1].getLastConnectionMethod() == 4 && writes[0] == 1 && p.isDirty(),
+                    "repaired in place, order kept, written: " + r);
+            ConsentList.Entry[] c = ConsentList.read();
+            check(c.length == 2 && c[0].address.equals("usb-serial-1") && c[1].address.equals(WlRuntime.CONSENT_ADDRESS) && c[1].lastMethod == 4
+                    && !c[1].blacklisted, "the page reads the two real entries");
+            check(AppModel.consentLabel(c[1]).equals("Wireless CarPlay (all phones)"), "our entry has its own label");
+        } finally {
+            de.vw.mib.asl.internal.smartphoneintegration.common.SmartPhoneIntegrationHelper.setTarget(null);
+            sp.set(null, null);
+            pf.set(null, null);
+        }
+    }
+
 }

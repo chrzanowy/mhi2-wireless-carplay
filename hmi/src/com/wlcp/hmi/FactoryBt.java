@@ -52,7 +52,7 @@ final class FactoryBt implements BtPort {
     private volatile boolean sawDevice;   // a trusted read returned a device: ASLPhoneData is initialised
 
     /** The registered phone Bluetooth target, null when the phone module is not up. */
-    private static Target phoneTarget() {
+    static Target phoneTarget() {
         if (ServiceManager.eventMain == null) return null;
         Target t = ServiceManager.eventMain.getEventDispatcher().getTarget(PHONE_BT_TARGET);
         return t != null && PHONE_BT_TARGET_CLASS.equals(t.getClass().getName()) ? t : null;

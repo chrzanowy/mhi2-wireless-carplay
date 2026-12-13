@@ -10,8 +10,9 @@
 #                               the staged installs before visit 4 and a half-finished install): /mnt/app/eso/bin/apps/btstack becomes
 #                               the wrapper (the factory btstack kept as /mnt/app/wlcp/bt/real/btstack, verified against the pin of
 #                               this card), /mnt/app/wlcp/bt gets the bridge library, wlcpd, airplayd, wlcp-bonjour, wlcp-guard and
-#                               their configs; the last step is /mnt/persist/wlcp/ENABLED. Switches, the pairing identity
-#                               (/mnt/persist/wlcp/pairing) and the logs stay. See "WL install" below for the order and the defaults.
+#                               their config templates; the last step is /mnt/persist/wlcp/ENABLED. Switches, the pairing identity
+#                               (/mnt/persist/wlcp/pairing), the per-car identity (/mnt/persist/wlcp/identity) and the logs stay.
+#                               See "WL install" below for the order, the defaults and the identity.
 #   wlcp.sh wl-status           read-only: install, Bluetooth wrapper and its crash guard, daemons, firewall, switches, hotspot, logs
 #   wlcp.sh wl-reset            asks wlcp-guard (reset request file) to stop and start airplayd, wlcp-bonjour and wlcpd again, clear
 #                               its crash latches and the HMI session; Bluetooth is not touched
@@ -23,7 +24,12 @@
 #                               firewall already opens to hotspot clients) running the unit's own telnetd; volatile, no firewall change
 #   wlcp.sh switch NAME         toggles the switch file of NAME in /mnt/persist/wlcp and shows every switch (list: SWITCHES below)
 #   wlcp.sh wl-uninstall        ENABLED deleted first, the guard and the daemons stopped, the factory btstack back (verified),
-#                               /mnt/app/wlcp/bt deleted; switches, pairing and logs stay
+#                               /mnt/app/wlcp/bt deleted; switches, pairing, the per-car identity and logs stay (/mnt/persist/wlcp)
+#
+# As a sub-installer of the joint installer: "/bin/ksh <card>/pmcp/payload/wlcp/wlcp.sh ACTION" (wl-install, wl-uninstall, wl-status,
+# logs-clear). Every action is non-interactive, finds its files from its own path ($0), ends with exit status 0 when done and prints
+# exactly one result line: one ending in _OK (WL_INSTALL_OK, WLCP_UNINSTALL_OK, WLCP_STATUS_OK, WLCP_LOGS_CLEAR_OK, ...) or
+# WLCP_FAIL=REASON (exit status 1).
 #
 # What protects the car at run time stays in the installed files, not in this script: the bridge library's own identity check of
 # btstack, the wrapper's crash guard (a btstack that dies within 90 s, or a second start in one boot, runs the factory file until
@@ -55,6 +61,8 @@ STOCK_BT_SIZE="@@STOCK_BT_SIZE@@"
 HASHMAP='
 @@HASHMAP@@
 '
+# The check of a per-car identity: the same awk program as wlcp-guard's (copied from unit/wlcp-guard.sh by the card builder)
+@@ID_AWK@@
 # "DIR sha256 size" of bt/wlcpd.conf as WL install composes it: the card's config plus the line "uaputl_path = DIR/uaputl" for the
 # first DIR here that holds an executable uaputl.
 WLCPD_UAP='
@@ -480,6 +488,18 @@ hs_say() {
 # bt/INSTALLED (written by the install, used only by verify and WL status, never to refuse anything): "version V", "date D", then
 # "file SHA1 SIZE PATH" for every installed file (PATH as the unit sees it).
 # Volatile files of the wrapper: /ramdisk/wlcp bt-pending, bt-off, bt-last, bt-count, bt-wrapper.log; of the library: bthook.log.
+# The per-car identity (names, Bluetooth address, device ID) is never on a card: /mnt/persist/wlcp/identity/{wlcpd,airplayd,
+# wlcp-bonjour}.conf hold only its lines (0600) and wlcp-guard adds them to the installed templates at every start of a daemon (or
+# makes identity/ from the unit's Bluetooth address when it is missing). WL install over an earlier install whose configs still
+# carry the identity (cards before the templates) first copies those lines, byte for byte, into identity/ (only when identity/ does
+# not exist yet; before anything is replaced), so the phones stay paired. identity/ is never changed or deleted by this script.
+IDD="$PERSIST/identity"
+ID_KEYS_wlcpd=" name model manufacturer serial firmware hardware bt_addr start_device_id "
+ID_KEYS_airplayd=" name model manufacturer device_id bt_id "
+ID_KEYS_bonjour=" name device_id host_name "
+# KEYS FILE: the lines of FILE whose key is one of KEYS, as they are (byte for byte; a last line without LF gets one)
+ID_PICK='{ l = $0; sub(/^[ \t]+/, "", l); e = index(l, "="); if (e < 2 || substr(l, 1, 1) == "#") next
+  k = substr(l, 1, e - 1); sub(/[ \t]+$/, "", k); if (index(K, " " k " ")) print }'
 DEFAULT_ON_FRESH="@@DEFAULT_ON_FRESH@@"
 DEFAULT_ON_UPDATE="@@DEFAULT_ON_UPDATE@@"
 INSTALLED="$BTDIR/INSTALLED"
@@ -724,6 +744,41 @@ wl_defaults() {
     return 0
 }
 
+# wl_identity: before anything is replaced: identity/ kept when it exists; else made from the identity lines of the installed configs
+# when they hold a complete identity (an install from before the templates); else left to wlcp-guard. ID_NOTE says which. False only
+# when the copy could not be written (then nothing else may change: the old configs are the only copy of that identity).
+wl_identity() {
+    if [ -d "$IDD" ]; then ID_NOTE="kept as it is ($IDD)"; return 0; fi
+    rm -rf "$IDD.new" 2>/dev/null
+    if [ ! -f "$BTDIR/wlcpd.conf" ] || [ ! -f "$BTDIR/airplayd.conf" ] || [ ! -f "$BTDIR/wlcp-bonjour.conf" ]; then
+        ID_NOTE="none yet: wlcp-guard makes it from the unit's Bluetooth address at the next start"; return 0
+    fi
+    ( umask 077; mkdir "$IDD.new" ) 2>/dev/null || return 1
+    for _y_n in wlcpd airplayd wlcp-bonjour; do
+        case $_y_n in wlcpd) _y_k=$ID_KEYS_wlcpd ;; airplayd) _y_k=$ID_KEYS_airplayd ;; *) _y_k=$ID_KEYS_bonjour ;; esac
+        { wawk -v K="$_y_k" "$ID_PICK" "$BTDIR/$_y_n.conf" > "$IDD.new/$_y_n.conf"; } 2>/dev/null || { rm -rf "$IDD.new" 2>/dev/null; return 1; }
+        chmod 600 "$IDD.new/$_y_n.conf" 2>/dev/null || { rm -rf "$IDD.new" 2>/dev/null; return 1; }
+    done
+    _y_r=`wawk -v IDMAX=2048 "$ID_AWK" "$IDD.new/wlcpd.conf" "$IDD.new/airplayd.conf" "$IDD.new/wlcp-bonjour.conf" 2>/dev/null`
+    case "$_y_r" in
+        ok|"ok note "*) ;;
+        *)  rm -rf "$IDD.new" 2>/dev/null
+            ID_NOTE="none yet: the installed configs hold no complete identity (${_y_r:-not checked}); wlcp-guard makes one from the unit's Bluetooth address at the next start"
+            return 0 ;;
+    esac
+    mv "$IDD.new" "$IDD" 2>/dev/null || { rm -rf "$IDD.new" 2>/dev/null; return 1; }
+    [ -f "$IDD/wlcpd.conf" ] && [ -f "$IDD/airplayd.conf" ] && [ -f "$IDD/wlcp-bonjour.conf" ] || return 1
+    ID_NOTE="kept from the earlier install's configs ($IDD; the phones stay paired)"
+    return 0
+}
+
+# id_status: one line about the identity (never a value)
+id_status() {
+    if [ -d "$IDD" ]; then say "  identity: $IDD exists (values not shown)"
+    elif [ -s "$PERSIST/bt-local-addr" ]; then say "  identity: not made yet (the Bluetooth address is known: wlcp-guard makes it at its next round)"
+    else say "  identity: not made yet (waiting for the Bluetooth address from the bridge library in btstack: WL install, then a restart)"; fi
+}
+
 wl_fail() {     # a failed staging: nothing was changed, the staging goes, then the failure
     rm -f "$WRD/bt-op.pid" 2>/dev/null
     rm -rf "${ROOT:?}/.bt-new" 2>/dev/null
@@ -814,6 +869,9 @@ IEOF
 $MANIFEST
 IEOF
     } > "$NEWB/INSTALLED" 2>/dev/null && chmod 644 "$NEWB/INSTALLED" || wl_fail "INSTALL_RECORD_NOT_WRITTEN"
+    # the per-car identity, before anything is replaced (see the head of this section)
+    wl_identity || wl_fail "IDENTITY_NOT_WRITTEN (nothing was changed)"
+    say "  identity: $ID_NOTE"
     flush     # every staged file is on the disk before anything that is live changes (review F14)
     # 3. WL off: the wrapper does nothing from now on, the guard ends with its daemons
     say "Switching WL off for the update"
@@ -839,6 +897,7 @@ IEOF
     wl_old_markers
     [ $WL_OLD -gt 0 ] && say "  $WL_OLD marker file(s) of the staged installs before visit 4 deleted (stage-ok, bt-ok, bt-trial)"
     if [ -e "$PERSIST/BT_DISABLED" ]; then rm -f "$PERSIST/BT_DISABLED" 2>/dev/null; say "  BT_DISABLED (the rescue card's switch) deleted: this install switches WL on again"; fi
+    rm -f "$PERSIST/WIRED_PROBE_OFF" 2>/dev/null # the switch of airplayd's removed wired probe (2026-12-11): nothing reads it now
     wl_defaults
     rm -f "$WRD/bt-op.pid" 2>/dev/null
     touch "$PERSIST/ENABLED" 2>/dev/null
@@ -876,7 +935,7 @@ do_wl_uninstall() {
     wl_state
     [ "$WLSYS" = off ] || fail "POST_UNINSTALL_STATE_$WLSYS"
     say "WLCP_UNINSTALL_OK (factory btstack verified: sha256 $STOCK_BT_SHA)"
-    say "Switches, the pairing identity and the logs stay in /mnt/persist/wlcp and /mnt/app/wlcp/logs (logs-clear deletes the logs)."
+    say "Switches, the pairing identity, the per-car identity and the logs stay in /mnt/persist/wlcp and /mnt/app/wlcp/logs (logs-clear deletes the logs)."
     say "Restart the unit: the launcher then starts the factory btstack again."
 }
 
@@ -1083,6 +1142,7 @@ do_wl_status() {
     if [ -s "$WRD/bt-last" ]; then _st_v=`cat "$WRD/bt-last"`; say "  last start of btstack: $_st_v (use=yes: with the bridge library)"; fi
     if [ -s "$WRD/bt-pending" ]; then _st_v=`cat "$WRD/bt-pending"`; say "  crash guard: the hooked start is younger than 90 s ($_st_v)"; fi
     [ -e "$WRD/bt-off" ] && say "  crash guard: bt-off, the factory btstack runs for the rest of this boot (btstack died within 90 s or started twice)"
+    id_status
     wd_status
     rx_status
     app_status
@@ -1502,8 +1562,8 @@ do_logs_clear() {
     [ -n "$_c_note" ] && say "$_c_note"
     [ -n "$_c_note2" ] && say "$_c_note2"
     [ -n "$_c_note3" ] && say "$_c_note3"
-    say "  not touched: ENABLED, BT_DISABLED, the switch files, the pairing identity, the install record and the installed files, the crash guard's files (bt-count, bt-last, bt-pending, bt-off), pid, .started, state and stop files, fw-watch.count"
-    say "RESULT=LOGS_CLEAR_DONE removed=$_c_all"
+    say "  not touched: ENABLED, BT_DISABLED, the switch files, the pairing identity, the per-car identity, the install record and the installed files, the crash guard's files (bt-count, bt-last, bt-pending, bt-off), pid, .started, state and stop files, fw-watch.count"
+    say "WLCP_LOGS_CLEAR_OK removed=$_c_all"
 }
 
 # ---------------------------------------------------------------- wl-reset
@@ -1573,6 +1633,7 @@ sw_text() {
         mdnsd) echo "mdnsd for the hotspot, started by wlcp-guard when none runs: read every round" ;;
         hmi) echo "HMI package wl: read at the next start of the HMI" ;;
         bt-delete) echo "Bluetooth delete watch of wl and wlcpd (a phone deleted in the car's Bluetooth menu loses its CarPlay pairing at once). When OFF it is an emergency stop: wl stops its delete watch, bt-trusted and the reads of the car's Bluetooth list for them (read every half second, off until the next start of the HMI); wlcpd takes no new deletion and does not remove the phones and the forget all it took before (kept, done once the switch is on again; read every second while one waits); airplayd keeps a forget.pending with all=1 at its start. Not stopped: the slow forget (misses in the car's Bluetooth list over two HMI starts and two unit boots; no new misses are counted without bt-trusted)" ;;
+        bt-prio) echo "priorised Bluetooth device: 5 s after a wireless session went live, wl names its phone to the Bluetooth stack as the device to reconnect first (requestSetPriorizedDeviceReconnect; at the next ignition and after the phone comes back). When OFF: not named, and a device the stack reports as named is cleared once. Read every half second" ;;
         metadata) echo "metadata trial of wlcpd (now playing, route guidance, calls; structure only in wlcpd.log): wlcp-guard reads it at every start of wlcpd" ;;
         video) echo "picture of the own receiver through NVIDIA (video_backend nvss): wlcp-guard reads it at every start of airplayd" ;;
         audio) echo "sound of the own receiver through libnvaudio (audio_sink nvaudio): wlcp-guard reads it at every start of airplayd" ;;
@@ -1580,7 +1641,6 @@ sw_text() {
         display) echo "airplayd switches the display to the CarPlay context itself while video runs (dmdt), until the HMI package does it: read at every start of airplayd" ;;
         bt-client) echo "the car opens the iAP2 channel to the phone itself when the phone does not (bridge library): read at the next start of btstack" ;;
         bt-release) echo "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks for it in a wireless session (disableBluetooth): read at every request" ;;
-        wired-probe) echo "airplayd's loopback probe of the control port for the factory receiver (when OFF the cable is seen only by its device checks): read at every start of airplayd (WL Reset Wireless CarPlay)" ;;
         *) echo "(no description)" ;;
     esac
 }

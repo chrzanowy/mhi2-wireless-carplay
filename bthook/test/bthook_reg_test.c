@@ -83,7 +83,7 @@ uint8_t *wlcp_test_tok_mem(void);
 static uint8_t *g_buf;
 static const char *W;
 static char P_LOG[256], P_GUARD[256], P_OFF[256], P_KILL1[256], P_CLON[256], P_LAST[256], P_CGUARD[256];
-static char P_RELON[256], P_RREQ[256], P_RGUARD[256], P_ROREQ[256], P_RECV[256], P_SESS[256];
+static char P_RELON[256], P_RREQ[256], P_RGUARD[256], P_ROREQ[256], P_RECV[256], P_SESS[256], P_LOCAL[256];
 
 const void *wlcp_test_ptr(uint32_t addr) { return addr + 96 <= BUFN ? g_buf + addr : NULL; }
 uint32_t wlcp_test_addr(const void *p) { return p != NULL && (const uint8_t *)p >= g_buf && (const uint8_t *)p < g_buf + BUFN ? (uint32_t)((const uint8_t *)p - g_buf) : 0; }
@@ -1829,6 +1829,7 @@ int main(int argc, char **argv)
     snprintf(P_ROREQ, sizeof P_ROREQ, "%s/roreq", W);
     snprintf(P_RECV, sizeof P_RECV, "%s/recv", W);
     snprintf(P_SESS, sizeof P_SESS, "%s/sess", W);
+    snprintf(P_LOCAL, sizeof P_LOCAL, "%s/localaddr", W);
     g_buf = calloc(1, BUFN);
     fill_identity();
     init_allowed();
@@ -1845,6 +1846,69 @@ int main(int argc, char **argv)
     if (!strncmp(c, "release_", 8)) return release_case(c) ? 2 : (printf("ok %s\n", c), 0);
     if (!strncmp(c, "reopen_", 7)) return reopen_case(c) ? 2 : (printf("ok %s\n", c), 0);
     if (!strncmp(c, "log_", 4)) return log_case(c) ? 2 : (printf("ok %s\n", c), 0);
+    if (!strncmp(c, "localaddr_", 10)) {           /* the unit's own BD_ADDR to bt-local-addr (identity of the WL configs) */
+        static const uint8_t lsb[6] = { 0x56, 0x34, 0x12, 0x00, 0x00, 0x02 };   /* 02:00:00:12:34:56, least significant byte first */
+        const char *want = "02:00:00:12:34:56\n";
+        char got[64] = "";
+        struct stat st;
+        int fd, n = 0;
+        if (strcmp(c, "localaddr_zero") != 0) memcpy(g_buf + 0x2d5914 + 0x1b4c, lsb, 6);
+        if (!strcmp(c, "localaddr_ff")) memset(g_buf + 0x2d5914 + 0x1b4c, 0xff, 6);
+        if (!strcmp(c, "localaddr_mcast")) g_buf[0x2d5914 + 0x1b4c + 5] = 0x03;   /* 03:00:00:12:34:56: multicast bit set */
+        if (!strcmp(c, "localaddr_l2a")) {                                     /* level 2a stays log only: no file */
+            g_mode = "arm";
+            start(); trigger();
+            wait_log("level 2a done");
+            CHECK(!exists(P_LOCAL) && !log_has("local address:"));
+            printf("ok %s\n", c);
+            return 0;
+        }
+        if (!strcmp(c, "localaddr_link")) {                                    /* a planted symlink: its target stays, a fresh 0600 file */
+            char tgt[300];
+            snprintf(tgt, sizeof tgt, "%s/la_target", W);
+            fd = open(tgt, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) { n = (int)write(fd, "keep\n", 5); close(fd); }
+            CHECK(symlink(tgt, P_LOCAL) == 0);
+            register_all();
+            fd = open(tgt, O_RDONLY);
+            if (fd >= 0) { n = (int)read(fd, got, sizeof got - 1); close(fd); got[n > 0 ? n : 0] = 0; }
+            CHECK(!strcmp(got, "keep\n"));
+            CHECK(lstat(P_LOCAL, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+            unlink(tgt);
+            printf("ok %s\n", c);
+            return 0;
+        }
+        if (!strcmp(c, "localaddr_fifo")) CHECK(mkfifo(P_LOCAL, 0644) == 0);    /* no hang; replaced by a regular file */
+        if (!strcmp(c, "localaddr_dir")) {                                     /* cannot be written: one line, registration goes on */
+            CHECK(mkdir(P_LOCAL, 0755) == 0);
+            register_all();
+            CHECK(log_has("could not be written") && g_ncalls == 3);
+            rmdir(P_LOCAL);
+            printf("ok %s\n", c);
+            return 0;
+        }
+        if (!strcmp(c, "localaddr_same") || !strcmp(c, "localaddr_diff")) {
+            fd = open(P_LOCAL, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) { const char *x = !strcmp(c, "localaddr_same") ? want : "02:00:00:00:00:09\n"; n = (int)write(fd, x, strlen(x)); close(fd); }
+        }
+        register_all();
+        fd = open(P_LOCAL, O_RDONLY);
+        if (fd >= 0) { n = (int)read(fd, got, sizeof got - 1); close(fd); got[n > 0 ? n : 0] = 0; }
+        if (!strcmp(c, "localaddr_zero") || !strcmp(c, "localaddr_ff")) {
+            CHECK(log_has("local address: not set yet") && !exists(P_LOCAL));
+        } else if (!strcmp(c, "localaddr_mcast")) {
+            CHECK(!strcmp(got, "03:00:00:12:34:56\n") && log_has("unusual (multicast bit set"));
+        } else {
+            CHECK(!strcmp(got, want) && !log_has("unusual"));
+            CHECK(stat(P_LOCAL, &st) == 0 && (st.st_mode & 0777) == (!strcmp(c, "localaddr_same") ? 0644 : 0600));
+            CHECK(!strcmp(c, "localaddr_same") ? log_has("file up to date") && !log_has("stored for the WL identity")
+                                                : log_has("stored for the WL identity"));
+        }
+        CHECK(!log_has("12:34:56") && !log_has("123456"));          /* the log never shows the address */
+        CHECK(g_ncalls == 3);                                        /* registration goes on as before */
+        printf("ok %s\n", c);
+        return 0;
+    }
 #endif
 
     if (!strcmp(c, "preinit")) {                  /* interposers called before the constructor ran: forward, nothing else */
