@@ -6,10 +6,11 @@ the iAP2 phase, the unit's own Wi-Fi is the hotspot, and an HMI package integrat
 
 Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay without an adapter.
 
-**Where to get it:** the ready-to-use SD card installer will be published in the releases of the companion project,
-[chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases). One card installs the CarPlay map in
-the instrument cluster, Android Auto in the cluster and this wireless CarPlay together. The joint installer is in preparation;
-until it is released, this repository is for building and reviewing from source.
+**Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
+[chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases), since
+[v2.1.0](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.1.0) (WL `wl-202612121212`). One card installs the
+CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
+"1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
 **Supported firmware: MU1161 only.** Other firmware on the same MHI2 hardware is not supported. The Bluetooth bridge library
 is matched to the exact MU1161 `btstack` (it stays passive on any other file), and the HMI package checks a fingerprint of
