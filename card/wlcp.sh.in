@@ -485,6 +485,9 @@ hs_say() {
 # Default switches (owner, visit 3): a NEW install (no earlier WL install on the unit: btstack is the factory file and there is no
 # /mnt/app/wlcp/bt) creates DEFAULT_ON_FRESH; an install over an earlier one keeps every switch as it is, except that it creates
 # DEFAULT_ON_UPDATE when absent. One line each. An uninstall followed by an install counts as a new install.
+# Media defaults, once (issue #10: a fresh v2.1.0 install had no sound and no mic): audio and mic are on by default since this card.
+# Any install without the marker MEDIA_DEFAULTS_MARK creates DEFAULT_ON_ONCE when absent and then writes the marker, so an install
+# over a silent v2.1.0 one gets sound once, and a later manual switch-off survives every later install.
 # bt/INSTALLED (written by the install, used only by verify and WL status, never to refuse anything): "version V", "date D", then
 # "file SHA1 SIZE PATH" for every installed file (PATH as the unit sees it).
 # Volatile files of the wrapper: /ramdisk/wlcp bt-pending, bt-off, bt-last, bt-count, bt-wrapper.log; of the library: bthook.log.
@@ -502,6 +505,8 @@ ID_PICK='{ l = $0; sub(/^[ \t]+/, "", l); e = index(l, "="); if (e < 2 || substr
   k = substr(l, 1, e - 1); sub(/[ \t]+$/, "", k); if (index(K, " " k " ")) print }'
 DEFAULT_ON_FRESH="@@DEFAULT_ON_FRESH@@"
 DEFAULT_ON_UPDATE="@@DEFAULT_ON_UPDATE@@"
+DEFAULT_ON_ONCE="@@DEFAULT_ON_ONCE@@"
+MEDIA_DEFAULTS_MARK="$PERSIST/MEDIA_DEFAULTS_2"
 INSTALLED="$BTDIR/INSTALLED"
 
 # anything of an install, its staging or the replace / restore temp files exists
@@ -741,6 +746,14 @@ wl_defaults() {
         if [ -e "$PERSIST/$_d_f" ]; then say "  switch file $_d_f created: ON (default of $_d_w)"
         else say "  WARNING: the switch file $_d_f could not be created"; fi
     done
+    [ -e "$MEDIA_DEFAULTS_MARK" ] && return 0
+    for _d_f in $DEFAULT_ON_ONCE; do
+        [ -e "$PERSIST/$_d_f" ] && continue
+        { echo set > "$PERSIST/$_d_f"; } 2>/dev/null
+        if [ -e "$PERSIST/$_d_f" ]; then say "  switch file $_d_f created: ON (media default, once per unit)"
+        else say "  WARNING: the switch file $_d_f could not be created"; fi
+    done
+    { echo set > "$MEDIA_DEFAULTS_MARK"; } 2>/dev/null || say "  WARNING: the marker MEDIA_DEFAULTS_2 could not be written"
     return 0
 }
 

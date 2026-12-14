@@ -223,6 +223,7 @@ for l in blk:
 sw = t.split("SWITCHES='\n", 1)[1].split("\n'\n", 1)[0].split("\n")
 assert [l.split()[0] for l in sw] == [n for n, _, _ in C.SWITCHES] and all(l.split()[2] == ("on" if l.split()[0] in C.INVERTED else "off") for l in sw)
 assert 'DEFAULT_ON_FRESH="VIDEO_ON BT_CLIENT_ON BT_RELEASE_ON"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON"' in t
+assert 'DEFAULT_ON_ONCE="AUDIO_ON MIC_ON"' in t and 'MEDIA_DEFAULTS_MARK="$PERSIST/MEDIA_DEFAULTS_2"' in t
 assert "@@" not in t
 g = (R / "unit/wlcp-guard.sh").read_text()
 assert ("\n" + g[g.index("\nID_AWK='") + 1:g.index("\n", g.index("\n}'", g.index("\nID_AWK='")) + 1)]) in t, "ID_AWK of the guard not in wlcp.sh"
@@ -730,7 +731,35 @@ run wl-install; rc_is 0; expect_out "WL_INSTALL_OK version=$VER" "WL install fro
 expect_out "New install (no earlier WL install on this unit)" "  ... a new install"
 is_installed && ok "  ... btstack = the wrapper, the factory copy, every file of the card, wlcpd.conf + uaputl line, programs executable, no staging, ENABLED" || bad "install from zero: $(ls -a "$U/wlcp" "$BTD")"
 for f in VIDEO_ON BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (default of a new install)" "$W/out" && [ -e "$P/$f" ] || bad "default $f"; done
-[ ! -e "$P/AUDIO_ON" ] && [ ! -e "$P/MIC_ON" ] && [ ! -e "$P/DISPLAY_ON" ] && [ ! -e "$P/METADATA_TRIAL" ] && ok "  ... defaults of a new install: VIDEO_ON, BT_CLIENT_ON, BT_RELEASE_ON on (one line each); audio, mic, display, metadata untouched" || bad "defaults: $(ls "$P")"
+for f in AUDIO_ON MIC_ON; do grep -q "switch file $f created: ON (media default, once per unit)" "$W/out" && [ -e "$P/$f" ] || bad "media default $f"; done
+[ -e "$P/MEDIA_DEFAULTS_2" ] && [ ! -e "$P/DISPLAY_ON" ] && [ ! -e "$P/METADATA_TRIAL" ] && ok "  ... defaults of a new install: VIDEO_ON, BT_CLIENT_ON, BT_RELEASE_ON, AUDIO_ON, MIC_ON on (one line each), the media marker written; display, metadata untouched" || bad "defaults: $(ls "$P")"
+# ---- integration after a new install: every switch is there and shown, and the media switches reach airplayd through the
+# installed guard's own overlay code (issue #10: a release user has no switch buttons, so the defaults must work as installed)
+run wl-status; rc_is 0; e=0
+for n in receiver:off auto-fw:off fw-watch:off mdnsd:off hmi:off bt-delete:off bt-prio:off metadata:on video:on audio:on mic:on display:on bt-client:on bt-release:on; do
+    sn=${n%%:*}; grep -q "^  switch $sn: " "$W/out" || { e=1; echo "     $sn not shown"; }
+done
+for sn in video audio mic bt-client bt-release; do grep -q "^  switch $sn: ON (" "$W/out" || { e=1; echo "     $sn not ON"; }; done
+for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
+for sn in metadata display; do grep -q "^  switch $sn: off - " "$W/out" || { e=1; echo "     $sn not off"; }; done
+[ $e = 0 ] && ok "  ... WL status after a new install: all 14 switches shown; video, audio, mic, bt-client, bt-release ON; the kill switches on; metadata, display off" || bad "switches after install"
+for m in video:video_backend.=.nvss audio:audio_sink.=.nvaudio mic:mic_source.=.nvaudio display:video_dmdt.=.yes; do
+    grep -qx "${m#*:}" "$BTD/airplayd-${m%%:*}.conf" 2>/dev/null || bad "overlay airplayd-${m%%:*}.conf not installed or wrong"
+done
+ap_overlays() {   # the -o arguments the INSTALLED wlcp-guard gives airplayd now (its own media loop, run with the unit's paths)
+    awk '/# media switches \(file exists = ON\)/ { f = 1; next } f { print } f && /^        done$/ { exit }' "$BTD/wlcp-guard.sh" > "$W/ap-media.sh"
+    [ -s "$W/ap-media.sh" ] || { echo "NO-LOOP"; return; }
+    BT="$BTD" P="$P" $SH -c 'glog() { echo "LOG $*"; }; _s_x=; . "$1"; echo "X=$_s_x"' sh "$W/ap-media.sh"
+}
+ap_overlays > "$W/apo"
+grep -qx "X=-o $BTD/airplayd-video.conf -o $BTD/airplayd-audio.conf -o $BTD/airplayd-mic.conf" "$W/apo" && ! grep -q "^LOG" "$W/apo" \
+    && ok "  ... the installed guard starts airplayd with the video, audio and mic overlays (sound and mic work out of the box)" || bad "airplayd overlays after install: $(cat "$W/apo")"
+run switch audio; rc_is 0; expect_out "RESULT=SWITCH_audio_OFF" "  ... switch audio: OFF"; run switch mic; rc_is 0; expect_out "RESULT=SWITCH_mic_OFF" "  ... switch mic: OFF"
+ap_overlays > "$W/apo"; grep -qx "X=-o $BTD/airplayd-video.conf" "$W/apo" && ok "  ... audio and mic off: airplayd gets only the video overlay" || bad "after audio/mic off: $(cat "$W/apo")"
+run switch display; run switch audio; run switch mic; ap_overlays > "$W/apo"
+grep -qx "X=-o $BTD/airplayd-video.conf -o $BTD/airplayd-audio.conf -o $BTD/airplayd-mic.conf -o $BTD/airplayd-display.conf" "$W/apo" \
+    && ok "  ... display, audio, mic on again: all four overlays" || bad "all four overlays: $(cat "$W/apo")"
+run switch display
 [ "$(head -1 "$BTD/INSTALLED")" = "version $VER" ] && [ "$(grep -c '^file ' "$BTD/INSTALLED")" = $(( $(MMAN | sed '1d;$d' | wc -l) + 1 )) ] \
     && grep -q "^file $S1 $SZ /mnt/app/wlcp/bt/real/btstack\$" "$BTD/INSTALLED" && ok "  ... the install record: version, one line per installed file (sha1 as the unit computes it)" || bad "INSTALLED: $(cat "$BTD/INSTALLED")"
 find "$W/unit" -type f -newer "$W/t.mark" | grep -v '/ramdisk/' | sed "s#$W/unit##" | grep -v '^/mnt/app/wlcp/\|^/mnt/persist/wlcp/\|^/mnt/app/eso/bin/apps/btstack$' | grep -q . \
@@ -746,13 +775,21 @@ expect_out "switch bt-delete: OFF (BT_DELETE_WATCH_OFF exists) - Bluetooth delet
 expect_out "When OFF it is an emergency stop: .*wlcpd takes no new deletion and does not remove the phones and the forget all it took before .*airplayd keeps a forget.pending with all=1 .*Not stopped: the slow forget" "  ... its text: an emergency stop in wl, wlcpd and airplayd; the slow path not stopped"
 rm -f "$P/BT_DELETE_WATCH_OFF"
 # ---- over the current install: switches as they are, except BT_CLIENT_ON and BT_RELEASE_ON (on when absent); pairing and logs stay
-rm -f "$P/VIDEO_ON" "$P/BT_RELEASE_ON"; echo set > "$P/MIC_ON"; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
+rm -f "$P/VIDEO_ON" "$P/BT_RELEASE_ON" "$P/AUDIO_ON"; echo set > "$P/MIC_ON"; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
 echo "changed" >> "$BTD/airplayd"
 run verify; expect_out "WLCP_VERIFY_OK wl=other" "a changed installed file: verify says other"; expect_out "differs from the install record: /mnt/app/wlcp/bt/airplayd" "  ... and names the file"
 run wl-install; rc_is 0; expect_out "Earlier WL install found ($VER)" "WL install over the current install: updated in place"
 is_installed && ok "  ... every file right again" || bad "over the current install"
 [ ! -e "$P/VIDEO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/BT_RELEASE_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && grep -q "switch file BT_RELEASE_ON created: ON (default of every install over an earlier one)" "$W/out" \
     && ! grep -q "switch file BT_CLIENT_ON created" "$W/out" && ok "  ... switches kept (video off, mic on, mdnsd off); BT_RELEASE_ON on again (one line), BT_CLIENT_ON was there" || bad "update defaults: $(ls "$P")"
+[ ! -e "$P/AUDIO_ON" ] && ! grep -q "media default" "$W/out" && ok "  ... the media marker there: audio switched off by hand stays off" || bad "audio off not respected: $(ls "$P")"
+# ---- over a silent v2.1.0 install (no media marker, audio and mic off): both on once, then a manual switch-off survives
+rm -f "$P/AUDIO_ON" "$P/MIC_ON" "$P/MEDIA_DEFAULTS_2"
+run wl-install; rc_is 0
+[ -e "$P/AUDIO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/MEDIA_DEFAULTS_2" ] && [ ! -e "$P/VIDEO_ON" ] && [ "$(grep -c "media default, once per unit" "$W/out")" = 2 ] \
+    && ok "install over a v2.1.0 install without the media marker: AUDIO_ON and MIC_ON on once (one line each), the marker written, video kept off" || bad "media migration: $(ls "$P")"
+rm -f "$P/MIC_ON"; run wl-install; rc_is 0
+[ ! -e "$P/MIC_ON" ] && [ -e "$P/AUDIO_ON" ] && ! grep -q "media default" "$W/out" && ok "  ... the next install: mic switched off by hand stays off" || bad "media migration repeated: $(ls "$P")"
 [ "$(cat "$P/pairing/pi")" = keep ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = log ] && ok "  ... pairing and saved logs kept" || bad "pairing or logs lost"
 # ---- over a staged install from before visit 4
 wl_unit; old_install
@@ -761,8 +798,8 @@ expect_out "markers of a staged install before visit 4 (WL install deletes them)
 run wl-install; rc_is 0; expect_out "Earlier WL install found (no install record" "WL install over a staged install from before visit 4: no refusal, no remove first"
 expect_out "10 marker file(s) of the staged installs before visit 4 deleted" "  ... its markers deleted (one line)"
 is_installed && no_old && ok "  ... installed; stage-ok, bt-ok, bt-trial, BT_ACCEPT_NO_DAEMON, BT_BOOT and the old libraries gone" || bad "over the old install: $(ls "$P" "$BTD")"
-[ -e "$P/RECEIVER_DISABLED" ] && [ -e "$P/METADATA_TRIAL" ] && [ ! -e "$P/VIDEO_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && [ -e "$P/BT_RELEASE_ON" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$P/pairing/ltsk")" = keep-ltsk ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
-    && ok "  ... switches, pairing and the saved log kept; an update: BT_CLIENT_ON and BT_RELEASE_ON on, VIDEO_ON not created" || bad "old install state: $(ls "$P")"
+[ -e "$P/RECEIVER_DISABLED" ] && [ -e "$P/METADATA_TRIAL" ] && [ ! -e "$P/VIDEO_ON" ] && [ -e "$P/AUDIO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && [ -e "$P/BT_RELEASE_ON" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$P/pairing/ltsk")" = keep-ltsk ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
+    && ok "  ... switches, pairing and the saved log kept; an update: BT_CLIENT_ON and BT_RELEASE_ON on, VIDEO_ON not created; AUDIO_ON and MIC_ON on once (no media marker)" || bad "old install state: $(ls "$P")"
 # an earlier install whose live btstack is already the factory file (bt/ still there): also an update
 wl_unit; old_install; cp "$FAKEBT" "$BTS"; run wl-install; rc_is 0; expect_out "Earlier WL install found" "factory btstack live but bt/ there: an update"; is_installed && no_old && ok "  ... installed" || bad "factory + old bt/"
 # the rescue card's BT_DISABLED: deleted by the install (one line), the AID switch never touched
