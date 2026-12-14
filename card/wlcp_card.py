@@ -471,8 +471,8 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
             ("metadata", "METADATA_TRIAL", "the metadata trial of wlcpd (exists = ON, default off); read by wlcp-guard at every start of wlcpd"),
             ("video", "VIDEO_ON", "picture of the own receiver through NVIDIA (exists = ON); read at every start of airplayd"),
-            ("audio", "AUDIO_ON", "sound of the own receiver through libnvaudio (exists = ON, default off); read at every start of airplayd"),
-            ("mic", "MIC_ON", "microphone of the own receiver for calls and Siri (exists = ON, default off); read at every start of airplayd"),
+            ("audio", "AUDIO_ON", "sound of the own receiver through libnvaudio (exists = ON); read at every start of airplayd"),
+            ("mic", "MIC_ON", "microphone of the own receiver for calls and Siri (exists = ON); read at every start of airplayd"),
             ("display", "DISPLAY_ON", "airplayd switches the display to the CarPlay context itself while a session shows video (exists = ON, default off; until the HMI package does it); read at every start of airplayd"),
             ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
             ("bt-release", "BT_RELEASE_ON", "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks (disableBluetooth) (exists = ON); read at every request"))
@@ -480,6 +480,8 @@ INVERTED = ("metadata", "video", "audio", "mic", "display", "bt-client", "bt-rel
 # the switches a NEW install turns on, and the ones every install over an earlier one turns on when absent (owner, visit 3)
 DEFAULT_ON_FRESH = ("VIDEO_ON", "BT_CLIENT_ON", "BT_RELEASE_ON")
 DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON")
+# issue #10: audio and mic on by default; created once per unit (marker MEDIA_DEFAULTS_2), also over an earlier install
+DEFAULT_ON_ONCE = ("AUDIO_ON", "MIC_ON")
 # the overlays of the media switches: wlcp-guard passes "-o bt/airplayd-<name>.conf" to airplayd for each switch that is ON
 MEDIA_OVERLAYS = (("MEDIA_VIDEO", "video", "video_backend = nvss\n"), ("MEDIA_AUDIO", "audio", "audio_sink = nvaudio\n"),
                   ("MEDIA_MIC", "mic", "mic_source = nvaudio\n"), ("MEDIA_DISPLAY", "display", "video_dmdt = yes\n"))
@@ -621,6 +623,7 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
             "@@SELFTEST_SIZE@@": str(len(selftest)), "@@HASHMAP@@": hashmap,
             "@@STOCK_BT_SHA@@": st_sha256, "@@STOCK_BT_SIZE@@": str(st_size), "@@WLCPD_UAP@@": uaptext,
             "@@SWITCHES@@": sw, "@@DEFAULT_ON_FRESH@@": " ".join(DEFAULT_ON_FRESH), "@@DEFAULT_ON_UPDATE@@": " ".join(DEFAULT_ON_UPDATE),
+            "@@DEFAULT_ON_ONCE@@": " ".join(DEFAULT_ON_ONCE),
             "@@ID_AWK@@": m.group(0)}
     for k, v in subs.items():
         if k not in tpl:
