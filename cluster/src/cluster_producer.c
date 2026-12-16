@@ -87,9 +87,10 @@ static void fire_pending(cluster_producer *cp)
     cp->kf_ever = 1;
     cp->kf_last_ms = now;
     cp->st.kf_requests++;
-    /* periodic requests come several times a second (visit 4: they filled airplayd.log in 10 minutes): debug only; their number
-       is in the statistics line (kfreq). Every other reason stays visible. */
-    lg(cp, strcmp(cp->kf_why, "periodic") ? CP_LOG_INFO : CP_LOG_DEBUG, "keyframe request (%s)", cp->kf_why);
+    /* periodic requests come several times a second: not logged at all (visit 4: at info they filled airplayd.log in 10
+       minutes; car test 2026-12-13: at debug, with the unit's log_level 3, they still pushed the session start out of the
+       log within 5 minutes). Their number is in the statistics line (kfreq). Every other reason stays visible. */
+    if (strcmp(cp->kf_why, "periodic")) lg(cp, CP_LOG_INFO, "keyframe request (%s)", cp->kf_why);
     if (cp->cfg.want_keyframe) cp->cfg.want_keyframe(cp->cfg.ctx, cp->kf_why);
 }
 

@@ -188,7 +188,11 @@ static int send_built(ap_events *e, bp_writer *w, uint32_t root, const char *wha
         wlcp_log(WL_ERROR, "events: %s not serialized (%s)", what, bp_strerror((int)n));
         return -1;
     }
-    wlcp_log(WL_DEBUG, "events: > %s (%ld bytes, cseq %lu)", what, n, e->cseq + 1);
+    /* forceKeyFrame (the cluster's periodic keyframes, several a second) and hidSendReport (every touch move) are counted in
+       the statistics, not logged one by one: at the unit's log_level 3 they pushed the session start out of airplayd.log
+       within 5 minutes (car test 2026-12-13). Every other event (setNightMode, requestUI, changeModes, ...) stays visible. */
+    if (strcmp(what, "forceKeyFrame") && strcmp(what, "hidSendReport"))
+        wlcp_log(WL_DEBUG, "events: > %s (%ld bytes, cseq %lu)", what, n, e->cseq + 1);
     return events_send_plist(e, g_plist, (size_t)n);
 }
 

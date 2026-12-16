@@ -112,6 +112,16 @@ public final class TestCp {
             toggles++;
             ev.add("cp toggle");
         }
+
+        int dn;                          // 0 unknown (the default: no day/night datagrams in the other tests)
+        boolean dnFail;
+        int dnReads;
+
+        public int dayNight() {
+            dnReads++;
+            if (dnFail) throw new IllegalStateException("no day/night service");
+            return dn;
+        }
     }
 
     static String desc(Resource[] r, AppState[] a) {
@@ -235,6 +245,7 @@ public final class TestCp {
         routeGate();
         registrationOrder();
         startNight();
+        sensorNight();
         nativeWins();
         registrationRace();
         everyMethod();
@@ -303,6 +314,64 @@ public final class TestCp {
         s.requestNightMode(false);
         e.step();
         check(e.cmds().equals("night 0"), "a later change as before");
+    }
+
+    /** The car's day/night from the factory DayNightService, also without a session (airplayd keeps it for the /info the
+     *  phone reads before startService): on a change, again every DAYNIGHT_RESEND_MS, the HMI's own value wins during a
+     *  session (not resent), three failed reads switch it off. */
+    static void sensorNight() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.cmds();
+        e.cp.dn = 2;
+        e.step();
+        checkEq(e.cmds(), "night 1", "no session: the sensor's night goes to airplayd at once");
+        check(e.logText().contains("day/night: night (the car's sensor)"), "the change is logged");
+        int reads = e.cp.dnReads;
+        e.step();
+        check(e.cp.dnReads == reads, "read at most once per DAYNIGHT_PERIOD_MS");
+        e.run(10000);
+        checkEq(e.cmds(), "", "unchanged: nothing before the resend time");
+        e.run(21000);
+        checkEq(e.cmds(), "night 1", "unchanged: sent again after DAYNIGHT_RESEND_MS (a restarted airplayd learns it)");
+        int lines = e.logText().split("day/night: night", -1).length - 1;
+        check(lines == 1, "the resend is not logged");
+        e.cp.dn = 1;
+        e.run(1000);
+        checkEq(e.cmds(), "night 0", "day: night 0");
+        e.cp.dn = 0;
+        e.run(31000);
+        checkEq(e.cmds(), "", "unknown sensor value: nothing sent");
+
+        // a session: the HMI's own value (startService) wins over the sensor until the session ends
+        e.cp.dn = 2;
+        e.run(1000);
+        checkEq(e.cmds(), "night 1", "sensor night again");
+        e.write(OFFER_B);
+        e.step();
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        e.night = false;
+        e.start();
+        checkEq(e.cmds(), "hmi start 800 480; night 0", "startService: the HMI's day");
+        e.run(31000);
+        String c = e.cmds();
+        check(c.equals(""), "during the session the HMI's day is kept (no resend), not the sensor's night: " + c);
+        e.session.delete();
+        e.run(1500);
+        c = e.cmds();
+        check(c.equals("hmi stop; night 1"), "after the session the sensor counts again: " + c);
+
+        // failures: three in a row switch it off for this start
+        e.cp.dnFail = true;
+        e.run(5000);
+        check(e.logText().contains("day/night: the factory service is not readable, off for this start"), "off after 3 failures");
+        reads = e.cp.dnReads;
+        e.cp.dnFail = false;
+        e.cp.dn = 1;
+        e.run(5000);
+        check(e.cp.dnReads == reads && e.cmds().equals(""), "off: no more reads or datagrams");
     }
 
     static void registrationOrder() throws Exception {

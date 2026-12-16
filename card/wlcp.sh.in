@@ -1109,7 +1109,7 @@ wd_status() {
     if [ "$1" = listening ] && [ -n "$_wd_pf" ]; then say "  wlcpd: running (pid file $_wd_pf; wlcpd.log: listening on the bridge port)"
     else say "  wlcpd: not running (wlcpd.log: ${1:-unknown}; pid file: ${_wd_pf:-none})"; fi
     say "  wlcpd furthest phase reached: ${2:-none}, last phase: ${3:-none} (none: no phone link yet)"
-    say "  wlcpd bridge connections (phone RFCOMM opens): ${4:-0}"
+    say "  wlcpd bridge connections (iAP2 channels bridged to wlcpd, the phone's or ours): ${4:-0}"
 }
 
 # fw_status: the firewall watcher of wlcp-guard (bt/wlcp-fw.sh): pid file, applies of this boot, the last line of its log

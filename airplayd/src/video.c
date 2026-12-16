@@ -105,7 +105,8 @@ static void fire_keyframe(ap_video *v, uint64_t now_ms)
     v->kf_ever = 1;
     v->kf_last_ms = now_ms;
     v->st.kf_requests++;
-    tlog(WL_INFO, "video: keyframe request (%s)", v->kf_why);
+    if (strcmp(v->kf_why, "periodic")) /* main_keyframe_frames: counted (kfreq), not logged one by one, as the cluster's */
+        tlog(WL_INFO, "video: keyframe request (%s)", v->kf_why);
     if (v->c.want_keyframe)
         v->c.want_keyframe(v->c.ctx, v->kf_why);
 }

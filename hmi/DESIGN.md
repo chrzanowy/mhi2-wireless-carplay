@@ -237,6 +237,18 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
 | `responseUpdateMainAudioType(t)` | the audio grant, below |
 | `setNotification(…, l)` | `l` kept for the notifications; `clearNotification`: nothing |
 
+- Day/night without a session (car test 2026-12-13: the phone started in day mode at night). The phone reads `/info`
+  (`nightMode`, the displays' `uiAppearanceMode` / `mapAppearanceMode`) BEFORE the HMI's `startService`, so the `night`
+  from `startService` came too late for it. Now the poll thread also reads the factory `DayNightService`
+  (`ASLSystemFactory.getSystemApi().getDayNightService().getDayNightModeSensorValue()`, MODE_DAY 1 / MODE_NIGHT 2; the
+  factory Android Auto `ASLHandler` reads it the same way) once per second.
+  - It sends `night 0|1` to airplayd on a change and again every 30 s, also without a session. airplayd keeps the value
+    for the next `/info`. The 30 s resend is for a restarted airplayd.
+  - While a session's HMI has given its own value (`startService`, `requestNightMode`), that value wins until
+    `hmi stop` and is not resent, because it may follow a display setting the sensor does not.
+  - Unknown values (not 1/2) send nothing. Three failed reads in a row: off for this start (logged).
+  - Only the changes are logged ("day/night: night (the car's sensor)").
+
 - Modes → HMI (`updateMode`, after `startService`, when they change): `screen=` → `Resource(2 MAIN_SCREEN, owner)`,
   `audio=` → `Resource(1 MAIN_AUDIO, owner)` with phone → 2 DEVICE, car → 1 MAINUNIT, none → 0, `?` → left out; the audio
   resource is at the device while airplayd wants main audio. App states: `speech=` → `AppState(3, 2, 2 speaking / 3

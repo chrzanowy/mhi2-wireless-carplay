@@ -856,6 +856,48 @@ static void test_conf(void)
         wlcp_conf_validate(&c, err, sizeof err);
         CHECK(c.n_sent == 2 && c.sent[1] == 0x4301);
     }
+    /* the card's template: no repeated transport sub-parameters 3..5 (iOS 27 reads a void 5 in the wireless component as
+     * SupportsThemeAssets: "CarPlay Ultra", luka-dev mib2q-carplay-rgi 5de7216) */
+    wlcp_conf_defaults(&c);
+    CHECK(c.ident_dup_params == 1);
+    CHECK(wlcp_conf_load(&c, "../card/templates/wlcpd.conf", err, sizeof err) == 0 ||
+          wlcp_conf_load(&c, "card/templates/wlcpd.conf", err, sizeof err) == 0);
+    CHECK(c.ident_dup_params == 0);
+    /* the identity lines wlcp-guard adds on the unit */
+    SETC(&c, "name", "Test Unit");
+    SETC(&c, "model", "TEST-MODEL-9");
+    SETC(&c, "manufacturer", "Test Maker");
+    SETC(&c, "serial", TEST_SERIAL);
+    SETC(&c, "firmware", "1.2.3");
+    SETC(&c, "hardware", "4.5.6");
+    SETC(&c, "bt_addr", TEST_BT);
+    SETC(&c, "wifi_ssid", TEST_SSID);
+    {
+        iap2_ident id;
+        uint8_t b[1500];
+        int n, off, seen_wifi = 0, seen_bt = 0;
+        wlcp_conf_to_ident(&c, &id);
+        n = iap2_ident_build(&id, b, sizeof b);
+        CHECK(n > 6);
+        /* message: 0x4040 len(2) id(2), then params len(2) id(2) data */
+        for (off = 6; n > 6 && off + 4 <= n;) {
+            int pl = (b[off] << 8) | b[off + 1], pid = (b[off + 2] << 8) | b[off + 3], so;
+            if (pl < 4 || off + pl > n) { CHECK(0); break; }
+            if (pid == IAP2_IDP_WIFI_COMPONENT || pid == IAP2_IDP_BT_COMPONENT) {
+                int subs = 0;
+                for (so = off + 4; so + 4 <= off + pl;) {
+                    int sl = (b[so] << 8) | b[so + 1], sid = (b[so + 2] << 8) | b[so + 3];
+                    if (sl < 4) break;
+                    subs |= 1 << (sid & 15);
+                    so += sl;
+                }
+                if (pid == IAP2_IDP_WIFI_COMPONENT) { seen_wifi = 1; CHECK(subs == ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4))); }
+                else { seen_bt = 1; CHECK(subs == ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3))); }
+            }
+            off += pl;
+        }
+        CHECK(seen_wifi && seen_bt);
+    }
 }
 
 static int count_log(const char *path, const char *needle);

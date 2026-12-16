@@ -44,4 +44,8 @@ public interface CpPort {
 
     /** The factory hotspot toggle (the event of the "WLAN hotspot" setting). Only called while the hotspot is off. */
     void toggleHotspot() throws Exception;
+
+    /** The car's day/night as the factory DayNightService has it (ASLSystemFactory.getSystemApi().getDayNightService()
+     *  .getDayNightModeSensorValue(), the source Android Auto uses): MODE_DAY 1, MODE_NIGHT 2, anything else unknown. */
+    int dayNight() throws Exception;
 }

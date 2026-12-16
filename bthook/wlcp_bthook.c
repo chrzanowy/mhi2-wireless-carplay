@@ -979,8 +979,20 @@ static uint8_t g_tok[0x100] __attribute__((aligned(8)));     /* SdpQueryToken, s
  * ...CAFF), at most 100 bytes of attributes (as SimClient), attribute id list { 0x0004 } */
 static uint8_t g_cq[26] = { 0x35, 0x11, 0x1c, 0x00, 0x00, 0x00, 0x00, 0xde, 0xca, 0xfa, 0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xfe,
                             0x00, 0x64, 0x35, 0x03, 0x09, 0x00, 0x04 };
-static uint8_t g_last[6];                   /* the last iAP2 phone (stack byte order) */
+static uint8_t g_last[6];                   /* the phone the client mode works for now (stack byte order): the stored one or a candidate */
 static volatile int g_have_last;
+static uint8_t g_st[6];                     /* the stored last iAP2 phone (bt-last-phone) */
+static int g_have_st;
+/* new phones (issue #11): when the stored phone is not connected (or none is stored), the only connected device is tried as an iAP2 phone
+ * (a candidate, in g_last, in memory only). It is stored once an iAP2 channel to it opens (ours or the phone's); it is dropped when its link
+ * goes down, and a device that answers "no iAP2 service" is not tried again until btstack restarts (g_rej, the last REJ_N of them). The
+ * phone of the client mode changes only while no attempt, channel or daemon connection exists, so g_last never changes during an attempt.
+ * So a first pairing, a new phone and the owner's phone after a passenger's all get our channel when they are the only connected device.
+ * Worker only. */
+#define REJ_N 4
+static int g_cand;
+static uint8_t g_rej[REJ_N][6];
+static unsigned g_nrej;
 
 /* the phone in the log: never the address, a 16-bit FNV-1a of it */
 static unsigned phone_id(const uint8_t *a)
@@ -1452,7 +1464,7 @@ static int recv_listening(void)
  * SDP_ParseAttributes, which must run inside the SDP callback (the result buffer only lives there), as in every stock SDP client. ---- */
 static int w_att;                           /* an attempt runs (from SDP_Query until our channel is open or the attempt failed) */
 static uint64_t w_t0, w_next, w_block, w_up_since, w_lastpoll, w_stale_t, w_close_t;
-static unsigned w_tries, w_nopen;
+static unsigned w_tries, w_nopen, w_pid;         /* w_pid: the phone of the running attempt (review 2 L1) */
 static int w_up, w_done, w_idx = -1, w_other, w_once, w_stuck_logged;
 static uint32_t w_rm;                       /* address of the phone's entry in the remote device table */
 #define ONCE_DEFER   1u
@@ -1504,6 +1516,8 @@ static int last_load(void)
         if (h < 0 || l < 0) return 0;
         g_last[i] = (uint8_t)(h << 4 | l);
     }
+    for (i = 0; i < 6; i++) g_st[i] = g_last[i];
+    g_have_st = 1;
     return 1;
 }
 
@@ -1513,6 +1527,8 @@ static int last_store(const uint8_t *a)
     char t[13];
     int fd, ok;
     unsigned i;
+    for (i = 0; i < 6; i++) g_st[i] = a[i];               /* in memory even when the file cannot be written */
+    g_have_st = 1;
     for (i = 0; i < 6; i++) { t[i * 2] = hx[a[i] >> 4]; t[i * 2 + 1] = hx[a[i] & 15]; }
     t[12] = '\n';
     unlink(WLCP_BTHOOK_LASTPHONE);                        /* a fresh file: created 0600 whatever the old one had (no rename: no new import) */
@@ -1571,9 +1587,18 @@ static void cl_learn(void)
     for (i = 0; i < RDEV_N; i++) if (a == RDEV_TAB + i * RDEV_SIZE) break;
     if (i == RDEV_N) { blog("client: the remote device of the phone's open (0x%08x) is not an entry of the device table: not stored", (unsigned)a); return; }
     if (!bt_read(a, e, sizeof e)) { blog("client: device table entry %u not readable: not stored", i); return; }
-    if (g_have_last && memcmp(g_last, e + RDEV_ADDR, 6) == 0) { blog("client: phone #%04x opened its own iAP2 channel (it is the stored last phone)", phone_id(g_last)); return; }
+    if (g_have_st && memcmp(g_st, e + RDEV_ADDR, 6) == 0) {
+        blog("client: phone #%04x opened its own iAP2 channel (it is the stored last phone)", phone_id(g_st));
+        if (g_cand || !g_have_last || memcmp(g_last, g_st, 6) != 0) {   /* the client mode worked for another device: back to this one */
+            for (i = 0; i < 6; i++) g_last[i] = g_st[i];
+            g_have_last = 1; g_cand = 0; w_up = 0;
+        }
+        return;
+    }
+    if (!g_have_last || memcmp(g_last, e + RDEV_ADDR, 6) != 0) w_up = 0;    /* another phone than the one of the client mode: cl_scan takes it afresh */
     for (i = 0; i < 6; i++) ((volatile uint8_t *)g_last)[i] = e[RDEV_ADDR + i];     /* byte loop: no memcpy import */
     g_have_last = 1;
+    g_cand = 0;
     blog("client: phone #%04x opened its own iAP2 channel: stored as the last iAP2 phone%s", phone_id(g_last),
          last_store(g_last) ? "" : " (in memory only: " WLCP_BTHOOK_LASTPHONE " could not be written)");
 }
@@ -1645,12 +1670,34 @@ static void cl_abort(void)
     }
 }
 
+/* a device that said it has no iAP2 service (since this btstack start) */
+static int rejected(const uint8_t *a)
+{
+    unsigned i, n = g_nrej < REJ_N ? g_nrej : REJ_N;
+    for (i = 0; i < n; i++) if (memcmp(a, g_rej[i], 6) == 0) return 1;
+    return 0;
+}
+
+/* the first-pairing candidate is given up (reject: it said it has no iAP2 service; not tried again until btstack restarts) */
+static void cand_drop(const char *why, int reject)
+{
+    unsigned i;
+    if (!g_cand) return;
+    blog("client: phone #%04x is no longer tried as %s iAP2 phone: %s%s", phone_id(g_last), g_have_st ? "a new" : "the first", why,
+         reject ? " (not tried again until btstack restarts)" : "");
+    if (reject) { for (i = 0; i < 6; i++) g_rej[g_nrej % REJ_N][i] = g_last[i]; g_nrej++; }
+    g_cand = 0;
+    g_have_last = g_have_st;                                /* back to the stored phone, if any */
+    for (i = 0; i < 6; i++) g_last[i] = g_st[i];
+    w_up = 0; w_idx = -1;
+}
+
 /* the remote device table (read only, through the pipe): is the last iAP2 phone connected, and is any other link being set up or torn down? */
 static void cl_scan(uint64_t now)
 {
     uint8_t e[RDEV_READ];
     unsigned i;
-    int found = -1, other = 0;
+    int found = -1, other = 0, conn = -1, nconn = 0, st = -1;
     for (i = 0; i < RDEV_N; i++) {
         if (!bt_read(RDEV_TAB + i * RDEV_SIZE, e, sizeof e)) {
             if (!(w_once & ONCE_TABLE)) { w_once |= ONCE_TABLE; blog("client: remote device table not readable"); }
@@ -1659,13 +1706,39 @@ static void cl_scan(uint64_t now)
         if (e[RDEV_STATE] == 0) continue;
         if (e[RDEV_STATE] == RDEV_CONNECTED) {
             if (g_have_last && memcmp(e + RDEV_ADDR, g_last, 6) == 0) found = (int)i;
+            if (g_have_st && memcmp(e + RDEV_ADDR, g_st, 6) == 0) st = (int)i;
+            else if (!rejected(e + RDEV_ADDR)) { nconn++; conn = (int)i; }   /* (a rejected device does not count) */
         } else other = 1;                                   /* 1, 2: being set up, > 3: being torn down */
     }
     w_other = other;
+    /* the phone of the client mode is not connected: choose again, only while nothing of ours runs (review F1) */
+    if ((found < 0 || (g_cand && st >= 0)) && !w_att && g_cl_state == CL_IDLE && !g_open && !g_pend && !g_ind && g_sock < 0) {   /* review 2 M1 */
+        if (st >= 0) {                                      /* the stored phone first */
+            if (g_cand) cand_drop("the stored phone is connected", 0);
+            for (i = 0; i < 6; i++) g_last[i] = g_st[i];
+            g_have_last = 1;
+            found = st;
+        } else if (!other && nconn == 1 && conn >= 0 && bt_read(RDEV_TAB + (unsigned)conn * RDEV_SIZE, e, sizeof e)) {
+            if (g_cand) cand_drop("another device is connected now", 0);
+            for (i = 0; i < 6; i++) g_last[i] = e[RDEV_ADDR + i];      /* byte loop: no memcpy import */
+            g_cand = 1;
+            g_have_last = 1;
+            found = conn;
+            if (g_have_st) blog("client: the stored iAP2 phone is not connected: phone #%04x is the only connected device: tried as a new iAP2 "
+                                "phone (stored once an iAP2 channel to it opens)", phone_id(g_last));
+            else blog("client: no last iAP2 phone known yet: phone #%04x is the only connected device: tried as the first iAP2 phone (stored "
+                      "once an iAP2 channel to it opens)", phone_id(g_last));
+        }
+    }
     if (found >= 0 && (!w_up || found != w_idx)) {
         w_up = 1; w_idx = found; w_rm = RDEV_TAB + (unsigned)found * RDEV_SIZE; w_up_since = now;
         w_tries = 0; w_done = 0; w_block = 0; w_next = 0; w_once &= ~(ONCE_DEFER | ONCE_KILL | ONCE_SWITCH | ONCE_DAEMON | ONCE_LATCH);
         o_nacc = 0;
+        if (o_armed) {                                      /* review 2 M2: a request of the earlier link-up never moves to this one */
+            o_armed = 0;
+            blog("bt reopen: request (airplayd ts_ms %s) dropped: the phone of the client mode changed or its link came up again", o_ts);
+        }
+        o_tries = 0; o_done = 0;
         if (bt_read(w_rm, e, sizeof e))
             blog("client: link of the last iAP2 phone #%04x is up (device entry %d, byte +0xc = %u); our channel follows in %u ms unless the phone opens its own",
                  phone_id(g_last), found, e[0xc], WLCP_BTHOOK_CL_DELAY_MS);
@@ -1673,6 +1746,7 @@ static void cl_scan(uint64_t now)
         w_up = 0; w_idx = -1;
         blog("client: link of the last iAP2 phone is down");
     }
+    if (found < 0 && g_cand) cand_drop("its link is down", 0);
 }
 
 /* SDP_Query for the phone's iAP2 service. Return codes the stack gives BEFORE the token is put on a list (0x12, 0x15, 0x11: SDP_Query
@@ -1710,6 +1784,7 @@ static void cl_start(uint64_t now)
     }
     w_tries++;
     w_att = 1;
+    w_pid = phone_id(g_last);
     w_t0 = now;
     g_cl_busy = 1;
     memset(g_tok, 0, sizeof g_tok);
@@ -1749,7 +1824,7 @@ static void cl_sdp_done(uint64_t now)
     if (g_cl_state == CL_SDP_DONE) g_cl_state = res == CLR_OK && w_att ? CL_SDP_DONE : CL_IDLE;
     pthread_mutex_unlock(&g_mx);
     if (!w_att) return;
-    if (res == CLR_NOSERVICE) { cl_fail(now, "the phone has no iAP2 service (SDP)", 1); return; }
+    if (res == CLR_NOSERVICE) { cl_fail(now, "the phone has no iAP2 service (SDP)", 1); cand_drop("it has no iAP2 service", 1); return; }
     if (res == CLR_CONT) { cl_fail(now, "SDP answer in several parts (continuation state): not followed up", 0); return; }
     if (res != CLR_OK) { cl_fail(now, "no usable SDP answer", 0); return; }
     if (g_ind || g_pend || g_open) { cl_abort(); return; }    /* a phone indication is pending: the phone wins, no open of ours */
@@ -1804,7 +1879,12 @@ static void cl_tick(void)
         w_nopen = g_cl_nopen;
         w_done = 1;
         if (w_att) { w_att = 0; g_cl_busy = 0; unlink(WLCP_BTHOOK_CGUARD); }
-        blog("client: our channel to phone #%04x is open (attempt %u): bridging to the daemon", phone_id(g_last), w_tries);
+        blog("client: our channel to phone #%04x is open (attempt %u): bridging to the daemon", w_pid, w_tries);
+        if (g_cand) {                                       /* first pairing: our channel to the candidate opened: it is the last iAP2 phone */
+            g_cand = 0;
+            blog("client: phone #%04x accepted our iAP2 channel: stored as the last iAP2 phone%s", phone_id(g_last),
+                 last_store(g_last) ? "" : " (in memory only: " WLCP_BTHOOK_LASTPHONE " could not be written)");
+        }
     }
     if (g_cl_close_req) { g_cl_close_req = 0; cl_close("our channel opened while it must not stay open"); }
     st = g_cl_state;
@@ -1835,7 +1915,7 @@ static void cl_tick(void)
     w_lastpoll = now;
     cl_scan(now);
     if (!g_have_last) {
-        if (!(w_once & ONCE_NOPHONE)) { w_once |= ONCE_NOPHONE; blog("client: no last iAP2 phone known yet: waiting until a phone opens its own iAP2 channel once"); }
+        if (!g_have_st && !(w_once & ONCE_NOPHONE)) { w_once |= ONCE_NOPHONE; blog("client: no last iAP2 phone known yet: waiting until exactly one device is connected (then that one is tried) or a phone opens its own iAP2 channel"); }
         return;
     }
     if (!w_up || w_done || w_att || g_cl_state != CL_IDLE || g_open || g_pend || g_ind || g_sock >= 0) {

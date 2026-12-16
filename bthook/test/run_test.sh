@@ -155,7 +155,7 @@ reg kill off;   echo "ok    bridge library: kill switch wlcp-bt-off"
 for c in client_off client_learn client_identity client_btsym client_guard_left client_happy client_phone_first client_wins_sdp client_wins_open \
          client_retry client_noservice client_sdp_timeout client_open_timeout client_open_fail client_rc client_defer client_other_phone client_kill \
          client_switch_off client_nodaemon client_link_gone client_open_rc client_open_linked client_dead_close client_cont client_ind_in_parse \
-         client_marker_link client_last_link; do
+         client_marker_link client_last_link client_first_pair client_first_noservice client_first_two client_first_down client_first_race client_first_headset client_first_other_opens client_other_both client_stored_first client_stored_opens; do
     reg $c; echo "ok    bridge library: $c"
 done
 # BT release (BT_RELEASE_ON, request file of airplayd): RF_CloseChannel on the server channel once per connection, after the delay

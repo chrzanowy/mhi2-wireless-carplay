@@ -41,6 +41,13 @@ final class CpRuntime implements Runnable {
      *  SHOWUI_WINDOW_MS (an untake loop of the HMI must not bounce for ever). */
     static final int SHOWUI_MAX = 3;
     static final long SHOWUI_WINDOW_MS = 60000L;
+    /** The car's day/night (CpPort.dayNight) is read this often, also without a session, and sent to airplayd as
+     *  "night 0|1" on a change and again every DAYNIGHT_RESEND_MS (a restarted airplayd learns it again): airplayd keeps it
+     *  for the next /info, which the phone reads before the HMI's startService (car test 2026-12-13: the phone started in
+     *  day mode at night because "night 1" came only after startService). */
+    static final long DAYNIGHT_PERIOD_MS = 1000L;
+    static final long DAYNIGHT_RESEND_MS = 30000L;
+    static final int DAYNIGHT_MAX_FAILURES = 3;
     static final int ECHO_NONE = 0, ECHO_UI = 1, ECHO_TAKE = 2, ECHO_BORROW = 3, ECHO_GIVE = 4, ECHO_SHOWUI = 5;
 
     /** Audio kinds on the wire, indexed by DSICarplay AUDIOTYPE_* (0 none, 1 alert, 2 media, 3 telephony, 4 speech). */
@@ -97,6 +104,13 @@ final class CpRuntime implements Runnable {
     private int hsOffCount;
     private long hsLastCheck = -1L;
     private long hsToggledAt = -1L;
+    private boolean dnRead;
+    private long dnReadAt;
+    private int dnSent = -1;
+    private long dnSentAt;
+    private int dnHmi = -1;              // the HMI's own night (startService / requestNightMode) of this session: it wins
+    private int dnFailures;
+    private boolean dnOff;
     private String hsLast = "";
     private DatagramSocket tx;
     private int sendErrors;
@@ -224,6 +238,7 @@ final class CpRuntime implements Runnable {
         try {
             checkFault();
             if (off) return;
+            dayNight(now);
             boolean want = s != null && s.routeB();
             if (reg != null) {
                 boolean nat = false;
@@ -368,6 +383,7 @@ final class CpRuntime implements Runnable {
             log("stand-in DSICarplay withdrawal failed (".concat(why).concat("): ").concat(String.valueOf(t)));
         }
         if (wasStarted) send("hmi stop");
+        dnHmi = -1;
         if (granted != 0 || audioPending) {
             granted = 0;
             audioPending = false;
@@ -410,6 +426,11 @@ final class CpRuntime implements Runnable {
                     log("hmi ".concat(line.substring(1)));
                 } else {
                     send(line);
+                    if (line.equals("night 0") || line.equals("night 1")) {
+                        dnHmi = line.charAt(6) - '0';
+                        dnSent = dnHmi;
+                        dnSentAt = now;
+                    }
                     if (line.startsWith("showui")) {
                         hmiHolds = false;   // the HMI itself asks for CarPlay
                         startEcho(ECHO_UI, s, now, "requestUI");
@@ -847,15 +868,51 @@ final class CpRuntime implements Runnable {
         return r;
     }
 
+    /** The car's day/night to airplayd (DAYNIGHT_PERIOD_MS). While a session's HMI has said its own day/night, that one is
+     *  kept (it may follow a display setting the sensor does not) and not resent. A failing read three times in a row: off for this start. */
+    private void dayNight(long now) {
+        if (dnOff || (dnRead && now - dnReadAt < DAYNIGHT_PERIOD_MS)) return;
+        dnRead = true;
+        dnReadAt = now;
+        int night = dnHmi;
+        if (night < 0) {
+            int v;
+            try {
+                v = port.dayNight();
+                dnFailures = 0;
+            } catch (Throwable t) {
+                if (++dnFailures >= DAYNIGHT_MAX_FAILURES) {
+                    dnOff = true;
+                    log("day/night: the factory service is not readable, off for this start: ".concat(String.valueOf(t)));
+                }
+                return;
+            }
+            if (v != 1 && v != 2) return;
+            night = v == 2 ? 1 : 0;
+        }
+        if (night != dnSent) {
+            log(new StringBuffer("day/night: ").append(night == 1 ? "night" : "day").append(dnHmi >= 0 ? " (the HMI's)" : " (the car's sensor)").toString());
+        } else if (dnHmi >= 0 || now - dnSentAt < DAYNIGHT_RESEND_MS) {
+            return;   // the HMI's value went out with its session (an airplayd restart ends the session): no resend
+        }
+        dnSent = night;
+        dnSentAt = now;
+        send(night == 1 ? "night 1" : "night 0", false);
+    }
+
     // ---- UDP ------------------------------------------------------------------------------------------------------
 
     /** One command datagram to airplayd's command port (its "ok"/"err" answers are not read). */
     private void send(String line) {
+        send(line, true);
+    }
+
+    private void send(String line, boolean logIt) {
         try {
             if (tx == null) tx = new DatagramSocket();
             byte[] b = line.concat("\n").getBytes("UTF-8");
             tx.send(new DatagramPacket(b, b.length, InetAddress.getByName("127.0.0.1"), ctlPort));
-            if (!line.startsWith("touch ") && !line.startsWith("knob ")) log("-> airplayd: ".concat(line));
+            if (logIt && !line.startsWith("touch ") && !line.startsWith("knob ")) log("-> airplayd: ".concat(line));
         } catch (IOException e) {
             if (sendErrors++ < 5) log("-> airplayd failed: ".concat(String.valueOf(e)));
         }

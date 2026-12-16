@@ -189,10 +189,25 @@ the probe's existing list.
 `bthook_ids_client.h` differs (23 functions, code windows and literal words, `gen_ids.py --set client`); `dlsym(RTLD_DEFAULT, "bt")` is not
 `0x2d5914`. The whole-text-segment hash of the worker still guards everything (a mismatch there stops the whole library, as before).
 
-**Which phone.** Only the last phone that opened its own iAP2 channel to us: when a phone opens our server channel (event 2) while the
+**Which phone.** The stored last iAP2 phone (or a new one, below): when a phone opens our server channel (event 2) while the
 mode is on, its BD_ADDR is stored in `/mnt/persist/wlcp/bt-last-phone` (old file removed, new one created 0600; 12 hex digits in the byte
-order the stack keeps, then a newline). A phone that never opened its own channel since the switch went on is never contacted. The
+order the stack keeps, then a newline). The
 log never shows an address: a phone is `#xxxx`, a 16-bit FNV-1a of its address.
+
+**New phones (issue #11).** An iPhone does not always open its own iAP2 channel after a fresh pairing, so waiting for that could last for
+hours: on a new install (no `bt-last-phone`), after a change of phone, or for the owner's phone after a passenger's. So, whenever the phone
+of the client mode is not connected, it is chosen again: the stored phone when it is connected; otherwise the only device in the table in
+state 3 (connected), with no other entry being set up or torn down, is tried as an iAP2 phone (a candidate, in memory only; log `... phone
+#xxxx is the only connected device: tried as the first iAP2 phone` with nothing stored, `... tried as a new iAP2 phone` when the stored
+phone is away). The attempt is the normal one (the delay, the phone wins, SDP, open). The candidate is stored in `bt-last-phone` (and
+replaces the stored phone) only when an iAP2 channel to it opens: ours (`accepted our iAP2 channel: stored as the last iAP2 phone`) or the
+phone's own. Two or more connected devices besides the stored phone: none is guessed; the stored phone connected: always that one. The
+candidate's link goes down first: dropped. It answers the SDP query with no iAP2 service (an Android phone, a headset): dropped and not
+tried again until btstack restarts (the last 4 such devices are kept), and it no longer counts as connected, so a headset that stays
+connected does not keep a phone from being tried. The phone of the client mode is chosen only while no attempt, channel or daemon
+connection of the bridge exists, so it never changes while an attempt runs (supervisor review F1). A passenger's iPhone that is the only
+connected device gets our channel too; the policy of the settings app (only the default phone) still decides in airplayd whether it may
+start a session, and the owner's phone, once it is the only connected device again, is tried and stored back.
 
 **Trigger: the stack's remote device table, read only.** Chosen because it needs no new interposition, no lowered trace threshold, no
 CMGR handler (a handler would be associated with the link and hold it, and its event layout is unverified) and no link of our own

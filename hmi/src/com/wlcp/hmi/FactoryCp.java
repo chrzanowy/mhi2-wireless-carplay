@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package com.wlcp.hmi;
 
+import de.vw.mib.asl.api.system.ASLSystemAPI;
+import de.vw.mib.asl.api.system.ASLSystemFactory;
+import de.vw.mib.asl.api.system.daynight.DayNightService;
 import de.vw.mib.asl.framework.internal.framework.ServiceManager;
 import de.vw.mib.asl.framework.internal.framework.dsi.DSIInterceptor;
 import de.vw.mib.asl.framework.internal.framework.dsi.skeleton.DSISkeletonTarget;
@@ -36,6 +39,9 @@ import org.osgi.framework.ServiceRegistration;
  * - hotspot: EventDispatcherHSM.getTarget(7800) = HsmTargetWLAN, its package-private field stateWLANMain and there the
  *   private fields wlanRole and pendingHotspotState (reflection: read only), ASLWLANData.isWLANActivated(), and the event
  *   (sender 0, target 7800, event 1073941842) that StateWLANMain.handle treats as the hotspot toggle.
+ *
+ * - day/night: ASLSystemFactory.getSystemApi().getDayNightService().getDayNightModeSensorValue() (DayNightServiceImpl keeps
+ *   the value of DSIGeneralVehicleStates; the factory Android Auto ASLHandler reads it the same way; MODE_DAY 1, MODE_NIGHT 2).
  *
  * No class literal (J9 class version 46): Class.forName.
  */
@@ -152,5 +158,13 @@ final class FactoryCp extends DSIInterceptor implements CpPort {
         if (ServiceManager.mGenericEventFactory == null) throw new IllegalStateException("no event factory");
         EventGeneric e = ServiceManager.mGenericEventFactory.newEvent(0, WLAN_TARGET_ID, EV_TOGGLE_HOTSPOT);
         dispatcher().sendSafe(e);
+    }
+
+    public int dayNight() throws Exception {
+        ASLSystemAPI a = ASLSystemFactory.getSystemApi();
+        if (a == null) throw new IllegalStateException("no system API");
+        DayNightService d = a.getDayNightService();
+        if (d == null) throw new IllegalStateException("no day/night service");
+        return d.getDayNightModeSensorValue();
     }
 }

@@ -26,7 +26,7 @@ STOCK_BT_SIZE = 1846500
 # The bridge library of prebuilt/ (bthook/build.sh output, the register source built with -DWLCP_BTHOOK_BRIDGE, two byte-identical
 # builds). Installed as /mnt/app/wlcp/bt/libwlcp_bthook_bridge.so; the wrapper preloads it with WLCP_BTHOOK=bridge. A card is built
 # only from exactly this file. (prebuilt/ also keeps the libraries and probes of the earlier staged levels; no card carries them.)
-PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "d061b571820cf516c288918f1b02039325351bd0e2d347fd9b03db5487f982db", 59783)
+PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "672139f566078500182e9d000be2d4a0b769f2cdc025c9f21b04316a956a1249", 62826)
 
 # The daemon wlcpd (wlcpd/build.sh output, two byte-identical builds; NEEDED libsocket.so.3 + libc.so.3); a card is built only from
 # exactly this file.
@@ -67,7 +67,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "32f115a4327e9ac56a7eeed1a4494477c33bb28ab5e6ca152bceb1b40005eca0", 888105)
+PINNED_AIRPLAYD = ("airplayd", "f9ea5a2c35b3dd902a195977c9476a64921715670c534236cc47d2182e993071", 888185)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written

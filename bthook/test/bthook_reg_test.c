@@ -105,6 +105,21 @@ static void die(const char *fmt, ...)
 
 static void msleep(unsigned ms) { usleep(ms * 1000u); }
 
+static __attribute__((unused)) int count_log(const char *s)
+{
+    FILE *f = fopen(P_LOG, "r");
+    char *t, *q;
+    long n;
+    int r = 0;
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
+    t = calloc(1, (size_t)n + 1);
+    if (fread(t, 1, (size_t)n, f) != (size_t)n) {}
+    fclose(f);
+    for (q = t; (q = strstr(q, s)) != NULL; q += strlen(s)) r++;
+    free(t);
+    return r;
+}
 static int log_has(const char *s)
 {
     FILE *f = fopen(P_LOG, "r");
@@ -739,6 +754,124 @@ static int client_case(const char *c)
         CHECK(client_calls() == 0);
         return 0;
     }
+    if (!strcmp(c, "client_first_pair")) {           /* issue #11: no last phone, one connected device: our channel to it, then stored */
+        uint8_t d[10] = { 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 }, got[10];
+        char t[32] = { 0 };
+        FILE *f;
+        register_all();
+        CHECK(log_has("no last iAP2 phone yet"));
+        phone(1, 3, PH_A);
+        wait_log("tried as the first iAP2 phone");
+        CHECK(!exists(P_LAST));
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x46);
+        wait_call("rf_open7");
+        CHECK(!exists(P_LAST));                       /* not before the channel is open */
+        ccb(2, 0, NULL, 0, NULL);
+        wait_log("accepted our iAP2 channel: stored as the last iAP2 phone");
+        f = fopen(P_LAST, "r"); CHECK(f && fgets(t, sizeof t, f)); fclose(f);
+        CHECK(!strcmp(t, "112233445566\n"));
+        CHECK(!log_has("112233445566") && !log_has("no last iAP2 phone known yet: waiting"));
+        ccb(5, 0, d, 10, NULL);
+        CHECK(read_exact(10, got, 2000) == 10 && memcmp(got, d, 10) == 0);
+        return 0;
+    }
+    if (!strcmp(c, "client_first_noservice")) {      /* the only device has no iAP2 service: rejected until btstack restarts, nothing stored */
+        rc_parse = 1;
+        register_all();
+        phone(1, 3, PH_A);
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x46);
+        wait_log("no longer tried as the first iAP2 phone: it has no iAP2 service (not tried again until btstack restarts)");
+        phone(1, 0, NULL);
+        msleep(200);
+        phone(1, 3, PH_A);                            /* the same device again: not tried */
+        msleep(900);
+        CHECK(count_calls("sdp_query") == 1 && !exists(P_LAST));
+        return 0;
+    }
+    if (!strcmp(c, "client_first_two")) {            /* two connected devices and no last phone: none is guessed */
+        register_all();
+        phone(1, 3, PH_A);
+        phone(2, 3, PH_B);
+        msleep(900);
+        CHECK(client_calls() == 0 && !log_has("tried as the first iAP2 phone") && !exists(P_LAST));
+        phone(2, 0, NULL);                            /* one leaves: the other is tried */
+        wait_log("tried as the first iAP2 phone");
+        client_to_query(1);
+        accept_client();
+        return 0;
+    }
+    if (!strcmp(c, "client_first_down")) {           /* the candidate's link goes down before anything opened: dropped, not stored */
+        register_all();
+        phone(1, 3, PH_A);
+        wait_log("tried as the first iAP2 phone");
+        phone(1, 0, NULL);
+        wait_log("is no longer tried as the first iAP2 phone: its link is down");
+        CHECK(!exists(P_LAST) && wlcp_test_cl(6) == 0);
+        phone(1, 3, PH_A);                            /* back: tried again */
+        client_to_query(1);
+        accept_client();
+        return 0;
+    }
+    if (!strcmp(c, "client_first_race")) {           /* review F1: the candidate's link goes during its SDP query and another device comes: no
+                                                        open to anyone with the old answer, the new device is chosen only after the attempt ended */
+        register_all();
+        phone(1, 3, PH_A);
+        client_to_query(1);
+        accept_client();
+        phone(1, 0, NULL);
+        wait_log("is no longer tried as the first iAP2 phone: its link is down");
+        phone(2, 3, PH_B);
+        msleep(400);
+        CHECK(count_log("is the only connected device: tried") == 1);   /* not while our attempt runs */
+        sdp_answer(0x46);
+        wait_log("the phone's link is gone");
+        g_expect_rm = RDEV_TAB + 2u * 0x234u;
+        wait_ncalls("sdp_query", 2);                  /* now the new device, after the retry gap */
+        CHECK(count_calls("rf_open") == 0 && count_log("is the only connected device: tried") == 2 && g_rm_ok && !exists(P_LAST));
+        accept_client();
+        return 0;
+    }
+    if (!strcmp(c, "client_first_headset")) {        /* review F2: a rejected device stays connected; a new phone is still tried */
+        rc_parse = 1;
+        register_all();
+        g_expect_rm = RDEV_TAB + 2u * 0x234u;
+        phone(2, 3, PH_B);                            /* a headset, connected for good */
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x46);
+        wait_log("it has no iAP2 service (not tried again until btstack restarts)");
+        g_expect_rm = RDEV_TAB + 0x234u;
+        phone(1, 3, PH_A);                            /* the new phone */
+        wait_ncalls("sdp_query", 2);
+        CHECK(g_rm_ok && count_log("is the only connected device: tried") == 2);
+        accept_client();
+        return 0;
+    }
+    if (!strcmp(c, "client_first_other_opens")) {    /* the candidate is being tried and another phone opens its own channel: that one is stored */
+        char t[32] = { 0 };
+        FILE *f;
+        register_all();
+        phone(1, 3, PH_A);
+        client_to_query(1);
+        accept_client();
+        close(g_cs); g_cs = -1;
+        phone(2, 3, PH_B);
+        srv_cb_rm(1, 2);
+        accept_client();
+        wait_call("respond1");
+        srv_cb_rm(2, 2);
+        wait_log("stored as the last iAP2 phone");
+        f = fopen(P_LAST, "r"); CHECK(f && fgets(t, sizeof t, f)); fclose(f);
+        CHECK(!strcmp(t, "A1A2A3A4A5A6\n") || !strcmp(t, "a1a2a3a4a5a6\n"));
+        sdp_answer(0x46);
+        msleep(300);
+        CHECK(count_calls("rf_open") == 0);
+        return 0;
+    }
     write_last(PH_A);
     if (!strcmp(c, "client_identity") || !strcmp(c, "client_btsym") || !strcmp(c, "client_guard_left")) {
         if (!strcmp(c, "client_identity")) g_buf[0x2774dc + 5] ^= 1;     /* RF_OpenClientChannel; the text hash also differs then: ... */
@@ -1033,11 +1166,87 @@ static int client_case(const char *c)
         wait_ncalls("sdp_query", 1);
         return 0;
     }
-    if (!strcmp(c, "client_other_phone")) {           /* another phone's link only: nothing */
+    if (!strcmp(c, "client_other_phone")) {           /* issue #11: the stored phone is away, another phone is the only connected device: it is
+                                                         tried and stored; later the stored-before phone alone is tried again and stored back */
+        char t[32] = { 0 };
+        FILE *f;
+        register_all();
+        g_expect_rm = RDEV_TAB + 2u * 0x234u;
+        phone(2, 3, PH_B);
+        wait_log("the stored iAP2 phone is not connected: phone #");
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x46);
+        wait_call("rf_open7");
+        ccb(2, 0, NULL, 0, NULL);
+        wait_log("accepted our iAP2 channel: stored as the last iAP2 phone");
+        f = fopen(P_LAST, "r"); CHECK(f && fgets(t, sizeof t, f)); fclose(f);
+        CHECK(!strcmp(t, "A1A2A3A4A5A6\n"));
+        ccb(4, 19, NULL, 0, NULL);                    /* our channel closes, the passenger leaves */
+        { char x; CHECK(read_exact(1, (uint8_t *)&x, 2000) == 0); }
+        phone(2, 0, NULL);
+        wait_log("is down");
+        g_expect_rm = RDEV_TAB + 0x234u;
+        phone(1, 3, PH_A);                            /* the owner alone: tried as a new phone, stored back once our channel opens */
+        wait_ncalls("sdp_query", 2);
+        CHECK(g_rm_ok && count_log("is the only connected device: tried") == 2);
+        accept_client();
+        sdp_answer(0x46);
+        wait_ncalls("rf_open", 2);
+        ccb(2, 0, NULL, 0, NULL);
+        for (i = 0; i < 400 && count_log("accepted our iAP2 channel: stored as the last iAP2 phone") < 2; i++) msleep(10);   /* review 2 L2 */
+        CHECK(count_log("accepted our iAP2 channel: stored as the last iAP2 phone") == 2);
+        f = fopen(P_LAST, "r"); CHECK(f && fgets(t, sizeof t, f)); fclose(f);
+        CHECK(!strcmp(t, "112233445566\n"));
+        return 0;
+    }
+    if (!strcmp(c, "client_stored_first")) {          /* review 2 M1: a candidate stays connected between its retries, the stored phone comes:
+                                                         the stored phone is chosen */
+        register_all();
+        g_expect_rm = RDEV_TAB + 2u * 0x234u;
+        phone(2, 3, PH_B);
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x11);                             /* not a search answer: the attempt fails, the next one after the retry gap */
+        wait_log("attempt 1 failed");
+        g_expect_rm = RDEV_TAB + 0x234u;
+        phone(1, 3, PH_A);
+        wait_log("is no longer tried as a new iAP2 phone: the stored phone is connected");
+        wait_ncalls("sdp_query", 2);
+        CHECK(g_rm_ok);
+        accept_client();
+        return 0;
+    }
+    if (!strcmp(c, "client_stored_opens")) {          /* the stored phone opens its own channel while a candidate's SDP query runs: back to it,
+                                                         nothing of the candidate stored, no open of ours */
+        char t[32] = { 0 };
+        FILE *f;
+        register_all();
+        g_expect_rm = RDEV_TAB + 2u * 0x234u;
+        phone(2, 3, PH_B);
+        client_to_query(1);
+        accept_client();
+        close(g_cs); g_cs = -1;
+        phone(1, 3, PH_A);
+        srv_cb_rm(1, 1);
+        accept_client();
+        wait_call("respond1");
+        srv_cb_rm(2, 1);
+        wait_log("(it is the stored last phone)");
+        sdp_answer(0x46);
+        msleep(300);
+        CHECK(count_calls("rf_open") == 0);
+        f = fopen(P_LAST, "r"); CHECK(f && fgets(t, sizeof t, f)); fclose(f);
+        CHECK(!strcmp(t, "112233445566\n"));
+        return 0;
+    }
+    if (!strcmp(c, "client_other_both")) {            /* the stored phone and another one connected: the stored one only */
         register_all();
         phone(2, 3, PH_B);
-        msleep(800);
-        CHECK(client_calls() == 0 && !log_has("link of the last"));
+        phone(1, 3, PH_A);
+        client_to_query(1);
+        accept_client();
+        CHECK(g_rm_ok && !log_has("is the only connected device"));
         return 0;
     }
     if (!strcmp(c, "client_kill") || !strcmp(c, "client_switch_off")) {     /* kill switch / switch removed after start: no attempt */
@@ -1094,9 +1303,7 @@ static int client_case(const char *c)
         register_all();
         CHECK(log_has("client open mode ON") && log_has("no last iAP2 phone yet"));
         phone(1, 3, PH_A);
-        msleep(600);
-        CHECK(client_calls() == 0);
-        srv_cb_rm(1, 1);                              /* the phone opens its own: stored as a fresh regular file, the target untouched */
+        srv_cb_rm(1, 1);                              /* the phone opens its own (within the delay): stored as a fresh regular file, the target untouched */
         accept_client();
         wait_call("respond1");
         srv_cb_rm(2, 1);
