@@ -12,7 +12,7 @@ level (`card/wlcp.sh bt-on <level>`), each level needing the previous one confir
 | 2b | `register` | `libwlcp_bthook_reg.so` | registers RFCOMM channel 4 and two SDP records; the phone's RFCOMM open is refused |
 | 2c | `bridge` | `libwlcp_bthook_bridge.so` | as 2b, plus the daemon bridge: a phone connection is accepted only when the daemon is reachable |
 | 2c + client | `bridge` and `/mnt/persist/wlcp/BT_CLIENT_ON` | `libwlcp_bthook_bridge.so` | as 2c, plus the car opens the iAP2 channel to the last iAP2 phone itself (see "Client open"); default off |
-| 2c + release | `bridge` and `/mnt/persist/wlcp/BT_RELEASE_ON` | `libwlcp_bthook_bridge.so` | as 2c, plus the car closes the open iAP2 channel (the phone's or our own client channel) when the phone asks for it in a wireless session (see "BT release"); default off |
+| 2c + release | `bridge` and `/mnt/persist/wlcp/BT_RELEASE_ON` | `libwlcp_bthook_bridge.so` | as 2c, plus the car closes the open iAP2 channel (the phone's or our own client channel) when the phone asks for it in a wireless session (see "BT release"); the card has no button for it since 2026-12-17: every WL install creates the file (always on) |
 
 Not installed anywhere yet: nothing here has been run in a car.
 
@@ -344,8 +344,8 @@ phone's Bluetooth iAP2 link (Carlinkit about 2 s later); while the link stays up
 the request file `/ramdisk/wlcp/bt-release` (`v=1`, `ts_ms=<airplayd monotonic ms>`, written as `.new` and renamed) when it gets that
 command; this library then closes the iAP2 RFCOMM channel the phone opened to our registered server channel.
 
-**Switch.** On when `/mnt/persist/wlcp/BT_RELEASE_ON` exists. It is read for every request, so it can be turned on or off without restarting
-btstack. Whether a release is possible at all is decided once, at library start, and logged right after the client line:
+**Switch.** On when `/mnt/persist/wlcp/BT_RELEASE_ON` exists. It is read for every request (by hand it can be turned on or off without
+restarting btstack; the card has no button for it since 2026-12-17 and every WL install creates it). Whether a release is possible at all is decided once, at library start, and logged right after the client line:
 `bt release: available (switch read per request)` or `bt release: unavailable: <reason>`. Reasons: the client identity check failed (the
 same 23 entries of `bthook_ids_client.h` and the `bt` symbol as "Client open"; that check now runs in bridge mode whether the client switch
 is on or not, read only), or the marker `/ramdisk/wlcp/bt-release-trying` exists (a release was running when btstack ended: crash guard for

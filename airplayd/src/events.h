@@ -25,7 +25,8 @@
    wait in pend, where the stale ones can still be dropped, not sealed (sealed bytes can never be dropped: the nonces count) */
 #define EV_OUT_SOFT 16384u
 /* stale commands give way only to a newer one of the same kind for the same target (review M1: a lone touch release or night mode
-   change is never dropped): forceKeyFrame per display and setNightMode keep only the newest in pend; hidSendReport (each report is
+   change is never dropped): forceKeyFrame per display, setNightMode, and uiAppearanceUpdate / mapAppearanceUpdate per display
+   (each kind on its own) keep only the newest in pend; hidSendReport (each report is
    the device's whole state) drops an older report of the same device only while the HID reports hold more than this many bytes */
 #define EV_DROP_PEND_MAX 4096u
 #define EV_ENT_HEAD 9u /* flags, body length (4), target key (4) */
@@ -38,6 +39,12 @@
 #define EV_IAP_RING 128u           /* iAP requests in pend at most (more = no room) */
 #define EV_CSEQ_MAP 4096u          /* CSeq values remembered as iAPSendMessage or not (for the replies) */
 #define EV_IAP_BAD_LOG_MS 30000u   /* non-200 replies to iAPSendMessage: the first logged, then a summary at most this often */
+#define EV_WATCH_RING 8u           /* day/night commands (setNightMode, ui/mapAppearanceUpdate) awaiting a reply logged by name */
+
+typedef struct {
+    unsigned long cseq; /* 0 = free */
+    const char *what;
+} ev_watch;
 
 typedef struct {
     int lfd, fd;
@@ -73,6 +80,10 @@ typedef struct {
     unsigned long iap_bad, iap_bad_unlogged; /* non-200 replies to iAPSendMessage: all, not yet in a log line */
     int iap_bad_last;
     uint64_t iap_bad_log_ns;
+    ev_watch watch[EV_WATCH_RING]; /* sealed day/night commands: their replies are logged with the command's name */
+    unsigned watch_next;
+    int watch_status;              /* the last such reply: status and command (NULL = none yet) */
+    const char *watch_what;
 } ap_events;
 
 /* resource / transfer constants of changeModes (LIVI info.rs, video_playback.rs) */
@@ -92,6 +103,10 @@ int events_send_plist(ap_events *e, const uint8_t *plist, size_t n);
 int events_force_keyframe(ap_events *e, const char *display_uuid);   /* NULL = no params (the main screen) */
 int events_request_ui(ap_events *e, const char *url);                /* NULL = no url */
 int events_set_night_mode(ap_events *e, int night);
+/* uiAppearanceUpdate / mapAppearanceUpdate {uuid: the display (as in /info), appearanceMode 0 light / 1 dark, appearanceSetting
+   (as /info's ui/mapAppearanceSetting)}: the day/night of one display during a session. The newest per kind and display only. */
+int events_ui_appearance_update(ap_events *e, const char *display_uuid, unsigned mode, unsigned setting);
+int events_map_appearance_update(ap_events *e, const char *display_uuid, unsigned mode, unsigned setting);
 int events_change_modes(ap_events *e, const ap_mode_req *r, unsigned n);
 int events_hid_report(ap_events *e, uint32_t hid_uid, const uint8_t *report, size_t n); /* hidSendReport (hid.h builds reports) */
 /* requestSiri with params.siriAction: 2 = button down, 3 = button up (LIVI sends 2 then 3 for a click) */

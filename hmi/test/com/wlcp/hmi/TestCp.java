@@ -48,7 +48,7 @@ public final class TestCp {
         boolean nativeUp, raceOnce;
         Object handle;
         DSICarplay registered;
-        RuntimeException failUpdate;
+        RuntimeException failUpdate, failAudio, failUnregister;
         int[] hs = {0, 2, 0};
         boolean hsFail;
         int hsReads, toggles;
@@ -74,6 +74,7 @@ public final class TestCp {
             handle = null;
             registered = null;
             ev.add(hide ? "cp unregister hidden" : "cp unregister");
+            if (failUnregister != null) throw failUnregister;
         }
 
         public boolean nativePresent(Object own) {
@@ -95,6 +96,7 @@ public final class TestCp {
         }
 
         public void updateMainAudioType(DSIListener given, int type) {
+            if (failAudio != null) throw failAudio;
             ev.add("cp audioType " + type);
         }
 
@@ -176,8 +178,22 @@ public final class TestCp {
             session.setLastModified(System.currentTimeMillis() - 1000L * (writes++ % 7));
         }
 
+        /** airplayd repeats "wants" every 2 s while any is on (hmi_refresh_ms); off: airplayd gone (review M2 tests) */
+        boolean refresh = true;
+        long refreshedAt;
+        int refreshSeq = 1000;
+
         void step() {
             now += 500;
+            if (refresh && now - refreshedAt >= 2000) {
+                refreshedAt = now;
+                int m = cpr.wants();
+                if (m != 0) {
+                    StringBuilder b = new StringBuilder();
+                    for (int k = 1; k < CpRuntime.KIND.length; k++) if ((m & (1 << k)) != 0) b.append(b.length() > 0 ? "," : "").append(CpRuntime.KIND[k]);
+                    cpr.onAudio("WLAUDIO 1 " + (++refreshSeq) + " wants " + b);
+                }
+            }
             rt.step(now);
         }
 
@@ -261,6 +277,26 @@ public final class TestCp {
         hotspot();
         killSwitch();
         guards();
+        reviewH1PollThread();
+        reviewH2AudioHold();
+        reviewH2Bridge();
+        reviewM1Held();
+        reviewM2Wants();
+        reviewM3Clock();
+        reviewM5Queue();
+        reviewL1Drain();
+        reviewL2Untake();
+        reviewL4Bind();
+        reviewL5Shutdown();
+        reviewL6Failures();
+        supH2Take();
+        supH1Kicks();
+        supL3Reannounce();
+        supM3Missing();
+        supL6Both();
+        factoryDayNightGuard();
+        supUntilFull();
+        supRaceOnce();
         System.out.println("WL_CP_TESTS_PASS " + checks);
     }
 
@@ -321,8 +357,8 @@ public final class TestCp {
     }
 
     /** The car's day/night from the factory DayNightService, also without a session (airplayd keeps it for the /info the
-     *  phone reads before startService): on a change, again every DAYNIGHT_RESEND_MS, the HMI's own value wins during a
-     *  session (not resent), three failed reads switch it off. */
+     *  phone reads before startService): on a change, again every DAYNIGHT_RESEND_MS, also during a session; the HMI's own
+     *  value only while the sensor is unknown (not resent); three failed reads pause the reads for 30 s. */
     static void sensorNight() throws Exception {
         Env e = new Env();
         e.rt.attach(false);
@@ -347,7 +383,8 @@ public final class TestCp {
         e.run(31000);
         checkEq(e.cmds(), "", "unknown sensor value: nothing sent");
 
-        // a session: the HMI's own value (startService) wins over the sensor until the session ends
+        // a session: the car's sensor stays the source (as the native wired CarPlay, dio_manager, attribute 16); the HMI's
+        // own value (from processDayNight with a fixed coded default it said day all night, car 2026-12-17) is only logged
         e.cp.dn = 2;
         e.run(1000);
         checkEq(e.cmds(), "night 1", "sensor night again");
@@ -358,24 +395,63 @@ public final class TestCp {
         e.ev();
         e.night = false;
         e.start();
-        checkEq(e.cmds(), "hmi start 800 480; night 0", "startService: the HMI's day");
+        checkEq(e.cmds(), "hmi start 800 480", "startService says day: not sent, the sensor's night is kept");
+        check(e.logText().contains("day/night: the HMI says day, the car's sensor (night) is kept"), "the HMI's value is logged");
         e.run(31000);
         String c = e.cmds();
-        check(c.equals(""), "during the session the HMI's day is kept (no resend), not the sensor's night: " + c);
+        check(c.equals(""), "during the session the sensor's night is not resent (only on a change, as wired CarPlay): " + c);
+        e.cp.dn = 1;
+        e.run(1000);
+        checkEq(e.cmds(), "night 0", "the lights go off during the session: day at once");
+        int said = e.logText().split("the HMI says day, the car's sensor \\(day\\) is kept", -1).length - 1;
+        e.standIn().requestNightMode(false);
+        e.step();
+        e.standIn().requestNightMode(false);
+        e.step();
+        checkEq(e.cmds(), "", "the HMI says day as the sensor: nothing sent");
+        check(e.logText().split("the HMI says day, the car's sensor \\(day\\) is kept", -1).length - 1 <= said + 1,
+                "the HMI says the same as the sensor twice: at most one log line (none when its value was logged already)");
+        e.standIn().requestNightMode(true);
+        e.step();
+        checkEq(e.cmds(), "", "requestNightMode(night) while the sensor says day: not sent");
+        e.cp.dn = 0;
+        e.run(1500);
+        checkEq(e.cmds(), "night 1", "sensor unknown (value 0) during the session: the HMI's value counts");
+        check(e.logText().contains("day/night: night (the HMI's; the car's sensor is unknown)"), "logged as the HMI's");
+        e.run(31000);
+        checkEq(e.cmds(), "", "the HMI's value is not resent");
+        e.cp.dn = 1;
+        e.run(1000);
+        checkEq(e.cmds(), "night 0", "sensor known again (day): sent");
+        // failures during the session: after 3 the HMI's value counts while the reads pause
+        e.cp.dnFail = true;
+        e.run(3500);
+        checkEq(e.cmds(), "night 1", "reads failing in a session: the HMI's night is sent during the backoff");
+        e.cp.dnFail = false;
+        e.run(31000);
+        checkEq(e.cmds(), "night 0", "readable again after the pause: the sensor's day");
+        e.cp.dn = 2;
+        e.run(1000);
+        checkEq(e.cmds(), "night 1", "sensor night");
         e.session.delete();
         e.run(1500);
         c = e.cmds();
-        check(c.equals("hmi stop; night 1"), "after the session the sensor counts again: " + c);
+        check(c.equals("hmi stop"), "session end: no resend before 30 s: " + c);
+        e.run(31000);
+        checkEq(e.cmds(), "night 1", "outside the session the sensor's value is resent after 30 s");
 
-        // failures: three in a row switch it off for this start
+        // failures: three in a row pause the reads for 30 s (review M4: no longer off for the whole start), then read again
         e.cp.dnFail = true;
         e.run(5000);
-        check(e.logText().contains("day/night: the factory service is not readable, off for this start"), "off after 3 failures");
+        check(e.logText().contains("day/night: the factory service is not readable, read again every 30 s"), "paused after 3 failures");
         reads = e.cp.dnReads;
         e.cp.dnFail = false;
         e.cp.dn = 1;
         e.run(5000);
-        check(e.cp.dnReads == reads && e.cmds().equals(""), "off: no more reads or datagrams");
+        check(e.cp.dnReads == reads && e.cmds().equals(""), "paused: no reads or datagrams within the 30 s");
+        e.run(30000);
+        check(e.cp.dnReads > reads && e.logText().contains("day/night: readable again") && e.cmds().contains("night 0"),
+                "after the pause: read again, day sent");
     }
 
     static void registrationOrder() throws Exception {
@@ -563,7 +639,7 @@ public final class TestCp {
         checkEq(e.ev(), "cp updateMode S2 A2 | 3/2/3 1/0/0 2/2/0 (given)", "phone took audio, Siri listening");
         e.write(UP_B.replace(MODES, "screen=?\n"));
         e.step();
-        checkEq(e.ev(), "cp updateMode | (given)", "unknown modes are left out");
+        checkEq(e.ev(), "cp updateMode S2 A2 | (given)", "unknown modes: the screen and audio owners reported last are kept (review M1), unknown app states left out");
         e.cp.failUpdate = new IllegalStateException("no CarPlay notification listener yet");
         e.write(UP_B);
         e.step();
@@ -1174,4 +1250,376 @@ public final class TestCp {
         f.step();
         check(f.ev().equals("uninstall; cp unregister"), "SI detach: interceptors removed, stand-in withdrawn");
     }
+
+    // ---- the independent review of 2026-12-17 ---------------------------------------------------------------------
+
+    static ResourceRequest audioReq(int transfer) {
+        return new ResourceRequest(DSICarplay.RESOURCE_MAIN_AUDIO, transfer, DSICarplay.RESOURCETRANSFERPRIORITY_USER_INITIATED, 1, 1, 1);
+    }
+
+    static void askAudio(StandIn s, int transfer, String reason) {
+        s.requestModeChange(new ResourceRequest[] {audioReq(transfer)}, new AppStateRequest[0], reason);
+    }
+
+    static Env started(String session) throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(session);
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        return e;
+    }
+
+    /** H1: the real poll thread; a release posted while it works on earlier touches goes out at once, not after POLL_MS. */
+    static void reviewH1PollThread() throws Exception {
+        Env e = new Env();
+        e.write(UP_B);
+        e.rt.attach(true);
+        long until = System.currentTimeMillis() + 5000;
+        while (e.cp.registered == null && System.currentTimeMillis() < until) Thread.sleep(20);
+        check(e.cp.registered instanceof StandIn, "H1: the poll thread registered the stand-in");
+        StandIn s = (StandIn) e.cp.registered;
+        s.setNotification(new int[] {9, 12}, GIVEN);
+        ServiceConfiguration c = new ServiceConfiguration();
+        c.xResolution = 800;
+        c.yResolution = 480;
+        s.startService(c);
+        Thread.sleep(700);
+        e.cmds();
+        Thread poll = null;
+        for (Thread t : Thread.getAllStackTraces().keySet()) if ("wlcp-hmi".equals(t.getName())) poll = t;
+        check(poll != null && poll.getPriority() == Thread.NORM_PRIORITY, "H1: normal priority while the stand-in is registered");
+        long worst = 0;
+        e.airplayd.setSoTimeout(2000);
+        for (int r = 0; r < 25; r++) {
+            s.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(10, 10)});
+            for (int i = 0; i < 5; i++) s.postTouchEvent(1, 2, new TouchEvent[] {new TouchEvent(10 + i, 10)});
+            long t0 = System.nanoTime();
+            s.postTouchEvent(1, 0, new TouchEvent[] {new TouchEvent(20, 10)});
+            while (true) {
+                DatagramPacket p = new DatagramPacket(new byte[512], 512);
+                e.airplayd.receive(p);
+                if (new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8).startsWith("touch up")) break;
+            }
+            worst = Math.max(worst, (System.nanoTime() - t0) / 1000000L);
+            Thread.sleep(r % 5 * 7);
+        }
+        check(worst < 250, "H1: touch up within 250 ms in 25 gestures (worst " + worst + " ms; POLL_MS is 500)");
+        e.rt.switchOff("test end");
+        Thread.sleep(700);
+        check(e.cpr.isOff() && e.cp.registered == null, "H1/L5: switched off from the test thread: the poll thread withdrew before it ended");
+    }
+
+    /** H2: the HMI borrows main audio (its own prompt) while the phone still says audio=phone: the HMI is told the car has
+     *  it, nothing is asked again; the phone giving audio away drops the grant; its return on the same stream asks again. */
+    static void reviewH2AudioHold() throws Exception {
+        Env e = started(UP_B.replace("audio=car", "audio=phone"));
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "H2: media asked");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cpr.granted() == 2, "H2: granted");
+        e.cmds();
+        askAudio(e.standIn(), 3, "nav prompt");
+        e.step();
+        String ev = e.ev();
+        check(ev.contains("cp responseModeChange S2 A1 ") && e.cmds().contains("modes audio borrow"), "H2: the borrow answered with main audio at the car: " + ev);
+        e.run(20000);
+        ev = e.ev();
+        check(!ev.contains("cp audioType") && !ev.contains(" A2 "), "H2: while the HMI holds main audio: never reported at the device, never asked again: " + ev);
+        e.write(UP_B);   // the phone gives main audio to the car
+        e.step();
+        check(e.cpr.granted() == 0 && e.logText().contains("main audio left the phone (audio=car): grant dropped")
+                && e.cmds().contains("audio granted none"), "H2: main audio left the phone: grant dropped");
+        askAudio(e.standIn(), 4, "nav prompt done");
+        e.step();
+        check(e.cmds().contains("modes audio unborrow"), "H2: the unborrow reaches the phone");
+        e.ev();
+        e.write(UP_B.replace("audio=car", "audio=phone"));   // the phone plays on, same stream, no new want
+        e.run(1000);
+        check(e.ev().contains("cp audioType 2"), "H2: main audio back at the phone on the same stream: asked again at once");
+    }
+
+    /** H2: the device bridge only lasts until the phone first says audio=phone; then the phone's own answer is reported. */
+    static void reviewH2Bridge() throws Exception {
+        Env e = started(UP_B);
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().startsWith("cp updateMode S2 A2 "), "H2 bridge: want on, phone still audio=car: main audio reported at the device");
+        e.write(UP_B.replace("audio=car", "audio=phone"));
+        e.step();
+        e.ev();
+        e.write(UP_B);
+        e.step();
+        check(e.ev().contains("cp updateMode S2 A1 "), "H2 bridge: after audio=phone, the phone giving audio to the car is reported (A1)");
+    }
+
+    /** M1: no updateMode before the phone told its screen and audio owners. */
+    static void reviewM1Held() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B.replace(MODES, "screen=?\n"));
+        e.step();
+        e.start();
+        check(!e.ev().contains("updateMode") && e.logText().contains("updateMode held"), "M1: startService before the phone's modes: no updateMode with left-out resources");
+        e.write(UP_B);
+        e.step();
+        check(e.ev().contains("cp updateMode " + MODE_KEYS), "M1: the first known modes go out at once");
+    }
+
+    /** M2: wants expire when airplayd stops repeating them; a session end clears them. */
+    static void reviewM2Wants() throws Exception {
+        Env e = started(UP_B.replace("audio=car", "audio=phone"));
+        e.refresh = false;
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "M2: asked");
+        e.run(8000);
+        check(e.cpr.wants() != 0, "M2: 8 s silent: still on (window 16 s, airplayd may refresh every 5 s)");
+        e.run(9000);
+        check(e.cpr.wants() == 0 && e.logText().contains("audio wants cleared: no datagram from airplayd for 16 s")
+                && e.ev().contains("cp audioType 0"), "M2: airplayd silent for 16 s with a want on: cleared, audio type none");
+        Env f = started(UP_B.replace("audio=car", "audio=phone"));
+        f.cpr.onAudio("WLAUDIO 1 1 want media on");
+        f.step();
+        f.session.delete();
+        f.run(1000);
+        check(!f.cpr.registered() && f.cpr.wants() == 0, "M2: a session end clears the wants");
+    }
+
+    /** M3: a wall-clock jump is one poll; one damaged session file keeps the session for that poll. */
+    static void reviewM3Clock() throws Exception {
+        Env e = new Env();
+        WlRuntime rt = e.rt;
+        check(rt.clock(1000L) == 1000L && rt.clock(1500L) == 1500L && rt.clock(3601500L) == 2000L && rt.clock(3602000L) == 2500L
+                && rt.clock(5000L) == 3000L && rt.clock(5400L) == 3400L, "M3: clock jumps forward and back counted as one poll");
+        Env f = started(UP_B);
+        f.write("v=1\nid=s1\nstate=up\nroute=b\nbroken line without equals\n");
+        f.step();
+        check(f.cpr.registered() && !f.ev().contains("cp unregister"), "M3: one damaged session file: the session is kept for that poll");
+        f.write(UP_B);
+        f.step();
+        f.write("garbage\n");
+        f.step();
+        f.step();
+        check(!f.cpr.registered() && f.ev().contains("cp unregister"), "M3: damaged twice in a row: ended");
+    }
+
+    /** M5: moves coalesce; a release is queued even when the queue is full of other calls. */
+    static void reviewM5Queue() throws Exception {
+        Env e = started(UP_B);
+        StandIn s = e.standIn();
+        s.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(10, 10)});
+        for (int i = 0; i < 100; i++) s.postTouchEvent(1, 2, new TouchEvent[] {new TouchEvent(i, i)});
+        e.step();
+        checkEq(e.cmds(), "touch down 10 10; touch move 99 99", "M5: 100 moves coalesce into the newest");
+        s.postTouchEvent(1, 0, new TouchEvent[] {new TouchEvent(99, 99)});
+        e.step();
+        e.cmds();
+        s.postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(5, 5)});
+        for (int i = 0; i < 100; i++) s.postRotaryEvent(1);
+        s.postTouchEvent(1, 0, new TouchEvent[] {new TouchEvent(6, 6)});
+        e.step();
+        String c = e.cmds();
+        check(c.startsWith("touch down 5 5") && c.endsWith("touch up 6 6") && e.logText().contains("calls dropped"),
+                "M5: a full queue drops knob steps, never the touch up");
+    }
+
+    /** L1: a requestModeChange queued when the session ends is answered before the stand-in is withdrawn. */
+    static void reviewL1Drain() throws Exception {
+        Env e = started(UP_B);
+        ask(e.standIn(), 1, "popup");
+        e.session.delete();
+        e.step();
+        String ev = e.ev();
+        int a = ev.indexOf("cp responseModeChange"), u = ev.indexOf("cp unregister");
+        check(a >= 0 && u > a, "L1: answered, then withdrawn: " + ev);
+    }
+
+    /** L2: after an untake the phone's screen (it kept it) is reported at once, not after ECHO_MS. */
+    static void reviewL2Untake() throws Exception {
+        Env e = started(UP_B);
+        ask(e.standIn(), 1, "popup");
+        e.step();
+        e.run(3000);
+        e.ev();
+        ask(e.standIn(), 2, "popup closed");
+        e.step();
+        check(e.ev().contains("cp updateMode S2 "), "L2: untake, the phone kept the screen: updateMode at once");
+    }
+
+    /** L4: a failed bind of the audio port is tried again. */
+    static void reviewL4Bind() throws Exception {
+        Env e = new Env();
+        DatagramSocket block = new DatagramSocket(e.audioPort, InetAddress.getByName("127.0.0.1"));
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        check(e.logText().contains("audio port not bound (no audio grants), tried again every 10 s"), "L4: bind failed, logged");
+        block.close();
+        e.run(11000);
+        check(e.logText().contains("audio port " + e.audioPort + " bound"), "L4: bound on a later try");
+    }
+
+    /** L5: a switch-off asked from another thread is done by the poll thread. */
+    static void reviewL5Shutdown() throws Exception {
+        Env e = started(UP_B);
+        e.cpr.requestShutdown("test");
+        check(e.cpr.registered(), "L5: nothing done on the asking thread");
+        e.step();
+        check(e.cpr.isOff() && !e.cpr.registered() && e.logText().contains("withdrawn: off: test"), "L5: the next poll withdraws");
+    }
+
+    /** L6: a factory call that keeps failing is logged once. */
+    static void reviewL6Failures() throws Exception {
+        Env e = started(UP_B);
+        e.cp.failUpdate = new IllegalStateException("no CarPlay notification listener yet");
+        for (int i = 0; i < 4; i++) {
+            e.write(UP_B.replace("turns=phone", i % 2 == 0 ? "turns=car" : "turns=phone"));
+            e.step();
+        }
+        String log = e.logText();
+        int n = 0;
+        for (int i = log.indexOf("updateMode failed"); i >= 0; i = log.indexOf("updateMode failed", i + 1)) n++;
+        check(n == 1, "L6: the same failure logged once (" + n + ")");
+    }
+
+
+    // ---- the supervisor review of 53df494 (2026-12-17) -------------------------------------------------------------
+
+    /** The HMI takes main audio (the user picked FM; the stock HMI never sends an audio untake): the hold ends when the
+     *  phone answers; the phone taking audio back later is reported at the device and asked for. */
+    static void supH2Take() throws Exception {
+        Env e = started(UP_B.replace("audio=car", "audio=phone"));
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        e.ev();
+        e.cmds();
+        askAudio(e.standIn(), 1, "FM");
+        e.step();
+        check(e.cmds().contains("modes audio take"), "sup H2: the take reaches the phone");
+        e.write(UP_B);   // the phone answers: audio at the car
+        e.step();
+        check(e.logText().contains("audio hold of the HMI ended: the phone answered the take"), "sup H2: the phone's answer ends the hold");
+        e.run(10000);
+        e.ev();
+        e.write(UP_B.replace("audio=car", "audio=phone"));   // play pressed in CarPlay
+        e.run(1000);
+        String ev = e.ev();
+        check(ev.contains("cp updateMode S2 A2 ") && ev.contains("cp audioType 2"), "sup H2: the phone takes audio back: at the device, asked: " + ev);
+
+        Env f = started(UP_B.replace("audio=car", "audio=phone"));
+        askAudio(f.standIn(), 1, "FM");
+        f.step();
+        f.run(3000);
+        check(f.logText().contains("audio hold of the HMI ended: no answer to the take"), "sup H2: no answer within ECHO_MS: hold ends");
+
+        Env g = started(UP_B.replace("audio=car", "audio=phone"));
+        askAudio(g.standIn(), 3, "nav prompt");
+        g.step();
+        g.write(UP_B);
+        g.run(5000);
+        check(!g.logText().contains("audio hold of the HMI ended"), "sup H2: a borrow holds while the phone is at the car");
+        g.ev();
+        g.write(UP_B.replace("audio=car", "audio=phone"));   // a call: the phone takes it back
+        g.step();
+        check(g.logText().contains("audio hold of the HMI ended: the phone took main audio back") && g.ev().contains(" A2 "),
+                "sup H2: borrow, the phone takes main audio back: hold ends, reported at the device");
+    }
+
+    /** Wakes are never lost; the stand-in's own wakes drain only the queue. */
+    static void supH1Kicks() throws Exception {
+        Env e = started(UP_B);
+        e.rt.wake();
+        check(e.rt.kicked(), "sup H1: a wake is remembered");
+        e.step();
+        check(!e.rt.kicked(), "sup H1: the step serves it");
+        e.standIn().postTouchEvent(1, 1, new TouchEvent[] {new TouchEvent(3, 4)});
+        check(!e.rt.kicked(), "sup H1: a stand-in call asks for the fast drain only");
+        e.cpr.fast(null, e.now);
+        checkEq(e.cmds(), "touch down 3 4", "sup H1: the fast drain sends the queue");
+    }
+
+    /** The hidden unregister failed: the native DSICarplay is announced to the skeleton again. */
+    static void supL3Reannounce() throws Exception {
+        Env e = started(UP_B);
+        e.cp.failUnregister = new IllegalStateException("setProperties failed");
+        e.cp.nativeUp = true;
+        e.step();
+        String ev = e.ev();
+        check(ev.contains("cp unregister hidden; cp reannounce"), "sup L3: failed hidden withdrawal: reannounced (" + ev + ")");
+    }
+
+    /** Re-review: the full-step deadline; a clock set back makes the full step due at once. */
+    static void supUntilFull() {
+        check(WlRuntime.untilFull(1000L, -1L) == 500L && WlRuntime.untilFull(1200L, 1000L) == 300L
+                && WlRuntime.untilFull(1600L, 1000L) == 0L && WlRuntime.untilFull(900L, 1000L) == 0L,
+                "sup H1: full step due after POLL_MS, at once after a clock set back");
+    }
+
+    /** Re-review: the native-race withdrawal with a failed unregister reannounces once. */
+    static void supRaceOnce() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.cp.raceOnce = true;
+        e.cp.failUnregister = new IllegalStateException("setProperties failed");
+        e.write(UP_B);
+        e.step();
+        String ev = e.ev();
+        check(ev.indexOf("cp reannounce") >= 0 && ev.indexOf("cp reannounce") == ev.lastIndexOf("cp reannounce"),
+                "sup L3: race + failed unregister: one reannounce (" + ev + ")");
+    }
+
+    /** A missing session file ends the session in the same poll (no hysteresis). */
+    static void supM3Missing() throws Exception {
+        Env e = started(UP_B);
+        e.session.delete();
+        e.step();
+        check(!e.cpr.registered(), "sup M3: session file gone: withdrawn in the same poll");
+    }
+
+    /** Both factory calls failing: each logged once. */
+    static void supL6Both() throws Exception {
+        Env e = started(UP_B.replace("audio=car", "audio=phone"));
+        e.cp.failUpdate = new IllegalStateException("no listener");
+        e.cp.failAudio = new IllegalStateException("no listener");
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        for (int i = 0; i < 8; i++) {
+            e.write(UP_B.replace("audio=car", "audio=phone").replace("turns=phone", i % 2 == 0 ? "turns=car" : "turns=phone"));
+            e.step();
+        }
+        String log = e.logText();
+        int a = 0, b = 0;
+        for (int i = log.indexOf("updateMode failed"); i >= 0; i = log.indexOf("updateMode failed", i + 1)) a++;
+        for (int i = log.indexOf("updateMainAudioType failed"); i >= 0; i = log.indexOf("updateMainAudioType failed", i + 1)) b++;
+        check(a == 1 && b == 1, "sup L6: each failing call logged once (" + a + ", " + b + ")");
+    }
+
+
+    /** Supervisor 2026-12-17: FactoryCp never creates the factory system API or its day/night service on our thread. */
+    static void factoryDayNightGuard() throws Exception {
+        java.lang.reflect.Field f = Class.forName("de.vw.mib.asl.api.system.ASLSystemFactory").getDeclaredField("systemApiInstance");
+        f.setAccessible(true);
+        Object before = f.get(null);
+        try {
+            f.set(null, null);
+            FactoryCp fc = new FactoryCp();
+            check(fc.dayNight() == 0 && f.get(null) == null, "factory guard: no system API yet: unknown, nothing created");
+            Object other = java.lang.reflect.Proxy.newProxyInstance(TestCp.class.getClassLoader(),
+                    new Class<?>[] {Class.forName("de.vw.mib.asl.api.system.ASLSystemAPI")}, (pr, m, args) -> {
+                        throw new AssertionError("FAIL factory guard: the system API was called: " + m.getName());
+                    });
+            f.set(null, other);
+            check(fc.dayNight() == CpPort.DAYNIGHT_NO_FIELDS, "factory guard: an unexpected system API class: unknown for good");
+            check(fc.dayNight() == CpPort.DAYNIGHT_NO_FIELDS, "factory guard: stays unknown");
+        } finally {
+            f.set(null, before);
+        }
+    }
+
 }

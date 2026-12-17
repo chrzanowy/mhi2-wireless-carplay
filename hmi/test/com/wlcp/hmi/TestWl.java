@@ -182,6 +182,7 @@ public final class TestWl {
         sameAddress();
         identity();
         hfpDrop();
+        a2dpDrop();
         factoryBt();
         logFiles();
         consentSeed();
@@ -546,12 +547,16 @@ public final class TestWl {
         void hfp(int i, boolean on) {
             devices.get(i)[1] = on ? "1" : "0";
         }
+
+        void a2dp(int i, boolean on) {
+            devices.get(i)[2] = on ? "1" : "0";
+        }
     }
 
     static Env hfpEnv(FakeBt bt, boolean on) throws Exception {
         Env e = new Env();
         if (on) new File(e.dir, "persist/HFP_DROP_ON").createNewFile();
-        e.rt.setHfpDrop(new HfpDrop(bt, e.files));
+        e.rt.setHfpDrop(HfpDrop.hfp(bt, e.files));
         e.rt.attach(false);
         e.port.take();
         return e;
@@ -563,6 +568,147 @@ public final class TestWl {
             if (i % 10 == 9 && e.session.exists()) e.writeSession(e.read(e.session));
             e.step();
         }
+    }
+
+    static String a2dpLog(Env e) throws Exception {
+        StringBuilder b = new StringBuilder();
+        for (String l : e.read(e.log).split("\n")) if (l.contains("| a2dp ")) b.append(l, l.indexOf("| a2dp ") + 7, l.length()).append('\n');
+        return b.toString();
+    }
+
+    static Env a2dpEnv(FakeBt bt) throws Exception {
+        Env e = new Env();
+        e.rt.setHfpDrop(HfpDrop.hfp(bt, e.files));
+        e.rt.setA2dpDrop(HfpDrop.a2dp(bt, e.files));
+        e.rt.attach(false);
+        e.port.take();
+        return e;
+    }
+
+    /** issue #11 (vitor 2026-12-17): the car reconnected A2DP to the iPhone mid-session; A2DP of the session phone is
+     *  dropped while a session lives, always (no switch), the HFP drop stays behind its switch. */
+    static void a2dpDrop() throws Exception {
+        final String ph = "phone#" + HfpDrop.hash("A1:B2:C3:D4:E5:F6");
+        FakeBt b = new FakeBt();
+        b.devices.add(new String[] {"00:11:22:33:44:55", "1", "1"});
+        b.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "1", "0"});
+        Env e = a2dpEnv(b);
+        e.writeSession(OFFER);
+        steps(e, 20);
+        check(b.sent.isEmpty(), "a2dp: offered only (not live): nothing");
+        e.writeSession(UP);
+        steps(e, 20);
+        check(b.sent.isEmpty() && a2dpLog(e).contains(ph + ": A2DP not connected: nothing to drop, watching"),
+                "a2dp: live, A2DP not connected (HFP is, switch absent): nothing: " + b.sent + " " + a2dpLog(e));
+        check(hfpLog(e).isEmpty(), "a2dp: the HFP drop stays off without its switch");
+        b.call = true;
+        b.a2dp(1, true);   // the car reconnects A2DP mid-session (issue #11), during a call too
+        steps(e, 3);
+        check(b.sent.size() == 1 && b.sent.get(0).equals("a1:b2:c3:d4:e5:f6 media=true phone=false"),
+                "a2dp: connected mid-session: one ASL_PHONE_DISCONNECT_BT, P1 media=true, P2 phone=false, not held by a call: " + b.sent);
+        b.call = false;
+        b.a2dp(1, false);
+        steps(e, 30);
+        check(b.sent.size() == 1, "a2dp: gone: no further request");
+        b.a2dp(1, true);
+        steps(e, 6);
+        check(b.sent.size() == 2, "a2dp: back while the session lives: one retry");
+        b.a2dp(1, false);
+        steps(e, 6);
+        b.a2dp(1, true);
+        steps(e, 60);
+        check(b.sent.size() == 2, "a2dp: at most two requests a session");
+        String log = a2dpLog(e);
+        check(log.contains("asked the phone module to drop A2DP of " + ph + " (ASL_PHONE_DISCONNECT_BT, phone profiles kept)")
+                && log.contains("A2DP connected again (back): asked once more for " + ph) && log.contains("request limit reached"),
+                "a2dp: requests logged with the hash: " + log);
+        check(!e.read(e.log).toLowerCase().contains("a1:b2"), "a2dp: the address is never logged");
+        e.session.delete();
+        e.step();
+        check(a2dpLog(e).contains("session ended: A2DP not restored") && b.sent.size() == 2, "a2dp: session end: nothing restored");
+        e.writeSession(UP.replace("id=s1", "id=s2"));
+        steps(e, 8);
+        check(b.sent.size() == 3, "a2dp: a new session: asked again");
+
+        // first request without effect: one more after 10 s, then nothing
+        FakeBt bn = new FakeBt();
+        bn.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "0", "1"});
+        Env en = a2dpEnv(bn);
+        en.writeSession(UP);
+        steps(en, 8);
+        check(bn.sent.size() == 1, "a2dp: connected at the start: dropped after the settle time");
+        steps(en, 17);
+        check(bn.sent.size() == 1, "a2dp: no retry within 10 s");
+        steps(en, 4);
+        check(bn.sent.size() == 2 && a2dpLog(en).contains("first request had no effect"), "a2dp: one retry when A2DP never went");
+        steps(en, 60);
+        check(bn.sent.size() == 2, "a2dp: then nothing");
+
+        // both drops: with HFP_DROP_ON two requests, each for its own profile
+        FakeBt bb = new FakeBt();
+        bb.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "1", "1"});
+        Env eb = a2dpEnv(bb);
+        new File(eb.dir, "persist/HFP_DROP_ON").createNewFile();
+        eb.writeSession(UP);
+        steps(eb, 8);
+        check(bb.sent.size() == 2 && bb.sent.contains("a1:b2:c3:d4:e5:f6 media=false phone=true")
+                && bb.sent.contains("a1:b2:c3:d4:e5:f6 media=true phone=false"), "a2dp + hfp: each its own request: " + bb.sent);
+
+        // a device row without the A2DP column (older reads): never connected
+        FakeBt bo = new FakeBt();
+        bo.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "1"});
+        Env eo = a2dpEnv(bo);
+        eo.writeSession(UP);
+        steps(eo, 20);
+        check(bo.sent.isEmpty(), "a2dp: no A2DP column: nothing");
+
+        // kill switch: nothing
+        FakeBt bk = new FakeBt();
+        bk.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "0", "1"});
+        Env ek = a2dpEnv(bk);
+        ek.writeSession(UP);
+        ek.step();
+        ek.kill.createNewFile();
+        steps(ek, 40);
+        check(ek.rt.isOff() && bk.sent.isEmpty(), "a2dp: kill switch: nothing sent");
+
+        // a send fault switches only this part off
+        FakeBt bf = new FakeBt();
+        bf.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "0", "1"});
+        bf.throwSend = true;
+        Env ef = new Env();
+        HfpDrop hfOk = HfpDrop.hfp(bf, ef.files);
+        HfpDrop afault = HfpDrop.a2dp(bf, ef.files);
+        ef.rt.setHfpDrop(hfOk);
+        ef.rt.setA2dpDrop(afault);
+        ef.rt.attach(false);
+        ef.port.take();
+        ef.writeSession(UP);
+        steps(ef, 10);
+        check(a2dpLog(ef).contains("OFF for this start") && afault.isOff() && !hfOk.isOff() && !ef.rt.isOff()
+                && ef.rt.stateCode() == WlState.CONNECTED, "a2dp: send fault: only the A2DP drop off, the HFP drop stays on");
+
+        // the HMI keeps the address in the other byte order: matched, sent exactly as the HMI keeps it
+        FakeBt br = new FakeBt();
+        br.devices.add(new String[] {"F6:E5:D4:C3:B2:A1", "0", "1"});
+        Env er = a2dpEnv(br);
+        er.writeSession(UP);
+        steps(er, 8);
+        check(br.sent.size() == 1 && br.sent.get(0).equals("F6:E5:D4:C3:B2:A1 media=true phone=false"),
+                "a2dp: reversed byte order: matched, the HMI's own string sent: " + br.sent);
+
+        // per-start cap (supervisor 2026-12-17): A2DP never goes, sessions come and go: 8 requests a start, then none
+        FakeBt bc = new FakeBt();
+        bc.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "0", "1"});
+        Env ec = a2dpEnv(bc);
+        for (int i = 1; i <= 6; i++) {
+            ec.writeSession(UP.replace("id=s1", "id=c" + i));
+            steps(ec, 30);
+            ec.session.delete();
+            steps(ec, 2);
+        }
+        check(bc.sent.size() == HfpDrop.MAX_PER_START && a2dpLog(ec).contains("request limit reached"),
+                "a2dp: at most 8 requests a start over 6 sessions (" + bc.sent.size() + ")");
     }
 
     static String hfpLog(Env e) throws Exception {
@@ -703,7 +849,7 @@ public final class TestWl {
         Env ek2 = new Env();
         ek2.kill.createNewFile();
         new File(ek2.dir, "persist/HFP_DROP_ON").createNewFile();
-        ek2.rt.setHfpDrop(new HfpDrop(bk, ek2.files));
+        ek2.rt.setHfpDrop(HfpDrop.hfp(bk, ek2.files));
         ek2.rt.attach(false);
         ek2.writeSession(UP);
         steps(ek2, 40);
@@ -726,7 +872,7 @@ public final class TestWl {
         bf.devices.add(new String[] {"a1:b2:c3:d4:e5:f6", "1"});
         bf.throwSend = true;
         Env ef = hfpEnv(bf, true);
-        HfpDrop hf = new HfpDrop(bf, ef.files);
+        HfpDrop hf = HfpDrop.hfp(bf, ef.files);
         ef.rt.setHfpDrop(hf);
         ef.writeSession(UP);
         steps(ef, 10);
@@ -778,7 +924,13 @@ public final class TestWl {
         cd.connectedServices = new int[] {1, 2};
         map.put("k", cd);
         String[][] tl = f.trusted();
-        check(tl.length == 1 && tl[0][0].equals("a1:b2:c3:d4:e5:f6") && tl[0][1].equals("1"), "the target's map read: address, HFP");
+        check(tl.length == 1 && tl[0][0].equals("a1:b2:c3:d4:e5:f6") && tl[0][1].equals("1") && tl[0][2].equals("0"),
+                "the target's map read: address, HFP, no A2DP");
+        cd.connectedServices = new int[] {65536};
+        tl = f.trusted();
+        check(tl[0][1].equals("0") && tl[0][2].equals("1") && org.dsi.ifc.bluetooth.DSIBluetooth.SERVICETYPE_A2DP_AVRCP_SOURCE == 65536,
+                "A2DP/AVRCP source (stock constant 65536) read");
+        cd.connectedServices = new int[] {1, 2};
         boolean callThrew = false;
         try {
             f.callActive();   // on the host ASLPhoneData cannot be initialised (no factory): proves the reflective path ran
@@ -793,6 +945,10 @@ public final class TestWl {
         de.vw.mib.genericevents.EventGeneric g = out.get(0);
         check(g.getServiceId() == 3600032 && g.getReceiverTargetId() == 0 && "a1:b2:c3:d4:e5:f6".equals(g.getString(0))
                 && !g.getBoolean(1) && g.getBoolean(2), "ASL_PHONE_DISCONNECT_BT (3600032): P0 address, P1 false, P2 true");
+        f.disconnectBt("a1:b2:c3:d4:e5:f6", true, false);
+        check(out.size() == 2 && out.get(1).getServiceId() == 3600032 && out.get(1).getBoolean(1) && !out.get(1).getBoolean(2),
+                "the A2DP drop: P1 media true, P2 phone false");
+        out.remove(1);
         check(de.vw.mib.asl.api.phone.ASLPhoneServiceIds.ASL_PHONE_DISCONNECT_BT == FactoryBt.ASL_PHONE_DISCONNECT_BT,
                 "service id equals the stock constant");
         boolean refused = false;

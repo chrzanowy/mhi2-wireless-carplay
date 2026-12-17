@@ -376,6 +376,7 @@ static int on_info(ctrl_conn *c, const rtsp_msg *m)
         return respond(c, m, 500, NULL, NULL, NULL, 0);
     }
     wlcp_log(WL_INFO, "/info: answered (%ld bytes, %s)", n, c->encrypted ? "encrypted" : "clear");
+    c->sess.night_sent = info_night(c->env->conf) ? 2 : 1; /* the session's day/night until a ctl "night" changes it */
     return respond(c, m, 200, NULL, PLIST_TYPE, g_body, (size_t)n);
 }
 

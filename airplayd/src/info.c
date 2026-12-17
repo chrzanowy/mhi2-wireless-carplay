@@ -18,7 +18,6 @@
 #define TRANSFER_TAKE 1
 #define PRIORITY_NICE_TO_HAVE 100
 #define CONSTRAINT_ANYTIME 100
-#define APPEARANCE_SETTING_USER 1
 
 /* audioFormats bits as LIVI uses them (info.rs audio_formats) */
 #define PCM_VOICE 0x3fcu
@@ -211,9 +210,9 @@ static uint32_t display(bp_writer *w, const ap_display_conf *d, unsigned kind, i
     bpw_put_bool(w, e, "cornerMasks", 0);
     bpw_put(w, e, "adjacentViewAreas", bpw_array(w));
     bpw_put_uint(w, e, "uiAppearanceMode", night ? 1 : 0);
-    bpw_put_uint(w, e, "uiAppearanceSetting", APPEARANCE_SETTING_USER);
+    bpw_put_uint(w, e, "uiAppearanceSetting", INFO_APPEARANCE_SETTING);
     bpw_put_uint(w, e, "mapAppearanceMode", night ? 1 : 0);
-    bpw_put_uint(w, e, "mapAppearanceSetting", APPEARANCE_SETTING_USER);
+    bpw_put_uint(w, e, "mapAppearanceSetting", INFO_APPEARANCE_SETTING);
     if (d->safe_w && d->safe_h) {
         bpw_put(w, e, "viewAreas", view_areas(w, d));
         bpw_put_uint(w, e, "initialViewArea", 0);
@@ -294,6 +293,20 @@ int info_car_night(void)
     return g_car_night;
 }
 
+int info_night(const ap_conf *c)
+{
+    return g_car_night >= 0 ? g_car_night : c->night_mode != 0;
+}
+
+const ap_display_conf *info_display(const ap_conf *c, unsigned i)
+{
+    if (i == 0)
+        return &c->main;
+    if (i == 1 && c->alt.enable)
+        return &c->alt;
+    return NULL;
+}
+
 long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t *out, size_t cap)
 {
     static bpw_node nodes[512];
@@ -302,7 +315,7 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
     bp_writer w;
     uint32_t root, arr;
     size_t tl;
-    int night = g_car_night >= 0 ? g_car_night : c->night_mode;
+    int night = info_night(c);
     bpw_init(&w, nodes, sizeof nodes / sizeof nodes[0], arena, sizeof arena);
     root = bpw_dict(&w);
     bpw_put_str(&w, root, "sourceVersion", c->source_version);
@@ -339,9 +352,9 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
     bpw_add(&w, arr, bpw_str(&w, "enhancedRequestCarUI"));
     bpw_put(&w, root, "extendedFeatures", arr);
     arr = bpw_array(&w);
-    bpw_add(&w, arr, display(&w, &c->main, STREAM_TYPE_MAIN_SCREEN, night));
-    if (c->alt.enable)
-        bpw_add(&w, arr, display(&w, &c->alt, STREAM_TYPE_ALT_SCREEN, night));
+    bpw_add(&w, arr, display(&w, info_display(c, 0), STREAM_TYPE_MAIN_SCREEN, night));
+    if (info_display(c, 1))
+        bpw_add(&w, arr, display(&w, info_display(c, 1), STREAM_TYPE_ALT_SCREEN, night));
     bpw_put(&w, root, "displays", arr);
     arr = bpw_array(&w);
     tl = info_touch_descriptor(c->main.width, c->main.height, touch, sizeof touch);

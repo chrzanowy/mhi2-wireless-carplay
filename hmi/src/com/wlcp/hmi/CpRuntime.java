@@ -26,8 +26,9 @@ final class CpRuntime implements Runnable {
     public static final int CTL_PORT = 57344;
     public static final int AUDIO_PORT = 57345;
     static final int QUEUE_MAX = 80;
-    /** Queue slots only mode requests may use (8 requests, note + request each): a flood of touch moves never drops a
-     *  requestModeChange, whose missing answer would block the HMI's DSI queue until its timeout. */
+    /** Queue slots only mode requests may use (note + request each; RELEASE_RESERVE of them may also take releases, so
+     *  at least 5 requests always fit): a flood of touch moves never drops a requestModeChange, whose missing answer would
+     *  block the HMI's DSI queue until its timeout. */
     static final int MODE_RESERVE = 16;
     static final long AUDIO_TIMEOUT_MS = 5000L;
     /** Main audio wanted but not granted (the HMI answered otherwise, or not within AUDIO_TIMEOUT_MS): asked again this long
@@ -54,6 +55,17 @@ final class CpRuntime implements Runnable {
     static final long DAYNIGHT_PERIOD_MS = 1000L;
     static final long DAYNIGHT_RESEND_MS = 30000L;
     static final int DAYNIGHT_MAX_FAILURES = 3;
+    /** After DAYNIGHT_MAX_FAILURES failed reads in a row the day/night read pauses this long (review M4: it used to stop
+     *  for the whole start), then tries again. */
+    static final long DAYNIGHT_BACKOFF_MS = 30000L;
+    /** airplayd repeats its wants every hmi_refresh_ms (2 s) while any is on: no datagram for this long while a want is
+     *  on = airplayd is gone without its "off" (review M2), the wants are cleared. */
+    static final long WANT_EXPIRE_MS = 16000L;   // supervisor 2026-12-17: 3 x the longest hmi_refresh_ms (5 s)
+    /** A failed bind of the audio port is tried again this often while the stand-in is registered (review L4). */
+    static final long RX_RETRY_MS = 10000L;
+    /** Queue slots a release (touch up, knob up, siri up) may still use when the rest is full (review M5); the last
+     *  MODE_RESERVE - RELEASE_RESERVE stay for mode requests. */
+    static final int RELEASE_RESERVE = 6;
     static final int ECHO_NONE = 0, ECHO_UI = 1, ECHO_TAKE = 2, ECHO_BORROW = 3, ECHO_GIVE = 4, ECHO_SHOWUI = 5;
 
     /** Audio kinds on the wire, indexed by DSICarplay AUDIOTYPE_* (0 none, 1 alert, 2 media, 3 telephony, 4 speech). */
@@ -83,7 +95,11 @@ final class CpRuntime implements Runnable {
     private boolean wantEvent;
     /** the kind of the last "want KIND on" not yet handled (0 none): a new stream of that kind */
     private int wantOnKind;
+    /** datagrams of airplayd on the audio port so far (review M2: the poll thread sees whether any came) */
+    private int rxCount;
     private String faultReason;
+    /** a switch-off asked from another thread (review L5), done by the poll thread */
+    private String shutdownReason;
 
     // ---- poll thread only ----
     private boolean off;
@@ -101,6 +117,31 @@ final class CpRuntime implements Runnable {
      *  (requestUI). Meanwhile wl never reports the screen at the device (user decision 2026-11-28: wl never takes the
      *  screen from the car; it only brings CarPlay back once the car ended its own use). */
     private boolean hmiHolds;
+    /** The HMI took or borrowed main audio and has not given it back (review H2): meanwhile the HMI is told main audio is
+     *  at the car, as it set itself, and no audio request is repeated; its unborrow / untake then reaches the phone. */
+    private boolean hmiAudioHolds;
+    /** The hold came from a take (the stock HMI never sends an audio untake: supervisor 2026-12-17), the phone's audio=
+     *  when it was asked, when, and whether the phone said audio=car since. A take holds until the phone answers (its
+     *  audio= changes) or ECHO_MS; any hold ends when the phone takes main audio back (car, then phone). */
+    private boolean holdTake;
+    private String holdFrom;
+    private long holdAt;
+    private boolean holdSawCar;
+    /** The phone's modes said audio=phone since the current wants came on: until then the HMI is told main audio is at the
+     *  device (it only asks for a source then), afterwards the phone's own answer (review H2). */
+    private boolean audioSeenPhone;
+    /** The owners last reported to the HMI (updateMode / responseModeChange), -1 none yet (review M1: a resource is never
+     *  left out once reported; the HMI reads a missing one as owner 0). */
+    private int repScreen = -1, repAudio = -1;
+    private boolean heldLogged;
+    private int rxSeen;
+    private long rxSeenAt;
+    private long rxRetryAt;
+    private boolean rxFailLogged;
+    private long dnPauseUntil = -1L;
+    /** review L6: the last failure logged per factory call (logged again only when it changes): 0 updateMode,
+     *  1 updateMainAudioType */
+    private final String[] failLogged = new String[2];
     private int sentType;
     private int granted;
     private boolean audioPending;
@@ -124,7 +165,10 @@ final class CpRuntime implements Runnable {
     private long dnReadAt;
     private int dnSent = -1;
     private long dnSentAt;
-    private int dnHmi = -1;              // the HMI's own night (startService / requestNightMode) of this session: it wins
+    private int dnHmi = -1;              // the HMI's own night (startService / requestNightMode) of this session: logged; sent
+                                         // only while the car's sensor is unknown (see dayNight)
+    private int dnSensor = -1;           // the car's DisplayDayNightDesign (CpPort.dayNight) last read, -1 unknown
+    private int dnHmiLogged = -1;
     private int dnFailures;
     private boolean dnOff;
     private String hsLast = "";
@@ -149,12 +193,27 @@ final class CpRuntime implements Runnable {
 
     // ---- from the stand-in (ASL thread): queue only ---------------------------------------------------------------
 
-    void hmiCommand(String line) {
+    /** Queues one command; false when it was dropped (queue full). A touch move replaces a touch move queued last (only
+     *  the newest position matters); a release (touch up, knob up, siri up) is never dropped while there is room in its
+     *  reserve, and replaces a touch move queued last when not (review M5). */
+    boolean hmiCommand(String line) {
+        boolean ok = true;
+        boolean move = line.startsWith("touch move ");
+        boolean release = line.startsWith("touch up") || line.equals("knob up") || line.equals("siri up");
         synchronized (lock) {
-            if (queued < QUEUE_MAX - MODE_RESERVE) queue[queued++] = line;
-            else dropped++;
+            Object last = queued > 0 ? queue[queued - 1] : null;
+            boolean lastMove = last instanceof String && ((String) last).startsWith("touch move ");
+            if (move && lastMove) queue[queued - 1] = line;
+            else if (queued < QUEUE_MAX - MODE_RESERVE) queue[queued++] = line;
+            else if (release && lastMove && line.startsWith("touch up")) queue[queued - 1] = line;
+            else if (release && queued < QUEUE_MAX - MODE_RESERVE + RELEASE_RESERVE) queue[queued++] = line;
+            else {
+                dropped++;
+                ok = false;
+            }
         }
         wake();
+        return ok;
     }
 
     void hmiNote(String line) {
@@ -197,7 +256,7 @@ final class CpRuntime implements Runnable {
         synchronized (lock) {
             audioAnswer = type < 0 || type >= KIND.length ? 0 : type;
         }
-        wake();
+        wakeFull();
     }
 
     void hmiListener(DSIListener l) {
@@ -219,6 +278,12 @@ final class CpRuntime implements Runnable {
     }
 
     private void wake() {
+        WlRuntime w = waker;
+        if (w != null) w.wakeFast();
+    }
+
+    /** An audio answer or want: the full step now (audio() runs there, not in the fast drain). */
+    private void wakeFull() {
         WlRuntime w = waker;
         if (w != null) w.wake();
     }
@@ -252,9 +317,12 @@ final class CpRuntime implements Runnable {
     /** After the SI reports: withdraw when needed, then the stand-in's queue, modes, audio and the hotspot. */
     void afterSi(Session s, boolean hotspotWant, long now) {
         try {
+            lastNow = now;
             checkFault();
             if (off) return;
             dayNight(now);
+            expireWants(now);
+            trackAudio(s, now);
             boolean want = s != null && s.routeB();
             if (reg != null) {
                 boolean nat = false;
@@ -265,9 +333,9 @@ final class CpRuntime implements Runnable {
                 }
                 if (nat) {
                     nativeLogged = true;
-                    withdraw(true, "a native DSICarplay appeared (the wire wins)");
+                    withdraw(true, "a native DSICarplay appeared (the wire wins)", s, now);
                 } else if (!want) {
-                    withdraw(false, s == null ? "no session" : "route is not b");
+                    withdraw(false, s == null ? "no session" : "route is not b", s, now);
                 }
             } else if (want && nativeLogged) {
                 try {
@@ -281,6 +349,10 @@ final class CpRuntime implements Runnable {
             }
             drain(s, now);
             if (reg != null) {
+                if (rx == null && !closed && audioPort > 0 && (now - rxRetryAt >= RX_RETRY_MS || now < rxRetryAt)) {
+                    rxRetryAt = now;
+                    startRx();
+                }
                 modes(s, now);
                 oemUi(s, now);
                 audio(s, now);
@@ -293,20 +365,51 @@ final class CpRuntime implements Runnable {
         }
     }
 
+    /** Poll thread, woken by the stand-in between polls (review H1): only the queue (touch, keys, mode requests) and a
+     *  requested switch-off; everything else waits for the next full poll. s: the last valid session (may be null). */
+    void fast(Session s, long now) {
+        try {
+            lastNow = now;
+            checkFault();
+            if (off) return;
+            drain(s, now);
+        } catch (Throwable t) {
+            selfFault("fast", t);
+        }
+    }
+
     /** The SI service is gone (WlRuntime detached): withdraw, keep the rest. */
     void detached(long now) {
         try {
-            if (reg != null) withdraw(false, "SI service gone");
+            if (reg != null) withdraw(false, "SI service gone", null, now);
         } catch (Throwable t) {
             selfFault("detached", t);
         }
     }
 
-    /** Kill switch, fault of wl, or phase 2 fault: off for this start. */
+    /** From another thread (review L5): the poll thread switches phase 2 off at its next poll, or before it ends. */
+    void requestShutdown(String reason) {
+        synchronized (lock) {
+            if (shutdownReason == null) shutdownReason = reason == null ? "off" : reason;
+        }
+        wake();
+    }
+
+    /** Poll thread, as it ends: a requested switch-off. */
+    void finishShutdown() {
+        String r;
+        synchronized (lock) {
+            r = shutdownReason;
+            shutdownReason = null;
+        }
+        if (r != null && !off) shutdown(r);
+    }
+
+    /** Kill switch, fault of wl, or phase 2 fault: off for this start. Poll thread (or no poll thread). */
     void shutdown(String reason) {
         try {
             off = true;
-            if (reg != null) withdraw(false, "off: ".concat(reason));
+            if (reg != null) withdraw(false, "off: ".concat(reason), null, lastNow);
         } catch (Throwable t) {
             log("off: withdrawal failed: ".concat(String.valueOf(t)));
         }
@@ -317,7 +420,49 @@ final class CpRuntime implements Runnable {
         tx = null;
     }
 
+    private long lastNow;
+
+    /** review M2: wants on but no datagram from airplayd for WANT_EXPIRE_MS: cleared. */
+    private void expireWants(long now) {
+        int mask, count;
+        synchronized (lock) {
+            mask = wantMask;
+            count = rxCount;
+        }
+        if (count != rxSeen) {
+            rxSeen = count;
+            rxSeenAt = now;
+            return;
+        }
+        if (mask == 0 || (now - rxSeenAt < WANT_EXPIRE_MS && now >= rxSeenAt)) return;
+        synchronized (lock) {
+            if (rxCount != count) return;
+            wantMask = 0;
+            wantOnKind = 0;
+        }
+        log("audio wants cleared: no datagram from airplayd for ".concat(String.valueOf(WANT_EXPIRE_MS / 1000L))
+                .concat(" s (airplayd gone without its off)"));
+    }
+
+    /** review H2: the phone's audio=phone seen since the current wants came on. */
+    private void trackAudio(Session s, long now) {
+        if (currentWants() == 0) audioSeenPhone = false;
+        else if (s != null && "phone".equals(s.audio)) audioSeenPhone = true;
+        if (!hmiAudioHolds || s == null) return;
+        String a = s.audio;
+        String why = null;
+        if (holdSawCar && "phone".equals(a)) why = "the phone took main audio back";
+        else if (holdTake && (a == null ? holdFrom != null : !a.equals(holdFrom))) why = "the phone answered the take";
+        else if (holdTake && (now - holdAt >= ECHO_MS || now < holdAt)) why = "no answer to the take";
+        if ("car".equals(a)) holdSawCar = true;
+        if (why == null) return;
+        hmiAudioHolds = false;
+        audioSeenPhone = true;   // from now on the phone's own audio= (no device bridge)
+        log("audio hold of the HMI ended: ".concat(why));
+    }
+
     private void checkFault() {
+        finishShutdown();
         String f;
         synchronized (lock) {
             f = faultReason;
@@ -348,6 +493,11 @@ final class CpRuntime implements Runnable {
         for (int i = 0; i < SHOWUI_MAX; i++) showuis[i] = -1L;
         showuiNext = 0;
         hmiHolds = false;
+        hmiAudioHolds = false;
+        audioSeenPhone = false;
+        repScreen = -1;
+        repAudio = -1;
+        heldLogged = false;
         sentType = 0;
         pendingNew = 0;
         ownBackPending = false;
@@ -373,23 +523,32 @@ final class CpRuntime implements Runnable {
         }
         if (race) {
             nativeLogged = true;
-            withdraw(true, "a native DSICarplay was registered at the same time");
-            try {
-                port.reannounceNative(null);
-                log("native DSICarplay announced to the DSI skeleton again");
-            } catch (Throwable t) {
-                log("native DSICarplay not announced again: ".concat(String.valueOf(t)));
+            if (!withdraw(true, "a native DSICarplay was registered at the same time", null, now)) {
+                try {
+                    port.reannounceNative(null);
+                    log("native DSICarplay announced to the DSI skeleton again");
+                } catch (Throwable t) {
+                    log("native DSICarplay not announced again: ".concat(String.valueOf(t)));
+                }
             }
         }
     }
 
-    private void withdraw(boolean hide, String why) {
+    /** true: the native DSICarplay was announced again here (a failed hidden withdrawal) */
+    private boolean withdraw(boolean hide, String why, Session s, long now) {
+        boolean again = false;
         StandIn si = standIn;
         Object r = reg;
         boolean wasStarted;
+        if (si != null) si.deactivate();
+        // review L1: the queue first (a requestModeChange in it gets its answer while the response listener still exists)
+        try {
+            drain(s, now);
+        } catch (Throwable t) {
+            log("withdrawal: queue not drained: ".concat(String.valueOf(t)));
+        }
         standIn = null;
         reg = null;
-        if (si != null) si.deactivate();
         synchronized (lock) {
             wasStarted = started;
             started = false;
@@ -400,9 +559,21 @@ final class CpRuntime implements Runnable {
             log("stand-in DSICarplay withdrawn: ".concat(why).concat(hide ? " (hidden from the DSI skeleton)" : ""));
         } catch (Throwable t) {
             log("stand-in DSICarplay withdrawal failed (".concat(why).concat("): ").concat(String.valueOf(t)));
+            if (hide) {
+                // supervisor 2026-12-17: the hide may have failed and the unregister gone out unhidden: the skeleton
+                // may have dropped the native service's slot
+                again = true;
+                try {
+                    port.reannounceNative(null);
+                    log("native DSICarplay announced to the DSI skeleton again");
+                } catch (Throwable u) {
+                    log("native DSICarplay not announced again: ".concat(String.valueOf(u)));
+                }
+            }
         }
         if (wasStarted) send("hmi stop");
         dnHmi = -1;
+        dnHmiLogged = -1;
         if (granted != 0 || audioPending) {
             granted = 0;
             audioPending = false;
@@ -415,6 +586,20 @@ final class CpRuntime implements Runnable {
         lastModeKey = null;
         echoKind = ECHO_NONE;
         hmiHolds = false;
+        hmiAudioHolds = false;
+        holdTake = false;
+        holdSawCar = false;
+        audioSeenPhone = false;
+        repScreen = -1;
+        repAudio = -1;
+        heldLogged = false;
+        synchronized (lock) {
+            // review M2: no session, no streams: a want airplayd could not take back (it died) must not reach the next one
+            wantMask = 0;
+            wantOnKind = 0;
+            wantEvent = false;
+        }
+        return again;
     }
 
     /** The stand-in's queue in arrival order: commands to airplayd, notes to the log, mode changes answered to the HMI. */
@@ -447,12 +632,11 @@ final class CpRuntime implements Runnable {
                 if (line.startsWith("#")) {
                     log("hmi ".concat(line.substring(1)));
                 } else {
-                    send(line);
                     if (line.equals("night 0") || line.equals("night 1")) {
-                        dnHmi = line.charAt(6) - '0';
-                        dnSent = dnHmi;
-                        dnSentAt = now;
+                        hmiNight(line.charAt(6) - '0', now);
+                        continue;
                     }
+                    send(line);
                     if (line.startsWith("showui")) {
                         hmiHolds = false;   // the HMI itself asks for CarPlay
                         startEcho(ECHO_UI, s, now, "requestUI");
@@ -471,8 +655,8 @@ final class CpRuntime implements Runnable {
     }
 
     private void modeChange(Session s, ResourceRequest[] req, String reason, long now) {
-        int screenOwner = owner(s == null ? "?" : s.screen);
-        int audioOwner = audioOwner(s, currentWants());
+        int screenOwner = s == null ? -1 : hmiScreen(s);
+        int audioOwner = hmiAudio(s);
         boolean screenAsked = false;
         for (int i = 0; i < req.length; i++) {
             ResourceRequest r = req[i];
@@ -499,13 +683,23 @@ final class CpRuntime implements Runnable {
                 startEcho(r.transferType == 1 ? ECHO_TAKE : r.transferType == 3 ? ECHO_BORROW : ECHO_GIVE, s, now, reason);
             } else {
                 audioOwner = after;
+                hmiAudioHolds = after == MAINUNIT;
+                holdTake = r.transferType == 1;
+                holdFrom = s == null ? null : s.audio;
+                holdAt = now;
+                holdSawCar = false;
             }
         }
         try {
+            if (screenOwner < 0) screenOwner = repScreen;
+            if (audioOwner < 0) audioOwner = repAudio;
             port.responseModeChange(resources(screenOwner, audioOwner), appStates(s));
+            if (screenOwner >= 0) repScreen = screenOwner;
+            if (audioOwner >= 0) repAudio = audioOwner;
             // the HMI set its own screen source when it took or borrowed: no updateMode merely to repeat it (the screen
-            // the HMI is told while it holds is the car's, hmiScreen); the echo reports the phone's answer
-            if (s != null && screenAsked) lastModeKey = modeKey(hmiScreen(s), audioOwner(s, currentWants()), s);
+            // the HMI is told while it holds is the car's, hmiScreen); the echo reports the phone's answer. Only then
+            // (review L2: after a give-back the phone's answer is reported at once, not after ECHO_MS)
+            if (s != null && screenAsked && hmiHolds) lastModeKey = modeKey(hmiScreen(s), hmiAudio(s), s);
             log(new StringBuffer("responseModeChange(screen ").append(screenOwner).append(", audio ").append(audioOwner)
                     .append(", 1)").toString());
         } catch (Throwable t) {
@@ -599,15 +793,27 @@ final class CpRuntime implements Runnable {
         }
         if (!st || s == null) return;
         String why = echo(s, now);
-        int screen = hmiScreen(s), audio = audioOwner(s, currentWants());
+        int screen = hmiScreen(s), audio = hmiAudio(s);
+        // review M1: a resource the phone has not told yet keeps the value reported last; with none reported yet no
+        // updateMode at all (the HMI reads a missing resource as owner 0 and then misses the switch to CarPlay)
+        if (screen < 0) screen = repScreen;
+        if (audio < 0) audio = repAudio;
+        if (screen < 0 || audio < 0) {
+            if (!heldLogged) log("updateMode held: the phone has not told its screen and audio owners yet");
+            heldLogged = true;
+            return;
+        }
         String key = modeKey(screen, audio, s);
         if (key.equals(lastModeKey) && why == null) return;
         try {
             port.updateMode(l, resources(screen, audio), appStates(s));
             lastModeKey = key;
+            repScreen = screen;
+            repAudio = audio;
+            failLogged[0] = null;
             log("updateMode ".concat(key).concat(why != null ? " (".concat(why).concat(")") : ""));
         } catch (Throwable t) {
-            log("updateMode failed: ".concat(String.valueOf(t)));
+            logFail(0, "updateMode failed: ".concat(String.valueOf(t)));
         }
     }
 
@@ -625,6 +831,15 @@ final class CpRuntime implements Runnable {
     private int hmiScreen(Session s) {
         int o = owner(s.screen);
         return hmiHolds && o != -1 ? MAINUNIT : o;
+    }
+
+    /** The main audio owner the HMI is told (review H2): the car's while the HMI holds main audio (what it set itself, so
+     *  its unborrow / untake goes out); the device while airplayd wants main audio and the phone has not said audio=phone
+     *  yet (the HMI only asks for a source when main audio is at the device); else the phone's own answer. */
+    private int hmiAudio(Session s) {
+        int o = owner(s == null ? "?" : s.audio);
+        if (hmiAudioHolds) return o != -1 ? MAINUNIT : o;
+        return audioOwner(o, currentWants(), audioSeenPhone);
     }
 
     private static String modeKey(int screen, int audio, Session s) {
@@ -716,11 +931,18 @@ final class CpRuntime implements Runnable {
             reaskMs = AUDIO_REASK_MS;
         }
         if (!phoneOwns) ownBackPending = false;
+        if (!phoneOwns && lastPhoneOwns && s != null && granted != 0) {
+            // review H2: main audio left the phone: the grant is gone with it (a later return asks again)
+            granted = 0;
+            log("main audio left the phone (audio=".concat(s.audio).concat("): grant dropped"));
+            sendGrant();
+        }
         lastPhoneOwns = phoneOwns;
         if (onKind != 0) pendingNew = onKind;
         if (answer >= 0) {
             granted = answer;
             if (answer == sentType) reaskMs = AUDIO_REASK_MS;
+            if (!audioPending) audioSince = now;   // review H2: an unsolicited answer restarts the re-ask timer
             audioPending = false;
             log("HMI audio answer: ".concat(KIND[answer]));
             sendGrant();
@@ -740,7 +962,7 @@ final class CpRuntime implements Runnable {
         if (pendingNew != 0 && pendingNew != eff) pendingNew = 0; // the wanted kind changed: that asks anyway
         boolean newStream = pendingNew != 0 && (now - audioSince >= AUDIO_NEWSTREAM_GAP_MS || now < audioSince);
         boolean ownBack = ownBackPending && granted != eff;
-        boolean reask = eff != 0 && eff == sentType && !audioPending && phoneOwns
+        boolean reask = eff != 0 && eff == sentType && !audioPending && phoneOwns && !hmiAudioHolds
                 && (newStream || (granted != eff && (ownBack || now - audioSince >= AUDIO_TIMEOUT_MS + reaskMs || now < audioSince)));
         if (eff != sentType || reask) {
             try {
@@ -758,6 +980,7 @@ final class CpRuntime implements Runnable {
                 } else {
                     log(new StringBuffer("updateMainAudioType(").append(eff).append(" ").append(KIND[eff]).append(", 1) seq ")
                             .append(seq).toString());
+                    failLogged[1] = null;
                     reaskMs = AUDIO_REASK_MS;
                 }
                 sentType = eff;
@@ -769,7 +992,7 @@ final class CpRuntime implements Runnable {
                 }
                 event = false;
             } catch (Throwable t) {
-                log("updateMainAudioType failed: ".concat(String.valueOf(t)));
+                logFail(1, "updateMainAudioType failed: ".concat(String.valueOf(t)));
             }
         }
         if (audioPending && (now - audioSince > AUDIO_TIMEOUT_MS || now < audioSince)) {
@@ -901,9 +1124,9 @@ final class CpRuntime implements Runnable {
 
     /** While airplayd wants main audio the phone plays it: the HMI only asks for an audio source when the main audio
      *  resource is at the device (DSIHandler.handledsiCarPlayUpdateMainAudioType checks currentMainAudioSource == 2). */
-    static int audioOwner(Session s, int wants) {
-        if (wants != 0) return DEVICE;
-        return owner(s == null ? "?" : s.audio);
+    static int audioOwner(int phone, int wants, boolean seenPhone) {
+        if (wants != 0 && !seenPhone) return DEVICE;
+        return phone;
     }
 
     static Resource[] resources(int screen, int audio) {
@@ -931,36 +1154,92 @@ final class CpRuntime implements Runnable {
         return r;
     }
 
-    /** The car's day/night to airplayd (DAYNIGHT_PERIOD_MS). While a session's HMI has said its own day/night, that one is
-     *  kept (it may follow a display setting the sensor does not) and not resent. A failing read three times in a row: off for this start. */
+    /** The HMI's requestNightMode / startService night (car 2026-12-17: the stock HMI derives it from
+     *  processDayNight(getSystemDayNightModeDefault()), a FIXED day or night when the coded default is not "auto", so it
+     *  said day all night long). Logged; sent only while the car's sensor is unknown. */
+    private void hmiNight(int night, long now) {
+        dnHmi = night;
+        if (dnSensor >= 0) {
+            if (dnHmiLogged != night) log(new StringBuffer("day/night: the HMI says ").append(night == 1 ? "night" : "day")
+                    .append(", the car's sensor (").append(dnSensor == 1 ? "night" : "day").append(") is kept").toString());
+            dnHmiLogged = night;
+            return;
+        }
+        dnHmiLogged = -1;
+        if (night != dnSent) log(new StringBuffer("day/night: ").append(night == 1 ? "night" : "day")
+                .append(" (the HMI's; the car's sensor is unknown)").toString());
+        dnSent = night;
+        dnSentAt = now;
+        send(night == 1 ? "night 1" : "night 0", false);
+    }
+
+    /** The car's day/night to airplayd, read every DAYNIGHT_PERIOD_MS, also during a session: the car's DisplayDayNightDesign
+     *  (DSIGeneralVehicleStates attribute 16, through DayNightService; 2 = night, 1 = day), the value the native wired
+     *  CarPlay (dio_manager, ATTR_DISPLAYDAYNIGHTDESIGN) follows. The HMI's own value counts only while the sensor is
+     *  unknown (system API or its day/night service not made yet, a value other than 1/2, or reads failing). Sent on a
+     *  change; outside a session the sensor's value again every DAYNIGHT_RESEND_MS (a restarted airplayd learns it again). Three failed reads in a row: no reads for
+     *  DAYNIGHT_BACKOFF_MS, then again. */
+    private boolean dnNoFieldsLogged;
+
     private void dayNight(long now) {
-        if (dnOff || (dnRead && now - dnReadAt < DAYNIGHT_PERIOD_MS)) return;
+        if (dnRead && now - dnReadAt < DAYNIGHT_PERIOD_MS && now >= dnReadAt) return;
+        if (dnPauseUntil >= 0L && now < dnPauseUntil && now >= dnPauseUntil - DAYNIGHT_BACKOFF_MS) return;
         dnRead = true;
         dnReadAt = now;
-        int night = dnHmi;
-        if (night < 0) {
-            int v;
-            try {
-                v = port.dayNight();
+        int v;
+        try {
+            v = port.dayNight();
+            dnFailures = 0;
+        } catch (Throwable t) {
+            if (++dnFailures >= DAYNIGHT_MAX_FAILURES) {
                 dnFailures = 0;
-            } catch (Throwable t) {
-                if (++dnFailures >= DAYNIGHT_MAX_FAILURES) {
-                    dnOff = true;
-                    log("day/night: the factory service is not readable, off for this start: ".concat(String.valueOf(t)));
-                }
-                return;
+                dnPauseUntil = now + DAYNIGHT_BACKOFF_MS;
+                dnSensor = -1;   // unknown until readable again: the HMI's value may count meanwhile
+                if (!dnOff) log("day/night: the factory service is not readable, read again every "
+                        .concat(String.valueOf(DAYNIGHT_BACKOFF_MS / 1000L)).concat(" s: ").concat(String.valueOf(t)));
+                dnOff = true;   // logged; cleared by the next good read
+                fromHmi(now);
             }
-            if (v != 1 && v != 2) return;
-            night = v == 2 ? 1 : 0;
+            return;
+        }
+        if (dnOff) log("day/night: readable again");
+        dnOff = false;
+        dnPauseUntil = -1L;
+        if (v != 1 && v != 2) {
+            if (v == CpPort.DAYNIGHT_NO_FIELDS && !dnNoFieldsLogged) {
+                dnNoFieldsLogged = true;
+                log("day/night: the factory fields of the day/night service are not found: the car's sensor stays unknown");
+            }
+            dnSensor = -1;
+            fromHmi(now);
+            return;
+        }
+        dnSensor = v == 2 ? 1 : 0;
+        int night = dnSensor;
+        boolean session;
+        synchronized (lock) {
+            session = started;
         }
         if (night != dnSent) {
-            log(new StringBuffer("day/night: ").append(night == 1 ? "night" : "day").append(dnHmi >= 0 ? " (the HMI's)" : " (the car's sensor)").toString());
-        } else if (dnHmi >= 0 || now - dnSentAt < DAYNIGHT_RESEND_MS) {
-            return;   // the HMI's value went out with its session (an airplayd restart ends the session): no resend
+            log(new StringBuffer("day/night: ").append(night == 1 ? "night" : "day").append(" (the car's sensor)").toString());
+        } else if (session || (now - dnSentAt < DAYNIGHT_RESEND_MS && now >= dnSentAt)) {
+            // supervisor 2026-12-17: in a session only on a change (as wired CarPlay; airplayd passes every night command to
+            // the phone); the resend is for an airplayd restarted outside a session (a restart ends the session anyway)
+            return;
         }
         dnSent = night;
         dnSentAt = now;
         send(night == 1 ? "night 1" : "night 0", false);
+    }
+
+    /** The sensor is unknown: the HMI's value of this session, if any and not sent yet (no resend). */
+    private void fromHmi(long now) {
+        if (dnHmi < 0 || dnHmi == dnSent) return;
+        log(new StringBuffer("day/night: ").append(dnHmi == 1 ? "night" : "day")
+                .append(" (the HMI's; the car's sensor is unknown)").toString());
+        dnSent = dnHmi;
+        dnSentAt = now;
+        send(dnHmi == 1 ? "night 1" : "night 0", false);
     }
 
     // ---- UDP ------------------------------------------------------------------------------------------------------
@@ -987,14 +1266,17 @@ final class CpRuntime implements Runnable {
             rx = new DatagramSocket(audioPort, InetAddress.getByName("127.0.0.1"));
             rx.setSoTimeout(1000);
         } catch (IOException e) {
-            log("audio port not bound (no audio grants): ".concat(String.valueOf(e)));
+            if (!rxFailLogged) log("audio port not bound (no audio grants), tried again every "
+                    .concat(String.valueOf(RX_RETRY_MS / 1000L)).concat(" s: ").concat(String.valueOf(e)));
+            rxFailLogged = true;
             rx = null;
             return;
         }
         rxThread = new Thread(this, "wlcp-hmi-audio");
         rxThread.setDaemon(true);
-        rxThread.setPriority(Thread.MIN_PRIORITY);
+        rxThread.setPriority(Thread.NORM_PRIORITY);   // supervisor 2026-12-17: not starved below the poll thread (M2)
         rxThread.start();
+        rxFailLogged = false;
         log("audio port ".concat(String.valueOf(audioPort)).concat(" bound"));
     }
 
@@ -1006,7 +1288,7 @@ final class CpRuntime implements Runnable {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 rx.receive(p);
                 if (p.getAddress() == null || !"127.0.0.1".equals(p.getAddress().getHostAddress())) continue;
-                if (onAudio(new String(p.getData(), 0, p.getLength(), "UTF-8"))) wake();
+                if (onAudio(new String(p.getData(), 0, p.getLength(), "UTF-8"))) wakeFull();
             } catch (java.io.InterruptedIOException timeout) {
                 // poll closed
             } catch (Throwable t) {
@@ -1052,6 +1334,7 @@ final class CpRuntime implements Runnable {
             return false;
         }
         synchronized (lock) {
+            rxCount++;
             if (mask != wantMask || event) {
                 wantMask = mask;
                 wantSeq = w[2];
@@ -1088,6 +1371,13 @@ final class CpRuntime implements Runnable {
         return r;
     }
 
+    /** review L6: a factory call that keeps failing is logged once per distinct failure. */
+    private void logFail(int call, String text) {
+        if (text.equals(failLogged[call])) return;
+        failLogged[call] = text;
+        log(text);
+    }
+
     private void log(String text) {
         try {
             files.log(new StringBuffer().append(System.currentTimeMillis() % 100000000L).append(" | cp ").append(text).toString());
@@ -1112,5 +1402,11 @@ final class CpRuntime implements Runnable {
 
     int granted() {
         return granted;
+    }
+
+    int wants() {
+        synchronized (lock) {
+            return wantMask;
+        }
     }
 }

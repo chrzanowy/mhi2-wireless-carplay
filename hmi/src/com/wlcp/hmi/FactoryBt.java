@@ -48,6 +48,7 @@ final class FactoryBt implements BtPort {
     static final String PHONE_DATA_INSTANCE = "instance";             // private static ASLPhoneData (javap)
     static final int ASL_PHONE_DISCONNECT_BT = 3600032;
     static final int SERVICETYPE_TELEPHONY_HFP = 2;
+    static final int SERVICETYPE_A2DP_AVRCP_SOURCE = 65536;   // DSIBluetooth constant (javap); the stock media drop
 
     private volatile boolean sawDevice;   // a trusted read returned a device: ASLPhoneData is initialised
 
@@ -77,10 +78,13 @@ final class FactoryBt implements BtPort {
             ConnectedDevice c = (ConnectedDevice) all[i];
             TrustedDevice t = c.device;
             if (t == null || t.deviceAddress == null) continue;
-            boolean hfp = false;
+            boolean hfp = false, a2dp = false;
             int[] s = c.connectedServices;
-            for (int j = 0; s != null && j < s.length; j++) if (s[j] == SERVICETYPE_TELEPHONY_HFP) hfp = true;
-            String[] e = {t.deviceAddress, hfp ? "1" : "0"};
+            for (int j = 0; s != null && j < s.length; j++) {
+                if (s[j] == SERVICETYPE_TELEPHONY_HFP) hfp = true;
+                if (s[j] == SERVICETYPE_A2DP_AVRCP_SOURCE) a2dp = true;
+            }
+            String[] e = {t.deviceAddress, hfp ? "1" : "0", a2dp ? "1" : "0"};
             out[n++] = e;
         }
         String[][] r = new String[n][];

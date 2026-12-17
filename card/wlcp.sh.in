@@ -466,7 +466,7 @@ hs_say() {
 
 # ---------------------------------------------------------------- WL install
 # What is installed (rows of MANIFEST): btstack = the wrapper (BT_WRAPPER); /mnt/app/wlcp/bt/NAME for every other row bt/NAME (the
-# bridge library, wlcpd, wlcp-guard.sh, airplayd, wlcp-bonjour, their configs, the media overlays, wlcp-fw.sh, wlcpd-mac.conf);
+# bridge library, wlcpd, wlcp-guard.sh, airplayd, wlcp-bonjour, their configs, wlcp-fw.sh, wlcpd-mac.conf);
 # wlcpd.conf is the card's config plus ONE line "uaputl_path = DIR/uaputl" for the first DIR of WLCPD_UAP that holds an executable
 # uaputl (pinned per directory); bt/real/btstack = the factory btstack; bt/INSTALLED = the install record (below).
 # The order of WL install (every step can be interrupted: running WL install again finishes it, from any state):
@@ -485,9 +485,8 @@ hs_say() {
 # Default switches (owner, visit 3): a NEW install (no earlier WL install on the unit: btstack is the factory file and there is no
 # /mnt/app/wlcp/bt) creates DEFAULT_ON_FRESH; an install over an earlier one keeps every switch as it is, except that it creates
 # DEFAULT_ON_UPDATE when absent. One line each. An uninstall followed by an install counts as a new install.
-# Media defaults, once (issue #10: a fresh v2.1.0 install had no sound and no mic): audio and mic are on by default since this card.
-# Any install without the marker MEDIA_DEFAULTS_MARK creates DEFAULT_ON_ONCE when absent and then writes the marker, so an install
-# over a silent v2.1.0 one gets sound once, and a later manual switch-off survives every later install.
+# Removed switches (2026-12-16): picture, sound and mic are always on and the display context and the metadata trial are gone; every
+# install deletes the files of those switches (OBSOLETE_SWITCH_FILES, with the old media marker) from /mnt/persist/wlcp.
 # bt/INSTALLED (written by the install, used only by verify and WL status, never to refuse anything): "version V", "date D", then
 # "file SHA1 SIZE PATH" for every installed file (PATH as the unit sees it).
 # Volatile files of the wrapper: /ramdisk/wlcp bt-pending, bt-off, bt-last, bt-count, bt-wrapper.log; of the library: bthook.log.
@@ -505,8 +504,7 @@ ID_PICK='{ l = $0; sub(/^[ \t]+/, "", l); e = index(l, "="); if (e < 2 || substr
   k = substr(l, 1, e - 1); sub(/[ \t]+$/, "", k); if (index(K, " " k " ")) print }'
 DEFAULT_ON_FRESH="@@DEFAULT_ON_FRESH@@"
 DEFAULT_ON_UPDATE="@@DEFAULT_ON_UPDATE@@"
-DEFAULT_ON_ONCE="@@DEFAULT_ON_ONCE@@"
-MEDIA_DEFAULTS_MARK="$PERSIST/MEDIA_DEFAULTS_2"
+OBSOLETE_SWITCH_FILES="@@OBSOLETE_SWITCH_FILES@@"
 INSTALLED="$BTDIR/INSTALLED"
 
 # anything of an install, its staging or the replace / restore temp files exists
@@ -746,14 +744,12 @@ wl_defaults() {
         if [ -e "$PERSIST/$_d_f" ]; then say "  switch file $_d_f created: ON (default of $_d_w)"
         else say "  WARNING: the switch file $_d_f could not be created"; fi
     done
-    [ -e "$MEDIA_DEFAULTS_MARK" ] && return 0
-    for _d_f in $DEFAULT_ON_ONCE; do
-        [ -e "$PERSIST/$_d_f" ] && continue
-        { echo set > "$PERSIST/$_d_f"; } 2>/dev/null
-        if [ -e "$PERSIST/$_d_f" ]; then say "  switch file $_d_f created: ON (media default, once per unit)"
-        else say "  WARNING: the switch file $_d_f could not be created"; fi
+    for _d_f in $OBSOLETE_SWITCH_FILES; do
+        [ -e "$PERSIST/$_d_f" ] || continue
+        rm -f "$PERSIST/$_d_f" 2>/dev/null
+        if [ -e "$PERSIST/$_d_f" ]; then say "  WARNING: the file $_d_f of a removed switch could not be deleted (no longer read)"
+        else say "  file $_d_f of a removed switch deleted"; fi
     done
-    { echo set > "$MEDIA_DEFAULTS_MARK"; } 2>/dev/null || say "  WARNING: the marker MEDIA_DEFAULTS_2 could not be written"
     return 0
 }
 
@@ -1623,7 +1619,7 @@ do_wl_reset() {
 
 # ---------------------------------------------------------------- switches
 # The switch files of /mnt/persist/wlcp, each toggled by its own button. Never deleted by logs-clear, WL install or the uninstall
-# (WL install only creates the defaults, see "WL install"). SWITCHES (generated from card/wlcp_card.py SWITCHES): "name FILE MEANS",
+# (WL install only creates the defaults and deletes the files of removed switches, see "WL install"). SWITCHES (generated from card/wlcp_card.py SWITCHES): "name FILE MEANS",
 # MEANS = what an existing file means: off (a kill switch: the part is OFF while the file exists) or on (the part is ON while it
 # exists). Who reads each one and when: sw_text.
 SWITCHES='
@@ -1647,13 +1643,8 @@ sw_text() {
         hmi) echo "HMI package wl: read at the next start of the HMI" ;;
         bt-delete) echo "Bluetooth delete watch of wl and wlcpd (a phone deleted in the car's Bluetooth menu loses its CarPlay pairing at once). When OFF it is an emergency stop: wl stops its delete watch, bt-trusted and the reads of the car's Bluetooth list for them (read every half second, off until the next start of the HMI); wlcpd takes no new deletion and does not remove the phones and the forget all it took before (kept, done once the switch is on again; read every second while one waits); airplayd keeps a forget.pending with all=1 at its start. Not stopped: the slow forget (misses in the car's Bluetooth list over two HMI starts and two unit boots; no new misses are counted without bt-trusted)" ;;
         bt-prio) echo "priorised Bluetooth device: 5 s after a wireless session went live, wl names its phone to the Bluetooth stack as the device to reconnect first (requestSetPriorizedDeviceReconnect; at the next ignition and after the phone comes back). When OFF: not named, and a device the stack reports as named is cleared once. Read every half second" ;;
-        metadata) echo "metadata trial of wlcpd (now playing, route guidance, calls; structure only in wlcpd.log): wlcp-guard reads it at every start of wlcpd" ;;
-        video) echo "picture of the own receiver through NVIDIA (video_backend nvss): wlcp-guard reads it at every start of airplayd" ;;
-        audio) echo "sound of the own receiver through libnvaudio (audio_sink nvaudio): wlcp-guard reads it at every start of airplayd" ;;
-        mic) echo "microphone of the own receiver for calls and Siri (mic_source nvaudio): wlcp-guard reads it at every start of airplayd" ;;
-        display) echo "airplayd switches the display to the CarPlay context itself while video runs (dmdt), until the HMI package does it: read at every start of airplayd" ;;
+        client-wifi) echo "the radio's Wi-Fi client off while WL runs (wpa_cli disconnect, the same as WLAN client off in the menu; its scans disturb the hotspot): wlcp-guard checks every 5 s, switches it off again when it comes back (at most once a minute) and on again when WL stops, only when WL saw it active (searching or connected); a client WL never saw active stays off until the next restart of the unit. When OFF: left alone, a client WL saw active is switched on again at once" ;;
         bt-client) echo "the car opens the iAP2 channel to the phone itself when the phone does not (bridge library): read at the next start of btstack" ;;
-        bt-release) echo "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks for it in a wireless session (disableBluetooth): read at every request" ;;
         *) echo "(no description)" ;;
     esac
 }

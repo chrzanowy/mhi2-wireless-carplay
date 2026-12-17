@@ -23,6 +23,12 @@ long info_build(const ap_conf *c, const char *pi, const uint8_t pk[32], uint8_t 
    displays' appearance modes use it; -1 (none yet, after a start) = the config's night_mode. */
 void info_set_car_night(int night);
 int info_car_night(void);
+/* The day/night /info sends now (0 day, 1 night): the car's, else the config's night_mode. */
+int info_night(const ap_conf *c);
+/* The displays /info declares: 0 = main, 1 = alt (only when alt is enabled), else NULL. */
+const ap_display_conf *info_display(const ap_conf *c, unsigned i);
+/* ui/mapAppearanceSetting in /info and in ui/mapAppearanceUpdate (1: the user's setting) */
+#define INFO_APPEARANCE_SETTING 1u
 /* HID report descriptors (also used by tests to decode reports). Touch: two contacts, logical maximum = the display pixels. */
 size_t info_touch_descriptor(unsigned x_max, unsigned y_max, uint8_t *out, size_t cap);
 extern const uint8_t INFO_KNOB_DESCRIPTOR[70];

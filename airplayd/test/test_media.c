@@ -1347,6 +1347,22 @@ static int next_type(fake_phone *ph, ap_events *e, const char *type, bp_doc *d)
     return phone_read(ph, e, d) == 0 && bp_get_str(d, bp_root(d), "type", s, sizeof s) > 0 && !strcmp(s, type) ? 0 : -1;
 }
 
+/* the next event must be this ui/mapAppearanceUpdate for uuid with appearanceMode mode and appearanceSetting 1 (as /info) */
+static int appearance_next(fake_phone *ph, ap_events *e, const char *type, const char *uuid, uint64_t mode)
+{
+    bp_doc d;
+    bp_obj p;
+    char s[48];
+    uint64_t m = 9, st = 9;
+    if (next_type(ph, e, type, &d))
+        return -1;
+    p = bp_dict_get(&d, bp_root(&d), "params");
+    if (bp_get_str(&d, p, "uuid", s, sizeof s) <= 0 || strcmp(s, uuid) || bp_get_uint(&d, p, "appearanceMode", &m) ||
+        bp_get_uint(&d, p, "appearanceSetting", &st))
+        return -1;
+    return m == mode && st == INFO_APPEARANCE_SETTING ? 0 : -1;
+}
+
 static int g_fa_calls, g_f1_calls;
 static const char *fa_hook(void *ctx) { (void)ctx; g_fa_calls++; return "ok"; }
 static const char *f1_hook(void *ctx, const char *peer) { (void)ctx; (void)peer; g_f1_calls++; return "ok"; }
@@ -1452,6 +1468,7 @@ static void ctl_tests(void)
     CHECK(n == 4 && home && field_value(rep, home) == 1, "home = AC Home on the knob device");
     next_hid(&ph, &g_ss.ev, "2a2a2a2b", rep);
     /* Siri, night mode, UI */
+    g_ss.night_sent = 1; /* /info at the start said day */
     CHECK(!strcmp(RUN("button siri"), "ok") && !strcmp(RUN("siri down"), "ok") && !strcmp(RUN("night 1"), "ok") &&
               !strcmp(RUN("ui"), "ok") && !strcmp(RUN("showui maps:"), "ok") && !strcmp(RUN("keyframe alt"), "ok"),
           "siri, night, ui, showui, keyframe accepted");
@@ -1462,6 +1479,12 @@ static void ctl_tests(void)
     CHECK(next_type(&ph, &g_ss.ev, "requestSiri", &d) == 0, "siri down alone");
     CHECK(next_type(&ph, &g_ss.ev, "setNightMode", &d) == 0 && bp_get_truthy(&d, bp_dict_get(&d, bp_root(&d), "params"), "nightMode"),
           "setNightMode true");
+    /* day -> night: uiAppearanceUpdate + mapAppearanceUpdate for the main and the alt display (alt enabled by default) */
+    CHECK(appearance_next(&ph, &g_ss.ev, "uiAppearanceUpdate", c.main.uuid, 1) == 0, "night 1: uiAppearanceUpdate main dark");
+    CHECK(appearance_next(&ph, &g_ss.ev, "mapAppearanceUpdate", c.main.uuid, 1) == 0, "night 1: mapAppearanceUpdate main dark");
+    CHECK(appearance_next(&ph, &g_ss.ev, "uiAppearanceUpdate", c.alt.uuid, 1) == 0, "night 1: uiAppearanceUpdate alt dark");
+    CHECK(appearance_next(&ph, &g_ss.ev, "mapAppearanceUpdate", c.alt.uuid, 1) == 0, "night 1: mapAppearanceUpdate alt dark");
+    CHECK(g_ss.night_sent == 2, "night 1: the session's day/night is now night");
     CHECK(next_type(&ph, &g_ss.ev, "requestUI", &d) == 0 && bp_dict_get(&d, bp_root(&d), "params") == BP_NIL, "requestUI without url");
     {
         char s[48];
@@ -1472,6 +1495,28 @@ static void ctl_tests(void)
                   bp_get_str(&d, bp_dict_get(&d, bp_root(&d), "params"), "uuid", s, sizeof s) > 0 && !strcmp(s, c.alt.uuid),
               "keyframe alt: forceKeyFrame with the alt display uuid");
     }
+    /* night again with the same value: setNightMode only, no appearance updates (the next command follows it directly) */
+    CHECK(!strcmp(RUN("night 1"), "ok") && !strcmp(RUN("ui"), "ok"), "night 1 again, ui");
+    CHECK(next_type(&ph, &g_ss.ev, "setNightMode", &d) == 0, "night 1 again: setNightMode");
+    CHECK(next_type(&ph, &g_ss.ev, "requestUI", &d) == 0, "night 1 again: no appearance updates (requestUI next)");
+    /* without the alt display: night -> day only for the main display */
+    c.alt.enable = 0;
+    CHECK(!strcmp(RUN("night 0"), "ok") && !strcmp(RUN("ui"), "ok"), "night 0 (no alt display), ui");
+    CHECK(next_type(&ph, &g_ss.ev, "setNightMode", &d) == 0 && !bp_get_truthy(&d, bp_dict_get(&d, bp_root(&d), "params"), "nightMode"),
+          "night 0: setNightMode false");
+    CHECK(appearance_next(&ph, &g_ss.ev, "uiAppearanceUpdate", c.main.uuid, 0) == 0, "night 0: uiAppearanceUpdate main light");
+    CHECK(appearance_next(&ph, &g_ss.ev, "mapAppearanceUpdate", c.main.uuid, 0) == 0, "night 0: mapAppearanceUpdate main light");
+    CHECK(next_type(&ph, &g_ss.ev, "requestUI", &d) == 0, "night 0 without alt: nothing for the alt display (requestUI next)");
+    c.alt.enable = 1;
+    /* unknown (no /info on this connection): the first night sends the updates */
+    g_ss.night_sent = 0;
+    CHECK(!strcmp(RUN("night 0"), "ok"), "night 0 with an unknown session value");
+    CHECK(next_type(&ph, &g_ss.ev, "setNightMode", &d) == 0 && appearance_next(&ph, &g_ss.ev, "uiAppearanceUpdate", c.main.uuid, 0) == 0 &&
+              appearance_next(&ph, &g_ss.ev, "mapAppearanceUpdate", c.main.uuid, 0) == 0 &&
+              appearance_next(&ph, &g_ss.ev, "uiAppearanceUpdate", c.alt.uuid, 0) == 0 &&
+              appearance_next(&ph, &g_ss.ev, "mapAppearanceUpdate", c.alt.uuid, 0) == 0 && g_ss.night_sent == 1,
+          "unknown session value: setNightMode and the updates for both displays");
+    info_set_car_night(-1);
     /* zoom (issue #13): only with a map stream on the alt display; changeMapZoomLevel with the direction and the alt uuid */
     {
         char zs[48];

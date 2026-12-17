@@ -142,7 +142,7 @@ WEOF
         --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib" --start-target 10.173.189.20:7100 --no-auto-fw > "$WORK/gen-mac.out" 2>&1 \
         && ok "test build of wlcp/ with the Mac test (--start-target, --no-auto-fw) generated" || { bad "generator with the Mac test failed"; cat "$WORK/gen-mac.out"; }
     # the GEM menu: exactly these buttons, these labels (the GEM texts the car steps quote)
-    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 25 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
+    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 20 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
 import pathlib, re, sys
 R, wd, mac = (pathlib.Path(a) for a in sys.argv[1:4])
 want = [
@@ -158,8 +158,8 @@ want = [
  ("wldrv-stock", "wldrv-stock", "WL Wi-Fi driver: stock (deletes the trial switch and the driver file)"),
  ("wl-uninstall", "wl-uninstall", "WL uninstall: factory Bluetooth stack back (verified); switches, pairing and logs stay")]
 sw = [("receiver", "RECEIVER_DISABLED"), ("auto-fw", "AUTO_FW_DISABLED"), ("fw-watch", "FW_WATCH_DISABLED"), ("mdnsd", "MDNSD_DISABLED"), ("hmi", "HMI_DISABLED"),
-      ("bt-delete", "BT_DELETE_WATCH_OFF"), ("bt-prio", "BT_PRIO_OFF"), ("metadata", "METADATA_TRIAL"), ("video", "VIDEO_ON"), ("audio", "AUDIO_ON"), ("mic", "MIC_ON"), ("display", "DISPLAY_ON"),
-      ("bt-client", "BT_CLIENT_ON"), ("bt-release", "BT_RELEASE_ON")]
+      ("bt-delete", "BT_DELETE_WATCH_OFF"), ("bt-prio", "BT_PRIO_OFF"),
+      ("client-wifi", "CLIENT_PAUSE_DISABLED"), ("bt-client", "BT_CLIENT_ON")]
 want += [("sw-" + n, "switch " + n, "WL switch %s on/off (toggles /mnt/persist/wlcp/%s; shows every switch)" % (n, f)) for n, f in sw]
 def menu(d):
     out = {}
@@ -168,7 +168,7 @@ def menu(d):
         out[p.stem] = (re.search(r"^/bin/ksh /net/mmx/fs/sda0/wlcp/wlcp.sh (.*)$", t, re.M).group(1), re.search(r'^echo "wlcp: (.*)"$', t, re.M).group(1))
     return out
 got = menu(wd)
-assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 25, sorted(set(got) ^ set(n for n, _, _ in want))
+assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 20, sorted(set(got) ^ set(n for n, _, _ in want))
 gm = menu(mac)
 assert set(gm) == set(got) - {"sw-auto-fw"} | {"wl-mac-test"}, sorted(gm)
 assert gm["wl-mac-test"] == ("wl-mac-test", "WL Mac test: send the phone to the Mac (IP:PORT from the card) until the next restart; receiver off meanwhile")
@@ -177,8 +177,8 @@ for n, (a, l) in got.items():
 for gone in ("wifi-test", "wl-diag", "bt-on", "bt-confirm", "bt-retry", "fw-status", "fw-open", "fw-close", "wifi-shape", "nvss", "display-restore", "textprobe", "bt-remove", "bt-status", "bt-log-save"):
     assert not [n for n in got if n.startswith(gone)], gone
 PYEOF
-    # the payload: the wrapper of unit/, the guard, the firewall script, the configs = templates + card lines, the media overlays
-    PYC - "$R" "$WORK" <<'PYEOF' && ok "payload: wrapper = unit/btstack.wrapper.sh, guard, bridge library and daemons as given, configs = templates + card lines (no identity), media overlays, firewall script = fw definitions + watcher body; manifest rows in order" || bad "payload"
+    # the payload: the wrapper of unit/, the guard, the firewall script, the configs = templates + card lines
+    PYC - "$R" "$WORK" <<'PYEOF' && ok "payload: wrapper = unit/btstack.wrapper.sh, guard, bridge library and daemons as given, configs = templates + card lines (no identity; picture, sound and mic always on), no media overlays, firewall script = fw definitions + watcher body; manifest rows in order" || bad "payload"
 import hashlib, pathlib, re, sys
 R, W = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); sys.path.insert(0, str(R / "card"))
 import wlcp_card as C
@@ -194,13 +194,12 @@ assert ac.startswith((R / "card/templates/airplayd.conf").read_text())
 for l in ("log_path = /mnt/ota/wlcp/logs/airplayd.log", "log_cap_kb = 64", "log_floor_kb = 1024", "stats_log_path = /mnt/ota/wlcp/logs/airplayd-stats.log",
           "stats_log_kb = 16", "pid_path = /ramdisk/wlcp/airplayd.pid", "pi_file = /mnt/persist/wlcp/pairing/pi",
           "ltsk_file = /mnt/persist/wlcp/pairing/ltsk", "hmi_session_path = /ramdisk/wlcp/hmi/session", "hmi_hint_path = /ramdisk/wlcp/hmi-hint",
-          "video_backend = none", "audio_sink = none", "mic_source = none"):
+          "video_backend = nvss", "audio_sink = nvaudio", "mic_source = nvaudio"):
     assert ("\n" + l + "\n") in ac, l
 for l in ("port = 5000", "txt.features = 0x44540380,0x61", "txt.srcvers = 950.7.1",
           "log_path = /mnt/ota/wlcp/logs/wlcp-bonjour.log", "pid_path = /ramdisk/wlcp/wlcp-bonjour.pid", "log_cap_kb = 32", "pk_file = /mnt/persist/wlcp/pairing/pk.hex"):
     assert ("\n" + l + "\n") in bc, l
-for sw, line in (("video", "video_backend = nvss"), ("audio", "audio_sink = nvaudio"), ("mic", "mic_source = nvaudio"), ("display", "video_dmdt = yes")):
-    assert (pb / ("airplayd-%s.conf" % sw)).read_text().splitlines()[1:] == [line], sw
+assert "video_dmdt" not in ac and not list(pb.glob("airplayd-*.conf"))
 fws = (pb / "wlcp-fw.sh").read_text(); defs_src = (R / "unit/wlcp-fw-defs.inc.sh").read_text()
 defs = defs_src[defs_src.index(C.FW_DEFS_BEGIN):defs_src.index(C.FW_DEFS_END)]
 assert defs in fws and fws.endswith(C.fww_body()) and fws.startswith("#!/bin/ksh\n") and "\nWR=''\nPFCTL=''\nCANDS=''\n" in fws
@@ -208,7 +207,7 @@ t = (W / "wlcp/wlcp.sh").read_text()
 m = t.split("MANIFEST='\n", 1)[1].split("\n'\n", 1)[0]
 keys = [l.split()[0] for l in m.split("\n")]
 assert keys == ["BT_WRAPPER", "BT_HOOK", "WLCPD", "WLCPD_CONF", "RX_GUARD", "AIRPLAYD", "AIRPLAYD_CONF", "BONJOUR", "BONJOUR_CONF",
-                "MEDIA_VIDEO", "MEDIA_AUDIO", "MEDIA_MIC", "MEDIA_DISPLAY", "WLDRV", "OEM_ICON", "RX_FW"], keys
+                "WLDRV", "OEM_ICON", "RX_FW"], keys
 for l in m.split("\n"):
     k, h, s, p = l.split()
     d = (W / "wlcp/payload" / p).read_bytes()
@@ -222,8 +221,8 @@ for l in blk:
     assert hashlib.sha256(c).hexdigest() == h and len(c) == int(n) and (h + " " + hashlib.sha1(c).hexdigest()) in t
 sw = t.split("SWITCHES='\n", 1)[1].split("\n'\n", 1)[0].split("\n")
 assert [l.split()[0] for l in sw] == [n for n, _, _ in C.SWITCHES] and all(l.split()[2] == ("on" if l.split()[0] in C.INVERTED else "off") for l in sw)
-assert 'DEFAULT_ON_FRESH="VIDEO_ON BT_CLIENT_ON BT_RELEASE_ON"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON"' in t
-assert 'DEFAULT_ON_ONCE="AUDIO_ON MIC_ON"' in t and 'MEDIA_DEFAULTS_MARK="$PERSIST/MEDIA_DEFAULTS_2"' in t
+assert 'DEFAULT_ON_FRESH="BT_CLIENT_ON BT_RELEASE_ON"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON"' in t
+assert 'OBSOLETE_SWITCH_FILES="VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2"' in t and "DEFAULT_ON_ONCE" not in t
 assert "@@" not in t
 g = (R / "unit/wlcp-guard.sh").read_text()
 assert ("\n" + g[g.index("\nID_AWK='") + 1:g.index("\n", g.index("\n}'", g.index("\nID_AWK='")) + 1)]) in t, "ID_AWK of the guard not in wlcp.sh"
@@ -422,7 +421,7 @@ PYEOF
     if WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$WORK/card" "${BC[@]}" > "$WORK/bc.out" 2>&1; then ok "build_card.py, no M.I.B. tree: $(cat "$WORK/bc.out")"
     else bad "build_card.py"; cat "$WORK/bc.out"; fi
     PYC "$R/card/verify_card.py" "$WORK/card" > "$WORK/vc.out" 2>&1 && ok "verify_card.py on the built card: $(cat "$WORK/vc.out")" || { bad "verify_card.py"; cat "$WORK/vc.out"; }
-    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 25 buttons, every button path in the tree, no AID names" || bad "card tree / menu file"
+    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 20 buttons, every button path in the tree, no AID names" || bad "card tree / menu file"
 import pathlib, re, sys
 card = pathlib.Path(sys.argv[1])
 files = sorted(p.relative_to(card).as_posix() for p in card.rglob("*") if p.is_file())
@@ -437,7 +436,7 @@ ver = (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[0]
 assert '    label   "%s"' % ver in lines and lines.index("screen   =>M.I.B.<= main") < lines.index('    label   "%s"' % ver)
 paths = [re.match(r'^    value   sys 1 0x0100 "/net/mmx/fs/sda0/(.*)"$', l).group(1) for l in lines if l.startswith("    value   sys 1 ")]
 btn = sorted(p.stem for p in (card / "wlcp/menu").glob("*.sh"))
-assert len(paths) == lines.count("script") == len(btn) == 25, (len(paths), btn)
+assert len(paths) == lines.count("script") == len(btn) == 20, (len(paths), btn)
 for rel in paths: assert (card / rel).is_file(), rel
 assert sorted(pathlib.PurePosixPath(r).stem for r in paths) == btn
 labels = [l for l in lines if l.startswith("    label ")]
@@ -712,12 +711,12 @@ sed -n '/^case "$ACTION" in$/,/^esac$/p' "$W/sd/wlcp/wlcp.sh" | grep -o '^    [a
 [ "$(cat "$W/actions")" = "verify wl-install wl-status wl-reset wl-mac-test wl-logs-save logs-clear telnet-wifi-on telnet-wifi-off wl-uninstall switch wldrv-trial wldrv-stock " ] \
     && ok "wlcp.sh answers exactly the actions of the buttons (bt-on, bt-confirm, bt-retry, wifi-test, wl-diag, fw-*, wifi-shape, probes are gone)" || bad "actions: $(cat "$W/actions")"
 # ---- the OEM icon travels inside airplayd's /info answer (16384 bytes in all, ctrl_conn.c BODY_CAP): with the card's icon, its
-# media overlays and a long identity, /info must be built and leave 2 KB (car visit 2026-12-11: an 18.8 KB icon made it fail)
+# config (picture, sound and mic on) and a long identity, /info must be built and leave 2 KB (car visit 2026-12-11: an 18.8 KB icon made it fail)
 BPT="$R/airplayd/build/bplist_tool"
 [ -x "$BPT" ] || make -C "$R/airplayd" -s build/bplist_tool >/dev/null 2>&1
 if [ -x "$BPT" ]; then
     B="$W/sd/wlcp/payload/bt"
-    { cat "$B/airplayd.conf" "$B/airplayd-video.conf" "$B/airplayd-audio.conf" "$B/airplayd-mic.conf"
+    { cat "$B/airplayd.conf"
       echo "name = A Rather Long Car Name 1234567890"; echo "model = MHI2-WCP"; echo "manufacturer = mhi2-wireless-carplay"
       echo "device_id = 02:11:22:33:44:55"; echo "bt_id = 00:11:22:33:44:55"; echo "oem_icon_file = $B/oem-icon.png"; } > "$W/info.conf"
     rm -f "$W/info.bin"; "$BPT" info "$W/info.conf" "$W/info.bin" > "$W/out" 2>&1
@@ -730,36 +729,22 @@ touch "$W/t.mark"; sleep 1
 run wl-install; rc_is 0; expect_out "WL_INSTALL_OK version=$VER" "WL install from zero"
 expect_out "New install (no earlier WL install on this unit)" "  ... a new install"
 is_installed && ok "  ... btstack = the wrapper, the factory copy, every file of the card, wlcpd.conf + uaputl line, programs executable, no staging, ENABLED" || bad "install from zero: $(ls -a "$U/wlcp" "$BTD")"
-for f in VIDEO_ON BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (default of a new install)" "$W/out" && [ -e "$P/$f" ] || bad "default $f"; done
-for f in AUDIO_ON MIC_ON; do grep -q "switch file $f created: ON (media default, once per unit)" "$W/out" && [ -e "$P/$f" ] || bad "media default $f"; done
-[ -e "$P/MEDIA_DEFAULTS_2" ] && [ ! -e "$P/DISPLAY_ON" ] && [ ! -e "$P/METADATA_TRIAL" ] && ok "  ... defaults of a new install: VIDEO_ON, BT_CLIENT_ON, BT_RELEASE_ON, AUDIO_ON, MIC_ON on (one line each), the media marker written; display, metadata untouched" || bad "defaults: $(ls "$P")"
-# ---- integration after a new install: every switch is there and shown, and the media switches reach airplayd through the
-# installed guard's own overlay code (issue #10: a release user has no switch buttons, so the defaults must work as installed)
+for f in BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (default of a new install)" "$W/out" && [ -e "$P/$f" ] || bad "default $f"; done
+[ -z "$(ls "$P" | grep -x 'VIDEO_ON\|AUDIO_ON\|MIC_ON\|DISPLAY_ON\|METADATA_TRIAL\|MEDIA_DEFAULTS_2')" ] && ! grep -q "removed switch" "$W/out" \
+    && ok "  ... defaults of a new install: BT_CLIENT_ON, BT_RELEASE_ON on (one line each); no media switch files, nothing to delete" || bad "defaults: $(ls "$P")"
+# ---- integration after a new install: every switch is shown, and picture, sound and mic reach airplayd through its installed config
+# alone (2026-12-16: no media switches; issue #10: a release user has no switch buttons, so it must work as installed)
 run wl-status; rc_is 0; e=0
-for n in receiver:off auto-fw:off fw-watch:off mdnsd:off hmi:off bt-delete:off bt-prio:off metadata:on video:on audio:on mic:on display:on bt-client:on bt-release:on; do
-    sn=${n%%:*}; grep -q "^  switch $sn: " "$W/out" || { e=1; echo "     $sn not shown"; }
-done
-for sn in video audio mic bt-client bt-release; do grep -q "^  switch $sn: ON (" "$W/out" || { e=1; echo "     $sn not ON"; }; done
-for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
-for sn in metadata display; do grep -q "^  switch $sn: off - " "$W/out" || { e=1; echo "     $sn not off"; }; done
-[ $e = 0 ] && ok "  ... WL status after a new install: all 14 switches shown; video, audio, mic, bt-client, bt-release ON; the kill switches on; metadata, display off" || bad "switches after install"
-for m in video:video_backend.=.nvss audio:audio_sink.=.nvaudio mic:mic_source.=.nvaudio display:video_dmdt.=.yes; do
-    grep -qx "${m#*:}" "$BTD/airplayd-${m%%:*}.conf" 2>/dev/null || bad "overlay airplayd-${m%%:*}.conf not installed or wrong"
-done
-ap_overlays() {   # the -o arguments the INSTALLED wlcp-guard gives airplayd now (its own media loop, run with the unit's paths)
-    awk '/# media switches \(file exists = ON\)/ { f = 1; next } f { print } f && /^        done$/ { exit }' "$BTD/wlcp-guard.sh" > "$W/ap-media.sh"
-    [ -s "$W/ap-media.sh" ] || { echo "NO-LOOP"; return; }
-    BT="$BTD" P="$P" $SH -c 'glog() { echo "LOG $*"; }; _s_x=; . "$1"; echo "X=$_s_x"' sh "$W/ap-media.sh"
-}
-ap_overlays > "$W/apo"
-grep -qx "X=-o $BTD/airplayd-video.conf -o $BTD/airplayd-audio.conf -o $BTD/airplayd-mic.conf" "$W/apo" && ! grep -q "^LOG" "$W/apo" \
-    && ok "  ... the installed guard starts airplayd with the video, audio and mic overlays (sound and mic work out of the box)" || bad "airplayd overlays after install: $(cat "$W/apo")"
-run switch audio; rc_is 0; expect_out "RESULT=SWITCH_audio_OFF" "  ... switch audio: OFF"; run switch mic; rc_is 0; expect_out "RESULT=SWITCH_mic_OFF" "  ... switch mic: OFF"
-ap_overlays > "$W/apo"; grep -qx "X=-o $BTD/airplayd-video.conf" "$W/apo" && ok "  ... audio and mic off: airplayd gets only the video overlay" || bad "after audio/mic off: $(cat "$W/apo")"
-run switch display; run switch audio; run switch mic; ap_overlays > "$W/apo"
-grep -qx "X=-o $BTD/airplayd-video.conf -o $BTD/airplayd-audio.conf -o $BTD/airplayd-mic.conf -o $BTD/airplayd-display.conf" "$W/apo" \
-    && ok "  ... display, audio, mic on again: all four overlays" || bad "all four overlays: $(cat "$W/apo")"
-run switch display
+for n in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client; do grep -q "^  switch $n: " "$W/out" || { e=1; echo "     $n not shown"; }; done
+for sn in bt-client; do grep -q "^  switch $sn: ON (" "$W/out" || { e=1; echo "     $sn not ON"; }; done
+for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
+[ "$(grep -c "^  switch " "$W/out")" = 9 ] && [ -e "$P/BT_RELEASE_ON" ] || { e=1; echo "     not 9 switches or no BT_RELEASE_ON"; }
+[ $e = 0 ] && ok "  ... WL status after a new install: the 9 switches shown; bt-client ON; the kill switches on; BT_RELEASE_ON there (no button)" || bad "switches after install"
+grep -qx "video_backend = nvss" "$BTD/airplayd.conf" && grep -qx "audio_sink = nvaudio" "$BTD/airplayd.conf" && grep -qx "mic_source = nvaudio" "$BTD/airplayd.conf" \
+    && ! grep -q "video_dmdt" "$BTD/airplayd.conf" && [ -z "$(ls "$BTD" | grep '^airplayd-.*\.conf$')" ] \
+    && ok "  ... the installed airplayd config has picture, sound and mic on (no display context); no overlay files" || bad "installed airplayd config: $(grep 'video_backend\|audio_sink\|mic_source\|dmdt' "$BTD/airplayd.conf"; ls "$BTD")"
+! grep -q -- "-o \$BT/airplayd-\|METADATA_TRIAL\|-m\"" "$BTD/wlcp-guard.sh" && ok "  ... the installed guard gives airplayd no overlays and wlcpd no -m" || bad "guard still reads removed switches"
+run switch video; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN" "  ... switch video: no longer a switch"
 [ "$(head -1 "$BTD/INSTALLED")" = "version $VER" ] && [ "$(grep -c '^file ' "$BTD/INSTALLED")" = $(( $(MMAN | sed '1d;$d' | wc -l) + 1 )) ] \
     && grep -q "^file $S1 $SZ /mnt/app/wlcp/bt/real/btstack\$" "$BTD/INSTALLED" && ok "  ... the install record: version, one line per installed file (sha1 as the unit computes it)" || bad "INSTALLED: $(cat "$BTD/INSTALLED")"
 find "$W/unit" -type f -newer "$W/t.mark" | grep -v '/ramdisk/' | sed "s#$W/unit##" | grep -v '^/mnt/app/wlcp/\|^/mnt/persist/wlcp/\|^/mnt/app/eso/bin/apps/btstack$' | grep -q . \
@@ -767,29 +752,27 @@ find "$W/unit" -type f -newer "$W/t.mark" | grep -v '/ramdisk/' | sed "s#$W/unit
 [ "$(ls -A "$W/unit/mnt/persist")" = "etc
 wlcp" ] && ok "  ... /mnt/persist: only the factory etc and our wlcp" || bad "persist top level: $(ls "$W/unit/mnt/persist")"
 run verify; rc_is 0; expect_out "WLCP_VERIFY_OK wl=on" "verify: on"; expect_out "install record: version $VER, $(grep -c '^file ' "$BTD/INSTALLED") files, 0 differ" "  ... the install record checked"
-run wl-status; rc_is 0; expect_out "WL: installed, this card's version $VER" "WL status: installed"; expect_out "switch bt-release: ON (BT_RELEASE_ON exists)" "  ... the new switch shown"
+run wl-status; rc_is 0; expect_out "WL: installed, this card's version $VER" "WL status: installed"; ! grep -q "switch bt-release" "$W/out" && ok "  ... bt-release not shown (no switch, always on)" || bad "bt-release shown"
 expect_out "switch mdnsd: on - mdnsd for the hotspot" "  ... and the mdnsd switch"
 expect_out "switch bt-delete: on - Bluetooth delete watch of wl" "  ... and the bt-delete switch (the delete watch, bt-trusted and its reads)"
 echo set > "$P/BT_DELETE_WATCH_OFF"; run wl-status; rc_is 0
 expect_out "switch bt-delete: OFF (BT_DELETE_WATCH_OFF exists) - Bluetooth delete watch of wl and wlcpd" "  ... bt-delete OFF shown in WL status"
 expect_out "When OFF it is an emergency stop: .*wlcpd takes no new deletion and does not remove the phones and the forget all it took before .*airplayd keeps a forget.pending with all=1 .*Not stopped: the slow forget" "  ... its text: an emergency stop in wl, wlcpd and airplayd; the slow path not stopped"
 rm -f "$P/BT_DELETE_WATCH_OFF"
-# ---- over the current install: switches as they are, except BT_CLIENT_ON and BT_RELEASE_ON (on when absent); pairing and logs stay
-rm -f "$P/VIDEO_ON" "$P/BT_RELEASE_ON" "$P/AUDIO_ON"; echo set > "$P/MIC_ON"; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
+# ---- over the current install: switches as they are, except BT_CLIENT_ON and BT_RELEASE_ON (on when absent); the files of removed
+# switches deleted (one line each); pairing and logs stay
+rm -f "$P/BT_RELEASE_ON"; for f in VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2; do echo set > "$P/$f"; done; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
 echo "changed" >> "$BTD/airplayd"
 run verify; expect_out "WLCP_VERIFY_OK wl=other" "a changed installed file: verify says other"; expect_out "differs from the install record: /mnt/app/wlcp/bt/airplayd" "  ... and names the file"
 run wl-install; rc_is 0; expect_out "Earlier WL install found ($VER)" "WL install over the current install: updated in place"
 is_installed && ok "  ... every file right again" || bad "over the current install"
-[ ! -e "$P/VIDEO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/BT_RELEASE_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && grep -q "switch file BT_RELEASE_ON created: ON (default of every install over an earlier one)" "$W/out" \
-    && ! grep -q "switch file BT_CLIENT_ON created" "$W/out" && ok "  ... switches kept (video off, mic on, mdnsd off); BT_RELEASE_ON on again (one line), BT_CLIENT_ON was there" || bad "update defaults: $(ls "$P")"
-[ ! -e "$P/AUDIO_ON" ] && ! grep -q "media default" "$W/out" && ok "  ... the media marker there: audio switched off by hand stays off" || bad "audio off not respected: $(ls "$P")"
-# ---- over a silent v2.1.0 install (no media marker, audio and mic off): both on once, then a manual switch-off survives
-rm -f "$P/AUDIO_ON" "$P/MIC_ON" "$P/MEDIA_DEFAULTS_2"
-run wl-install; rc_is 0
-[ -e "$P/AUDIO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/MEDIA_DEFAULTS_2" ] && [ ! -e "$P/VIDEO_ON" ] && [ "$(grep -c "media default, once per unit" "$W/out")" = 2 ] \
-    && ok "install over a v2.1.0 install without the media marker: AUDIO_ON and MIC_ON on once (one line each), the marker written, video kept off" || bad "media migration: $(ls "$P")"
-rm -f "$P/MIC_ON"; run wl-install; rc_is 0
-[ ! -e "$P/MIC_ON" ] && [ -e "$P/AUDIO_ON" ] && ! grep -q "media default" "$W/out" && ok "  ... the next install: mic switched off by hand stays off" || bad "media migration repeated: $(ls "$P")"
+[ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/BT_RELEASE_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && grep -q "switch file BT_RELEASE_ON created: ON (default of every install over an earlier one)" "$W/out" \
+    && ! grep -q "switch file BT_CLIENT_ON created" "$W/out" && ok "  ... switches kept (mdnsd off); BT_RELEASE_ON on again (one line), BT_CLIENT_ON was there" || bad "update defaults: $(ls "$P")"
+e=0; for f in VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2; do
+    [ ! -e "$P/$f" ] && [ "$(grep -c "file $f of a removed switch deleted" "$W/out")" = 1 ] || { e=1; echo "     $f"; }
+done
+[ $e = 0 ] && ok "  ... the files of the removed switches (video, audio, mic, display, metadata, the media marker) deleted, one line each" || bad "removed switches: $(ls "$P")"
+run wl-install; rc_is 0; ! grep -q "removed switch" "$W/out" && ok "  ... the next install: nothing left to delete, no line" || bad "removed switches again"
 [ "$(cat "$P/pairing/pi")" = keep ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = log ] && ok "  ... pairing and saved logs kept" || bad "pairing or logs lost"
 # ---- over a staged install from before visit 4
 wl_unit; old_install
@@ -798,8 +781,8 @@ expect_out "markers of a staged install before visit 4 (WL install deletes them)
 run wl-install; rc_is 0; expect_out "Earlier WL install found (no install record" "WL install over a staged install from before visit 4: no refusal, no remove first"
 expect_out "10 marker file(s) of the staged installs before visit 4 deleted" "  ... its markers deleted (one line)"
 is_installed && no_old && ok "  ... installed; stage-ok, bt-ok, bt-trial, BT_ACCEPT_NO_DAEMON, BT_BOOT and the old libraries gone" || bad "over the old install: $(ls "$P" "$BTD")"
-[ -e "$P/RECEIVER_DISABLED" ] && [ -e "$P/METADATA_TRIAL" ] && [ ! -e "$P/VIDEO_ON" ] && [ -e "$P/AUDIO_ON" ] && [ -e "$P/MIC_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && [ -e "$P/BT_RELEASE_ON" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$P/pairing/ltsk")" = keep-ltsk ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
-    && ok "  ... switches, pairing and the saved log kept; an update: BT_CLIENT_ON and BT_RELEASE_ON on, VIDEO_ON not created; AUDIO_ON and MIC_ON on once (no media marker)" || bad "old install state: $(ls "$P")"
+[ -e "$P/RECEIVER_DISABLED" ] && [ ! -e "$P/METADATA_TRIAL" ] && [ -e "$P/BT_CLIENT_ON" ] && [ -e "$P/BT_RELEASE_ON" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$P/pairing/ltsk")" = keep-ltsk ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
+    && ok "  ... switches, pairing and the saved log kept; an update: BT_CLIENT_ON and BT_RELEASE_ON on; METADATA_TRIAL of the removed switch deleted" || bad "old install state: $(ls "$P")"
 # an earlier install whose live btstack is already the factory file (bt/ still there): also an update
 wl_unit; old_install; cp "$FAKEBT" "$BTS"; run wl-install; rc_is 0; expect_out "Earlier WL install found" "factory btstack live but bt/ there: an update"; is_installed && no_old && ok "  ... installed" || bad "factory + old bt/"
 # the rescue card's BT_DISABLED: deleted by the install (one line), the AID switch never touched
@@ -841,13 +824,13 @@ for cut in '*btstack.wlcp-restore*' '*.bt-old' '*.bt-new\ *' '*btstack.wlcp-new\
 done
 wl_unit; run wl-install; cutrun '*btstack.wlcp-new\ *' wl-install; rc_is 99; run wl-uninstall; rc_is 0; cmp -s "$BTS" "$FAKEBT" && [ ! -e "$BTD" ] && ok "a cut install: the uninstall finishes it too" || bad "uninstall after a cut"
 # ---- uninstall
-wl_unit; old_install; run wl-install; rc_is 0; echo set > "$P/AUDIO_ON"
+wl_unit; old_install; run wl-install; rc_is 0; echo set > "$P/MDNSD_DISABLED"
 run wl-uninstall; rc_is 0; expect_out "WLCP_UNINSTALL_OK (factory btstack verified" "uninstall"
-cmp -s "$BTS" "$FAKEBT" && [ -x "$BTS" ] && [ ! -e "$BTD" ] && [ ! -e "$P/ENABLED" ] && [ -e "$P/AUDIO_ON" ] && [ -e "$P/RECEIVER_DISABLED" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
+cmp -s "$BTS" "$FAKEBT" && [ -x "$BTS" ] && [ ! -e "$BTD" ] && [ ! -e "$P/ENABLED" ] && [ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/RECEIVER_DISABLED" ] && [ "$(cat "$P/pairing/pi")" = keep-pi ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = "saved log" ] \
     && ok "  ... factory btstack back, bt/ gone, ENABLED gone; switches, pairing and the saved log stay" || bad "uninstall: $(ls -a "$U/wlcp" "$P")"
 run verify; expect_out "WLCP_VERIFY_OK wl=off" "  ... verify: off"
 run wl-uninstall; rc_is 0; expect_out "WLCP_UNINSTALL_OK (nothing of WL was installed" "uninstall again: nothing to do, OK"
-rm -f "$P/VIDEO_ON"; run wl-install; rc_is 0; expect_out "New install" "install after an uninstall: a new install"; [ -e "$P/VIDEO_ON" ] && ok "  ... VIDEO_ON on again (documented)" || bad "video after reinstall"
+rm -f "$P/BT_CLIENT_ON"; run wl-install; rc_is 0; expect_out "New install" "install after an uninstall: a new install"; [ -e "$P/BT_CLIENT_ON" ] && ok "  ... BT_CLIENT_ON on again (documented)" || bad "bt-client after reinstall"
 wl_unit; old_install; run wl-uninstall; rc_is 0; cmp -s "$BTS" "$FAKEBT" && [ ! -e "$BTD" ] && no_old && ok "uninstall of a staged install from before visit 4: factory btstack back, its markers gone" || bad "uninstall old: $(ls "$P")"
 wl_unit; run wl-install; flip "$BTD/real/btstack" 9; cp "$BTS" "$W/wr.keep"
 run wl-uninstall; rc_is 1; expect_out "NO_VERIFIED_FACTORY_BTSTACK" "uninstall with a corrupt factory copy: refused"
@@ -910,7 +893,7 @@ for f in $LOGS_OLD; do echo "old line of $f" > "$RD/$f"; done
 STATE_RD="bt-count bt-last bt-pending bt-off wlcpd.pid wlcpd.started airplayd.pid airplayd.started wlcp-guard.pid wlcp-guard.state fw-watch.count fw-watch.pid hmi-hint receiver-ready log-space-ok"
 for f in $STATE_RD; do echo 1 > "$RD/$f"; done
 for f in gem.log gem.log.1 wifi-test.log wifi-test.log.1 wifi-test.count probe.log probe.log.1; do echo x > "$P/$f"; done
-mkdir -p "$P/pairing"; echo keep > "$P/pairing/pi"; echo set > "$P/MIC_ON"; echo x > "$P/x.tmp"
+mkdir -p "$P/pairing"; echo keep > "$P/pairing/pi"; echo set > "$P/MDNSD_DISABLED"; echo x > "$P/x.tmp"
 run wl-logs-save; rc_is 0; expect_out "WLCP_LOGS_SAVED /mnt/app/wlcp/logs/bt-1.txt" "save logs"
 e=0; for f in $LOGS_ALL; do grep -q "^=== $f\$" "$U/wlcp/logs/bt-1.txt" && grep -q "^line of $f\$" "$U/wlcp/logs/bt-1.txt" || { e=1; echo "     not saved: $f"; }; done
 for f in $LOGS_OLD; do grep -q "^old line of $f\$" "$U/wlcp/logs/bt-1.txt" || { e=1; echo "     not saved (ramdisk): $f"; }; done
@@ -929,26 +912,25 @@ e=0; for f in $LOGS_ALL; do [ -e "$LG/$f" ] && { e=1; echo "     left: logs/$f";
 for f in $LOGS_OLD; do [ -e "$RD/$f" ] && { e=1; echo "     left: ramdisk/$f"; }; done
 for f in $STATE_RD; do [ -e "$RD/$f" ] || { e=1; echo "     state gone: $f"; }; done
 [ $e = 0 ] && [ -d "$LG" ] && [ -z "$(ls -A "$LG")" ] && ok "  ... every log gone from /mnt/ota/wlcp/logs (wrapper, library, wlcpd, guard, receiver, Bonjour, firewall, HMI, cluster) and from /ramdisk/wlcp (older cards); every state file and log-space-ok stay" || bad "logs-clear of the logs: $(ls -A "$LG")"
-[ ! -e "$U/wlcp/logs" ] && [ ! -e "$U/wlcp/.bt-new" ] && [ -z "$(ls "$P" | grep 'log\|count\|tmp')" ] && [ "$(cat "$P/pairing/pi")" = keep ] && [ -e "$P/MIC_ON" ] && [ -e "$P/ENABLED" ] && is_installed \
+[ ! -e "$U/wlcp/logs" ] && [ ! -e "$U/wlcp/.bt-new" ] && [ -z "$(ls "$P" | grep 'log\|count\|tmp')" ] && [ "$(cat "$P/pairing/pi")" = keep ] && [ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/ENABLED" ] && is_installed \
     && ok "  ... saved logs, persist logs, temp files and an interrupted staging gone; pairing, switches, ENABLED and the install stay" || bad "logs-clear: $(ls "$P")"
 mkdir -p "$U/wlcp/.bt-new"; echo x > "$U/wlcp/.bt-new/wlcpd"; echo $$ > "$RD/bt-op.pid"; run logs-clear
 [ -e "$U/wlcp/.bt-new/wlcpd" ] && expect_out "the staging of a running WL install was left alone" "logs-clear leaves the staging of a running install alone" || bad "running staging removed"
 rm -rf "$U/wlcp/.bt-new" "$RD/bt-op.pid"
-# ---- the switch buttons (every one; the two new ones: bt-release, mdnsd)
-wl_unit; run switch bt-release; rc_is 0; expect_out "RESULT=SWITCH_bt-release_ON" "switch bt-release (exists = ON): ON"; [ -e "$P/BT_RELEASE_ON" ] && ok "  ... BT_RELEASE_ON written" || bad "bt-release file"
-run switch bt-release; rc_is 0; expect_out "RESULT=SWITCH_bt-release_OFF" "switch bt-release again: OFF"; [ ! -e "$P/BT_RELEASE_ON" ] && ok "  ... removed" || bad "bt-release stays"
+# ---- the switch buttons (every one; bt-release has none since 2026-12-17: always on)
+wl_unit; run switch bt-release; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN" "switch bt-release: no longer a switch"
 run switch mdnsd; rc_is 0; expect_out "RESULT=SWITCH_mdnsd_OFF" "switch mdnsd (a kill switch): OFF"; [ -e "$P/MDNSD_DISABLED" ] && ok "  ... MDNSD_DISABLED written (read by wlcp-guard)" || bad "mdnsd file"
 expect_out "switch mdnsd: OFF (MDNSD_DISABLED exists)" "  ... shown"; run switch mdnsd; [ ! -e "$P/MDNSD_DISABLED" ] && ok "  ... and back on" || bad "mdnsd back"
 e=0
-for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF bt-prio:BT_PRIO_OFF:OFF metadata:METADATA_TRIAL:ON video:VIDEO_ON:ON audio:AUDIO_ON:ON mic:MIC_ON:ON display:DISPLAY_ON:ON bt-client:BT_CLIENT_ON:ON; do
+for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF bt-prio:BT_PRIO_OFF:OFF client-wifi:CLIENT_PAUSE_DISABLED:OFF bt-client:BT_CLIENT_ON:ON; do
     IFS=: read sn sf sv <<EOF
 $n
 EOF
     run switch $sn; grep -q "RESULT=SWITCH_${sn}_$sv" "$W/out" && [ -e "$P/$sf" ] || { e=1; echo "     $sn"; }
     run switch $sn; [ ! -e "$P/$sf" ] || { e=1; echo "     $sn back"; }
 done
-[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, bt-prio, metadata, video, audio, mic, display, bt-client)" || bad "switches"
-run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio metadata video audio mic display bt-client bt-release)" "unknown switch name: refused, the names listed"
+[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, bt-prio, client-wifi, bt-client)" || bad "switches"
+run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client)" "unknown switch name: refused, the names listed"
 dfset persist 100; run switch receiver; rc_is 1; expect_out "LOW_SPACE_PERSIST" "switch on a full persist: refused"; dfset persist 100000
 # ---- Wi-Fi driver trial (visit 5): the GEM buttons and unit/wlcp-wldrv.sh
 wl_unit; run wl-install; rc_is 0
@@ -982,7 +964,7 @@ echo set > "$DW/p/WLDRV_TRIAL"; mv "$DW/drv/devnp-mrvl_wlan-rx3.so" "$DW/drv/x";
 [ ! -e "$DW/mounts" ] && grep -q "^skipped: no driver file" "$DW/r/wldrv-state" && ok "  ... no driver file: nothing run" || bad "no driver file"
 
 # ------------------------------------------------------------------------------------------ wrapper
-section wrapper "the btstack wrapper at run time: default off, kill switches, crash guard (90 s, one hooked start per boot, tools), guard start, logs"
+section wrapper "the btstack wrapper at run time: default off, kill switches, crash guard (90 s, at most 3 hooked starts per boot, tools), guard start, logs"
 wl_unit; run wl-install; rc_is 0
 mkdir -p "$LG"   # the log folder of an earlier start (the guard makes it)
 grep -q '^LOGD=/mnt/ota/wlcp/logs$' "$BTS" && grep -q '^L=$LOGD/bt-wrapper.log$' "$BTS" && grep -q '^WD_LOG=$LOGD/wlcpd.log$' "$BTS" && grep -q '^LOGOK=$R/log-space-ok$' "$BTS" && grep -q '^LFLOOR=1024$' "$BTS" \
@@ -1046,9 +1028,10 @@ grep -q "wlcp-bt: wlcp-guard started; wlcpd pid $WDP listens" "$LG/bt-wrapper.lo
     && ok "  ... wrapper log: guard started, wlcpd listens, use=yes start=1; bt-last, bt-count" || bad "wrapper log: $(cat "$LG/bt-wrapper.log")"
 [ ! -e "$RD/bt-pending" ] && ok "  ... it survived the (shortened) 90 s window: the crash guard's marker is gone" || bad "pending stays"
 run wl-status; expect_out "last start of btstack: use=yes start=1" "WL status: the last start"; expect_out "wlcpd: running (pid file $WDP" "  ... wlcpd running"
-# rule 1: a second hooked start in one boot is the factory one, bt-off, the guard is asked to stop and ends its wlcpd
-o=$(bt_run); [ "$o" = "args=btstack 1 preload= hook= wd=listening" ] || [ "$o" = "$FACT" ] && grep -q "second hooked start in this boot (the first was start 1)" "$LG/bt-wrapper.log" && [ -e "$RD/bt-off" ] \
-    && ok "crash guard: a second start in the same boot runs the factory btstack, bt-off written" || bad "second start: $o $(tail -2 "$LG/bt-wrapper.log")"
+# rule 1: after HOOK_MAX (3) hooked starts in one boot the next is the factory one, bt-off, the guard is asked to stop and ends its wlcpd
+echo 3 > "$RD/bt-count"
+o=$(bt_run); [ "$o" = "args=btstack 1 preload= hook= wd=listening" ] || [ "$o" = "$FACT" ] && grep -q "hooked start limit of this boot reached (3 of 3)" "$LG/bt-wrapper.log" && [ -e "$RD/bt-off" ] \
+    && ok "crash guard: the fourth start in the same boot runs the factory btstack, bt-off written" || bad "fourth start: $o $(tail -2 "$LG/bt-wrapper.log")"
 i=0; while { alive "$GP" || alive "$WDP"; } && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
 grep -q "the running wlcp-guard was asked to stop" "$LG/bt-wrapper.log" && ! alive "$GP" && ! alive "$WDP" && ok "  ... the guard got its stop file and ended with its wlcpd" || bad "guard after the factory start"
 run wl-status; expect_out "crash guard: bt-off, the factory btstack runs for the rest of this boot" "WL status names bt-off"
@@ -1068,6 +1051,20 @@ o=$(bt_run); case "$o" in "args=btstack 1 preload= hook= wd="*) o=$FACT ;; esac;
 reap
 # the next boot tries the library again
 new_start; o=$(BT_FAKE_WAIT=1 bt_run); case "$o" in "args=btstack 1 preload=$LIBU hook=bridge"*) ok "the next boot: hooked again" ;; *) bad "next boot: $o" ;; esac
+reap
+# rule 1: a start after one or two hooked starts that lived past 90 s (no bt-pending) is hooked again, counted on
+new_start; mkdir -p "$RD"; echo 2 > "$RD/bt-count"; o=$(BT_FAKE_WAIT=1 bt_run)
+case "$o" in "args=btstack 1 preload=$LIBU hook=bridge"*) [ "$(cat "$RD/bt-count")" = 3 ] && [ ! -e "$RD/bt-off" ] && grep -q "use=yes start=3 " "$LG/bt-wrapper.log" \
+    && ok "crash guard: the third hooked start of a boot (the earlier two lived past 90 s) is hooked, bt-count 3" || bad "third start: count $(cat "$RD/bt-count")" ;; *) bad "third start: $o" ;; esac
+# a hooked start that finds the guard of an earlier hooked start alive: that guard is kept (no second one, wlcpd.started stays)
+# and gets a reset request from=bt
+reap; new_start; mkdir -p "$RD"; sleep 30 & KP=$!; disown $KP 2>/dev/null; echo $KP > "$RD/wlcp-guard.pid"; echo 4242 > "$RD/wlcpd.started"
+echo 1 > "$RD/bt-count"; rm -f "$W/guard.env"; o=$(BT_FAKE_WAIT=1 bt_run)
+case "$o" in "args=btstack 1 preload=$LIBU hook=bridge"*) w=ok ;; *) w="$o" ;; esac
+[ "$w" = ok ] && [ ! -e "$W/guard.env" ] && [ "$(cat "$RD/wlcpd.started")" = 4242 ] && grep -q "^from=bt$" "$RD/reset.request" && grep -q "^seq=9001$" "$RD/reset.request" \
+    && grep -q "hooked start 2: wlcp-guard pid $KP of an earlier start still runs: kept, asked to start its daemons again" "$LG/bt-wrapper.log" && [ "$(cat "$RD/bt-count")" = 2 ] \
+    && ok "crash guard: a hooked restart keeps the live guard (no second guard, wlcpd.started kept), reset.request from=bt, bt-count 2" || bad "live guard restart: $w $(tail -1 "$LG/bt-wrapper.log")"
+kill $KP 2>/dev/null; echo 3 > "$RD/bt-count"
 # logs-clear in the middle of a boot does not reopen the guard (bt-count, bt-pending, bt-off are state)
 run logs-clear; rc_is 0; o=$(bt_run); [ "$o" = "args=btstack 1 preload= hook= wd=listening" ] || [ "$o" = "$FACT" ] && ok "logs-clear keeps the crash guard's state: a later start of the boot is still factory" || bad "after logs-clear: $o"
 reap
@@ -1839,36 +1836,84 @@ fx=$(fx_run)
 [ "$(echo "$fx" | tail -1)" = "fixtures 27 fails 0" ] && ok "settings parser (guard, $SH): all 27 shared fixtures give the expected S_BAD, seq, wireless, auto_connect, hotspot_start, phones" || bad "settings parser: $fx"
 fx=$(fx_run awkfail)
 [ "$(echo "$fx" | tail -1)" = "fixtures 27 fails 0" ] && ok "settings parser: awk failing at the start -> the fallback control set still catches TAB and CR (all 27 fixtures)" || bad "settings parser, no awk: $fx"
-# ---- V5-3 client Wi-Fi scan pause: g_cpause and helpers cut out of the guard, run under this shell with a fake wpa_cli
+# ---- client Wi-Fi off while WL runs (2026-12-17): g_cpause and helpers cut out of the guard, run under this shell with a fake
+# wpa_cli (disconnect -> DISCONNECTED, reconnect -> SCANNING; NONE = no wpa_state; a file fail = disconnect answers FAIL; a file
+# hang = status sleeps 30 s). CP_INT=1, CP_AGAIN=4, CP_MAX=2 rounds here; wpa_cli runs in the background and is collected the next
+# round (each step waits up to 1 s for it to end). Steps: rx / mac / off (mode), cpoff / cpon (CLIENT_PAUSE_DISABLED), fail, hang,
+# - (nothing), else the client's state.
 { echo 'glog() { echo "LOG $*"; }'
-  echo 'W=$1; P=$W/p; R=$W/r; SESS=$R/session; WPA_CLI=$W/wpa_cli; WPA_CTL=/x; CP_OFF=$P/CLIENT_PAUSE_DISABLED; CPM=$R/client-paused; T=0'
-  sed -n '/^CP_ST=idle$/,/^g_finish() {$/p' "$R/unit/wlcp-guard.sh" | sed '$d'
-  echo 'n=0; while read cmd; do case $cmd in up) echo "state=up" > $SESS ;; down) rm -f $SESS ;; off) : > $CP_OFF ;; on) rm -f $CP_OFF ;; *) echo "$cmd" > $W/wstate ;; esac; g_cpause; echo "ST $CP_ST"; done'
+  echo 'W=$1; P=$W/p; R=$W/r; WPA_CLI=$W/wpa_cli; WPA_CTL=/x; CP_OFF=$P/CLIENT_PAUSE_DISABLED; CPM=$R/client-paused; T=0; M=rx; TICK=0.1'
+  sed -n '/^CP_INT=5$/,/^# g_finish REASON/p' "$R/unit/wlcp-guard.sh" | sed '$d'
+  echo 'CP_INT=1; CP_AGAIN=4; CP_MAX=2; CP_LAST=-4'
+  echo 'while read cmd; do case $cmd in rx|off|mac) M=$cmd ;; cpoff) : > $CP_OFF ;; cpon) rm -f $CP_OFF ;; fail|hang) : > $W/$cmd ;; -) : ;; *) echo "$cmd" > $W/wstate ;; esac'
+  echo '  g_cpause; i=0; while test -n "$CP_PID" && kill -0 $CP_PID 2>/dev/null && test $i -lt 10; do sleep 0.1; i=$((i + 1)); done'
+  echo '  echo "ST $CP_ST"; T=$((T + 1)); done'
 } > "$W/cpause-harness.sh"
-cp_case() {   # NAME STEPS... -> output in $W/cp/out; calls of the fake wpa_cli in $W/cp/calls
+cp_case() {   # NAME FIRST-STATE STEPS... -> output in $W/cp/out; calls of the fake wpa_cli in $W/cp/calls; a marker: $W/cp-marker
     local d="$W/cp"; rm -rf "$d"; mkdir -p "$d/p" "$d/r"
-    { echo '#!/bin/sh'; echo 'echo "$*" | sed "s/^.* mlan0 //" >> '"$d"'/calls'
-      echo 'case "$*" in *status) echo "bssid=x"; echo "wpa_state=$(cat '"$d"'/wstate)" ;; *disconnect|*reconnect) echo OK ;; esac'; } > "$d/wpa_cli"
-    chmod +x "$d/wpa_cli"; echo SCANNING > "$d/wstate"
-    shift; for st in "$@"; do echo "$st"; done | $SH "$W/cpause-harness.sh" "$d" > "$d/out" 2>&1
+    [ -e "$W/cp-marker" ] && mv "$W/cp-marker" "$d/r/client-paused"
+    { echo '#!/bin/sh'; echo 'd='"$d"; echo 'echo "$*" | sed "s/^.* mlan0 //" >> $d/calls'
+      # like the unit's wpa_cli (car 2026-12-17): a time stamp in front of every line; CP_PLAIN=1: without
+      echo 'p="00:07:50.411: "; [ -e $d/plain ] && p='
+      echo 'case "$*" in'
+      echo '  *status) [ -e $d/hang ] && sleep 30; [ "$(cat $d/wstate)" = NONE ] || { echo "${p}bssid=x"; echo "${p}wpa_state=$(cat $d/wstate)"; echo "${p}ip_address=y"; } ;;'
+      echo '  *disconnect) if [ -e $d/fail ]; then echo "${p}FAIL"; else echo DISCONNECTED > $d/wstate; echo "${p}OK"; fi ;;'
+      echo '  *reconnect) echo SCANNING > $d/wstate; echo "${p}OK" ;;'
+      echo 'esac'; } > "$d/wpa_cli"
+    chmod +x "$d/wpa_cli"; echo "$2" > "$d/wstate"; [ "${CP_PLAIN:-}" = 1 ] && : > "$d/plain"
+    shift 2; for st in "$@"; do echo "$st"; done | $SH "$W/cpause-harness.sh" "$d" > "$d/out" 2>&1
 }
-cp_case scan up up DISCONNECTED down down down
-[ "$(grep -c '^ST paused' "$W/cp/out")" = 5 ] && grep -q "scan paused (wpa_cli disconnect)" "$W/cp/out" && grep -q "scan resumed (wpa_cli reconnect: OK)" "$W/cp/out" \
-  && [ "$(tr '\n' ' ' < "$W/cp/calls")" = "status disconnect status reconnect " ] && [ ! -e "$W/cp/r/client-paused" ] \
-  && ok "client Wi-Fi pause: searching in a session -> disconnect once; 3 rounds after the session -> reconnect (still DISCONNECTED), marker gone" \
-  || bad "client Wi-Fi pause: $(cat "$W/cp/out" "$W/cp/calls")"
-cp_case conn COMPLETED up up down down down
-! grep -q disconnect "$W/cp/calls" && ! grep -q reconnect "$W/cp/calls" && grep -q "is connected: not paused" "$W/cp/out" \
-  && ok "client Wi-Fi pause: a connected client (COMPLETED) is never touched" || bad "connected client: $(cat "$W/cp/out" "$W/cp/calls")"
-cp_case idle DISCONNECTED up up up up down down down
-! grep -q disconnect "$W/cp/calls" && [ "$(grep -c status "$W/cp/calls")" = 3 ] && grep -q "not searching (or not readable): not paused" "$W/cp/out" \
-  && ok "client Wi-Fi pause: a client that is not searching: 3 looks, then left alone for the session" || bad "not searching: $(cat "$W/cp/out" "$W/cp/calls")"
-cp_case changed up COMPLETED down down down
-! grep -q reconnect "$W/cp/calls" && grep -q "not DISCONNECTED any more (changed meanwhile): left as it is" "$W/cp/out" \
-  && ok "client Wi-Fi pause: changed meanwhile (connected by the user) -> no reconnect" || bad "changed: $(cat "$W/cp/out" "$W/cp/calls")"
-cp_case killsw up DISCONNECTED off
-grep -q "CLIENT_PAUSE_DISABLED: scan resumed" "$W/cp/out" && [ "$(tail -1 "$W/cp/out")" = "ST idle" ] \
-  && ok "client Wi-Fi pause: CLIENT_PAUSE_DISABLED resumes a paused client at once" || bad "kill switch: $(cat "$W/cp/out" "$W/cp/calls")"
+calls() { tr '\n' ' ' < "$W/cp/calls"; }
+cp_case scan SCANNING - - - - - - - off -
+[ "$(calls)" = "status disconnect status status status reconnect " ] && grep -q "wpa_state=SCANNING: switched off while WL runs (wpa_cli disconnect)" "$W/cp/out" \
+  && [ "$(grep -c "client Wi-Fi: off (wpa_state=DISCONNECTED)" "$W/cp/out")" = 1 ] && grep -q "the receiver is off: on again (wpa_cli reconnect: OK; it was SCANNING)" "$W/cp/out" \
+  && [ ! -e "$W/cp/r/client-paused" ] && [ ! -e "$W/cp/r/client-wpa.out" ] && [ "$(tail -1 "$W/cp/out")" = "ST idle" ] \
+  && ok "client Wi-Fi off: a searching client switched off (state named), checked every round (one line), on again when the receiver goes off, marker gone" \
+  || bad "client Wi-Fi off: $(cat "$W/cp/out"; calls)"
+CP_PLAIN=1 cp_case scan SCANNING - - - - - - - off -
+[ "$(calls)" = "status disconnect status status status reconnect " ] && grep -q "wpa_state=SCANNING: switched off while WL runs (wpa_cli disconnect)" "$W/cp/out" \
+  && [ "$(grep -c "client Wi-Fi: off (wpa_state=DISCONNECTED)" "$W/cp/out")" = 1 ] && grep -q "the receiver is off: on again (wpa_cli reconnect: OK; it was SCANNING)" "$W/cp/out" \
+  && [ ! -e "$W/cp/r/client-paused" ] && [ ! -e "$W/cp/r/client-wpa.out" ] && [ "$(tail -1 "$W/cp/out")" = "ST idle" ] \
+  && ok "client Wi-Fi off (wpa_cli without time stamps): a searching client switched off (state named), checked every round (one line), on again when the receiver goes off, marker gone" \
+  || bad "client Wi-Fi off: $(cat "$W/cp/out"; calls)"
+cp_case mac SCANNING mac - - -
+grep -q "switched off while WL runs" "$W/cp/out" && ok "client Wi-Fi off: also in the Mac test mode (the hotspot is in use)" || bad "mac: $(cat "$W/cp/out"; calls)"
+cp_case conn COMPLETED - - - cpoff
+[ "$(calls)" = "status disconnect status reconnect " ] && grep -q "wpa_state=COMPLETED: switched off" "$W/cp/out" && grep -q "CLIENT_PAUSE_DISABLED: on again (wpa_cli reconnect: OK; it was COMPLETED)" "$W/cp/out" \
+  && ok "client Wi-Fi off: a connected client (COMPLETED) is switched off too; CLIENT_PAUSE_DISABLED gives it back at once" || bad "connected: $(cat "$W/cp/out"; calls)"
+cp_case menuoff DISCONNECTED - - - off
+[ "$(calls)" = "status disconnect " ] && grep -q "wpa_state=DISCONNECTED: switched off" "$W/cp/out" && grep -q "the receiver is off: left off until the next restart of the unit (WL never saw it active: DISCONNECTED before" "$W/cp/out" \
+  && ok "client Wi-Fi off: a client never seen active (menu off, nothing to search) is sent disconnect too, never switched on afterwards (said so)" || bad "menu off: $(cat "$W/cp/out"; calls)"
+cp_case seen DISCONNECTED - - - SCANNING - - - - off
+[ "$(calls)" = "status disconnect status status disconnect status reconnect " ] && grep -q "switched on by the car (wpa_state=SCANNING): it will be switched on again when WL stops" "$W/cp/out" \
+  && grep -q "on again (wpa_cli reconnect: OK; it was SCANNING)" "$W/cp/out" \
+  && ok "client Wi-Fi off: first read DISCONNECTED, later switched on by the car -> remembered as active (marker), switched off again, on again at the end (review #1a)" || bad "seen: $(cat "$W/cp/out"; calls)"
+cp_case woken SCANNING - - - SCANNING - - - -
+[ "$(grep -c "^disconnect" "$W/cp/calls")" = 2 ] && [ "$(grep -c "switched off again at most once per 4 s" "$W/cp/out")" = 1 ] \
+  && grep -q "on again (wpa_state=SCANNING): switched off again (wpa_cli disconnect)" "$W/cp/out" \
+  && ok "client Wi-Fi off: woken again (profile change, wpa_supplicant restart) -> switched off again, at most once per CP_AGAIN (one line while waiting)" || bad "woken: $(cat "$W/cp/out"; calls)"
+cp_case none NONE - - - - SCANNING - -
+[ "$(grep -c "wpa_cli gave no wpa_state" "$W/cp/out")" = 1 ] && [ "$(calls)" = "status status status disconnect " ] \
+  && ok "client Wi-Fi off: no wpa_state yet (wpa_supplicant starts later): asked again, one line; switched off once it answers" || bad "none: $(cat "$W/cp/out"; calls)"
+cp_case changed SCANNING - - - COMPLETED - off
+! grep -q reconnect "$W/cp/calls" && grep -q "wpa_state=COMPLETED, not DISCONNECTED (changed meanwhile): left as it is" "$W/cp/out" \
+  && ok "client Wi-Fi off: changed meanwhile (connected by the user) -> no reconnect at the end" || bad "changed: $(cat "$W/cp/out"; calls)"
+cp_case failed SCANNING fail - - - - - - - -
+[ "$(grep -c "^disconnect" "$W/cp/calls")" = 2 ] && [ "$(grep -c "did not answer OK" "$W/cp/out")" = 1 ] && grep -q "wpa_cli disconnect did not answer OK (wpa_state=SCANNING, answer FAIL): tried again in 4 s" "$W/cp/out" && [ "$(tail -1 "$W/cp/out")" = "ST idle" ] \
+  && ok "client Wi-Fi off: a disconnect without OK is logged once and tried again after CP_AGAIN, not marked off" || bad "fail: $(cat "$W/cp/out"; calls)"
+cp_case killsw SCANNING cpoff - - cpon - -
+[ "$(calls)" = "status disconnect " ] && [ "$(grep -c "^ST idle" "$W/cp/out")" = 5 ] \
+  && ok "client Wi-Fi off: with CLIENT_PAUSE_DISABLED the client is not even read; without it again: switched off" || bad "kill switch first: $(cat "$W/cp/out"; calls)"
+t0=$(date +%s); cp_case hang SCANNING hang - - - -; t1=$(date +%s)
+[ "$(grep -c "wpa_cli status gave no answer within 2 s (wpa_supplicant hangs?): ended (SIGKILL), tried again in 4 s" "$W/cp/out")" = 1 ] && [ $((t1 - t0)) -lt 10 ] \
+  && ! grep -q "^disconnect" "$W/cp/calls" && [ "$(grep -c "^ST" "$W/cp/out")" = 5 ] \
+  && ok "client Wi-Fi off: a hanging wpa_cli never blocks the guard: SIGKILL after CP_MAX rounds, one line, tried again after CP_AGAIN (review #2)" || bad "hang: $(cat "$W/cp/out"; calls) $((t1 - t0)) s"
+printf 'v=1\nt=9\nfirst=SCANNING\n' > "$W/cp-marker"; cp_case restart DISCONNECTED - - off
+[ "$(calls)" = "status status reconnect " ] && grep -q "client Wi-Fi: off (wpa_state=DISCONNECTED)" "$W/cp/out" && grep -q "on again (wpa_cli reconnect: OK; it was SCANNING)" "$W/cp/out" \
+  && ok "client Wi-Fi off: a restarted guard takes the marker over (paused, first=SCANNING) and gives the client back at the end" || bad "restart: $(cat "$W/cp/out"; calls)"
+printf 'v=1\nt=9\n' > "$W/cp-marker"; cp_case oldmark DISCONNECTED - - off
+! grep -q reconnect "$W/cp/calls" && grep -q "left off until the next restart of the unit (WL never saw it active: unknown before" "$W/cp/out" \
+  && ok "client Wi-Fi off: a marker of the earlier V5-3 guard (no first=): left off, said so" || bad "old marker: $(cat "$W/cp/out"; calls)"
 # ---- the settings app (hmi/APP-DESIGN.md 3.3): G1 wireless=off, G2 the guard's status file, G3 hotspot_start, G4 BT_CLIENT_ON,
 # the peers backup with an empty peers file; DEFAULT OFF first: without /mnt/persist/wlcp/settings nothing of it acts
 setf() { echo "$1" > "$P/settings.new" && mv -f "$P/settings.new" "$P/settings"; }
@@ -2247,26 +2292,15 @@ WDP2=$(pidof_d wlcpd)
     && ok "Mac test: airplayd and wlcp-bonjour stopped, wlcpd started again with -o wlcpd-mac.conf, receiver-ready (mode=mac) without airplayd" || bad "mac mode: $(tail -4 "$GLOG")"
 kill -9 "$WDP2"; wait_grep "$GLOG" "wlcpd pid $WDP2 ended" 5; sleep 1.5; grep -q "^pid=$(pidof_d wlcpd) .*overlay=" "$WDREC/env" && [ -z "$(pidof_d airplayd)" ] && ok "  ... a restarted wlcpd keeps the overlay, the receiver stays off" || bad "mac restart"
 g_reap
-# ---- the metadata switch: /mnt/persist/wlcp/METADATA_TRIAL -> every start of wlcpd gets -m (also a restart); without it never
-g_unit; touch "$P/METADATA_TRIAL"; mkguard; g_run; wait_file "$RD/wlcpd.pid" 10; wait_grep "$GLOG" "wlcp-bonjour started" 10; WDP=$(pidof_d wlcpd)
-grep -q "^pid=$WDP args=-c $RD/run/wlcpd.conf -m\$" "$WDREC/args" && grep -q "wlcpd started: pid $WDP (with -m)" "$GLOG" \
-    && ok "metadata switch on: wlcpd started with -m (logged)" || bad "metadata -m: $(cat "$WDREC/args")"
-kill -9 "$WDP"; wait_grep "$GLOG" "wlcpd pid $WDP ended" 5; sleep 1.5; WDP3=$(pidof_d wlcpd)
-[ -n "$WDP3" ] && [ "$WDP3" != "$WDP" ] && grep -q "^pid=$WDP3 args=-c $RD/run/wlcpd.conf -m\$" "$WDREC/args" && ok "  ... a restarted wlcpd gets -m again" || bad "metadata restart: $(cat "$WDREC/args")"
-g_reap
-g_unit; mkguard; g_run; wait_file "$RD/wlcpd.pid" 10; wait_grep "$GLOG" "wlcp-bonjour started" 10
-! grep -q -- "-m" "$WDREC/args" && ok "  ... without METADATA_TRIAL: no -m" || bad "-m without the switch: $(cat "$WDREC/args")"
-! grep -q -- " -o " "$WDREC/args-airplayd" && ok "  ... no media switch: airplayd without overlays" || bad "overlay without a switch: $(cat "$WDREC/args-airplayd")"
-g_reap
-# ---- the media switches: VIDEO_ON / AUDIO_ON / MIC_ON -> airplayd gets -o bt/airplayd-<name>.conf for each one that is ON and installed
-g_unit; touch "$P/VIDEO_ON" "$P/MIC_ON" "$P/AUDIO_ON"
-for m in video mic; do echo "# test" > "$U/wlcp/bt/airplayd-$m.conf"; done
-mkguard; g_run; wait_file "$RD/airplayd.pid" 10; APP=$(pidof_d airplayd)
-grep -q "^pid=$APP args=-c $RD/run/airplayd.conf -o $U/wlcp/bt/airplayd-video.conf -o $U/wlcp/bt/airplayd-mic.conf\$" "$WDREC/args-airplayd" \
-    && grep -q "airplayd started: pid $APP (with -o $U/wlcp/bt/airplayd-video.conf -o $U/wlcp/bt/airplayd-mic.conf)" "$GLOG" \
-    && grep -q "media switch audio is ON but $U/wlcp/bt/airplayd-audio.conf is not installed: left out" "$GLOG" \
-    && ok "media switches: airplayd started with the video and mic overlays; audio ON without its file is left out (logged)" || bad "media overlays: $(cat "$WDREC/args-airplayd")"
-! grep -q -- "-o" "$WDREC/args-wlcp-bonjour" && ! grep -q -- " -o " "$WDREC/args" && ok "  ... only airplayd gets them" || bad "overlays leaked: $(cat "$WDREC/args-wlcp-bonjour" "$WDREC/args")"
+# ---- removed switches (2026-12-16): files of the old metadata and media switches left on the unit change nothing: wlcpd without -m,
+# airplayd without overlays (picture, sound and mic come from its config)
+g_unit; touch "$P/METADATA_TRIAL" "$P/VIDEO_ON" "$P/AUDIO_ON" "$P/MIC_ON" "$P/DISPLAY_ON"
+for m in video audio mic display; do echo "# test" > "$U/wlcp/bt/airplayd-$m.conf"; done
+mkguard; g_run; wait_file "$RD/wlcpd.pid" 10; wait_file "$RD/airplayd.pid" 10; wait_grep "$GLOG" "wlcp-bonjour started" 10
+WDP=$(pidof_d wlcpd); APP=$(pidof_d airplayd)
+grep -q "^pid=$WDP args=-c $RD/run/wlcpd.conf\$" "$WDREC/args" && grep -q "^pid=$APP args=-c $RD/run/airplayd.conf\$" "$WDREC/args-airplayd" \
+    && ! grep -q -- " -o \| -m" "$WDREC/args" "$WDREC/args-airplayd" "$WDREC/args-wlcp-bonjour" && ! grep -q "media switch" "$GLOG" \
+    && ok "old switch files left on the unit: wlcpd without -m, airplayd and wlcp-bonjour without overlays" || bad "old switches still read: $(cat "$WDREC/args" "$WDREC/args-airplayd")"
 g_reap
 
 # ------------------------------------------------------------------------------------------ fw

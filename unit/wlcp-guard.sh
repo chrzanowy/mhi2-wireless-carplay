@@ -45,9 +45,8 @@
 #             wlcpd; one test, no fork per round).
 #             /ramdisk/wlcp/wlcp-guard.err (v=1, code=E_LATCHED|E_STUCK, detail=<daemon>) while airplayd or wlcp-bonjour is
 #             latched or stuck, for wlcpd's status file; removed when that is over
-#   metadata  /mnt/persist/wlcp/METADATA_TRIAL (button "WL switch metadata", default absent = off): every start of wlcpd gets -m (the
-#             subscription requests for now playing, route guidance, calls; the answers logged as structure only, never values)
-#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi; written .new + rename): stop the three daemons
+#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi (.new + rename) or bt (the btstack wrapper at a
+#             hooked restart that finds this guard alive)): stop the three daemons
 #             (SIGTERM, wait, SIGKILL), clear every latch and backoff, delete the HMI session file (airplayd is not running then),
 #             start them again; the answer is /ramdisk/wlcp/reset.result (v=1, seq, result=ok, started=...). Bluetooth and btstack
 #             are never touched: the bridge library reconnects to wlcpd at the next RFCOMM open of the phone.
@@ -138,7 +137,6 @@ RESULTF=$R/reset.result
 HINT=$R/hmi-hint
 SESS=$R/hmi/session
 RX_OFF=$P/RECEIVER_DISABLED
-META_ON=$P/METADATA_TRIAL
 GATE=$R/receiver-ready
 MACF=$R/mac-test
 MAC_CONF=$BT/wlcpd-mac.conf
@@ -612,19 +610,11 @@ g_start() {
     eval "${1}_HBV= ${1}_HBT=$T ${1}_HBOK=no"
     test "$1" = ap && ap_GS=
     eval "_s_x=\$${1}_XARGS"
-    if test "$1" = wd && test -e $META_ON; then _s_x="${_s_x:+$_s_x }-m"; fi
     if test "$1" = ap; then
         g_pair_restore
         test -n "$SB_DONE" || { g_sbmax; SB_DONE=1; }
-        # media switches (file exists = ON): one overlay per switch, read at every start of airplayd
-        for _s_m in video:VIDEO_ON audio:AUDIO_ON mic:MIC_ON display:DISPLAY_ON; do
-            if test -e $P/${_s_m#*:}; then
-                if test -r $BT/airplayd-${_s_m%%:*}.conf; then _s_x="${_s_x:+$_s_x }-o $BT/airplayd-${_s_m%%:*}.conf"
-                else glog "media switch ${_s_m%%:*} is ON but $BT/airplayd-${_s_m%%:*}.conf is not installed: left out"; fi
-            fi
-        done
     fi
-    # IPL_CONFIG_DIR as the factory launcher sets it: the display tool dmdt (display switch) ran with it in the car probe
+    # IPL_CONFIG_DIR as the factory launcher sets it (the display tool dmdt ran with it in the car probe; airplayd's video_dmdt, off)
     ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; IPL_CONFIG_DIR=${IPL_CONFIG_DIR:-/etc/eso/production}; export IPL_CONFIG_DIR; exec "$_s_b" -c "$_s_c" $_s_x ) </dev/null >/dev/null 2>&1 &
     _s_p=$!
     eval "${1}_PID=$_s_p ${1}_T0=$T ${1}_MISS=no ${1}_ST=\$((${1}_ST + 1))"
@@ -1149,80 +1139,167 @@ g_fw_end() {
     wait $FW_PID 2>/dev/null
 }
 
-# g_finish REASON: stop everything and end
-# V5-3 (visit 4: the radio's Wi-Fi client scanned a saved network every ~16 s, off the hotspot channel: 1-1.5 s video gaps and
-# lost audio). While a wireless session is up (hmi/session state=up) and the client is searching (wpa_state SCANNING or
-# ASSOCIATING in the first 3 rounds of the session), "wpa_cli disconnect": what the factory connection manager sends for WLAN
-# CLIENT OFF; wpa_supplicant 0.6.4 then does not scan by itself and nothing is written to any file (a restart of the unit is the
-# old state). 3 rounds after the session, "wpa_cli reconnect", only when the client is still DISCONNECTED (anything else changed
-# it meanwhile: left alone). A connected client (COMPLETED) or one that is not searching is never touched. The RAM marker
-# client-paused says it is paused (a restarted guard picks it up). Off with CLIENT_PAUSE_DISABLED (a paused client is resumed).
+# Client Wi-Fi off while WL runs (user decision 2026-12-17; replaces the V5-3 pause of a searching client during a session, which in
+# the car never acted: it looked only 3 s into a session, and the client searches every ~16 s with DISCONNECTED in between). The
+# radio's Wi-Fi client (wpa_supplicant 0.6.4 on mlan0) shares the chip with the hotspot; its scans go off the hotspot channel (visit
+# 4: 1-1.5 s video gaps, lost audio; a tester 2026-12-16: switching the client off in the car's menu helped a lot).
+# While the receiver may run (mode rx or mac) and CLIENT_PAUSE_DISABLED is absent: every CP_INT s the guard reads "wpa_cli status";
+# the first time, whatever the state (also a connected client, COMPLETED), and later whenever the state is not DISCONNECTED (the
+# connection manager reconnects after a profile change, wpa_supplicant restarted), it sends "wpa_cli disconnect": the command the
+# factory connection manager sends for WLAN CLIENT OFF; wpa_supplicant then does not scan or associate by itself. Again at most once
+# per CP_AGAIN s. Nothing is written to any file of the unit (RAM state of wpa_supplicant only: a restart of the unit is the old
+# state); the car's menu still shows the client as it was.
+# Restore ("wpa_cli reconnect") when the receiver may not run any more, on CLIENT_PAUSE_DISABLED, when the guard stops (after its
+# daemons) and from the orphan watch; only when the client is known to have been active (CP_FIRST: the state before our first
+# disconnect, or a later active state when the connection manager switched it on again; review #1) and is still DISCONNECTED. A
+# client that only ever read DISCONNECTED / INACTIVE (off in the menu, nothing to search, or between two searches) stays off until
+# the next restart of the unit. wpa_supplicant 0.6.4 cannot tell a client switched off in the menu during our pause from our pause.
+# wpa_cli never blocks the guard (review #2): in the loop it runs in the background into CPF and is collected the next round (SIGKILL
+# after CP_MAX s); a restore waits at most CP_MAX s. Its answer is read from CPF, no temp file of the shell (review #3).
+# The RAM marker client-paused (v=1, t=, first=<state>) carries this over a guard restart and to the orphan watch.
+CP_INT=5
+CP_AGAIN=60
+CP_MAX=3
+CPF=$R/client-wpa.out
 CP_ST=idle
-CP_N=0
-CP_GONE=0
-test -e $CPM && CP_ST=paused
-cp_wpa() { "$WPA_CLI" -p $WPA_CTL -i mlan0 "$@" 2>/dev/null; }
-cp_up() {
-    test -r $SESS || return 1
-    _u_r=1
-    while read _u_l; do test "$_u_l" = "state=up" && _u_r=0; done < $SESS
-    return $_u_r
+CP_NEXT=0
+CP_LAST=-$CP_AGAIN
+CP_FIRST=
+CP_SAY=
+CP_PID=
+CP_CMD=
+CP_T=0
+CP_W=
+cp_marker_read() { CP_FIRST=; while read _c_l; do case $_c_l in first=*) CP_FIRST=${_c_l#first=} ;; esac; done < $CPM; }
+if test -r $CPM; then CP_ST=paused; cp_marker_read; fi
+cp_mark() {
+    { echo "v=1"; echo "t=$T"; echo "first=$CP_FIRST"; } > $CPM 2>/dev/null \
+        || glog "client Wi-Fi: the marker $CPM could not be written (a restarted guard would not know that WL switched the client off)"
 }
+cp_active() { case "$1" in DISCONNECTED|INACTIVE|"") return 1 ;; esac; return 0; }
+cp_spawn() {   # CMD: wpa_cli CMD in the background into CPF
+    rm -f $CPF 2>/dev/null
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec "$WPA_CLI" -p $WPA_CTL -i mlan0 $1 ) </dev/null >$CPF 2>/dev/null &
+    CP_PID=$!
+    CP_CMD=$1
+    CP_T=$T
+}
+cp_read() {    # CPF -> CP_S (wpa_state, empty when none), CP_O (the line OK or FAIL..., empty when none)
+    CP_S=
+    CP_O=
+    if test -r $CPF; then
+        # the unit's wpa_cli puts a time stamp in front of every line ("00:07:50.411: wpa_state=INACTIVE", car 2026-12-17)
+        while read _c_l; do
+            case $_c_l in *": "*) case ${_c_l%%": "*} in *[!0-9:.]*) ;; *) _c_l=${_c_l#*": "} ;; esac ;; esac
+            case $_c_l in wpa_state=*) CP_S=${_c_l#wpa_state=} ;; OK|FAIL*) CP_O=$_c_l ;; esac
+        done < $CPF
+    fi
+    rm -f $CPF 2>/dev/null
+}
+cp_cancel() { test -n "$CP_PID" && kill -9 $CP_PID 2>/dev/null; CP_PID=; rm -f $CPF 2>/dev/null; }
+cp_sync() {    # CMD: wpa_cli CMD, waited for at most CP_MAX s; false when it gave no answer (then SIGKILL)
+    cp_cancel
+    cp_spawn $1
+    _c_i=0
+    while kill -0 $CP_PID 2>/dev/null && test $_c_i -lt $CP_MAX; do sleep $TICK; _c_i=$((_c_i + 1)); done
+    if kill -0 $CP_PID 2>/dev/null; then cp_cancel; CP_S=; CP_O=; return 1; fi
+    wait $CP_PID 2>/dev/null
+    CP_PID=
+    cp_read
+    return 0
+}
+cp_say() { test "$1" = "$CP_SAY" && return 0; CP_SAY=$1; glog "client Wi-Fi: $2"; }
 cp_restore() {
-    _c_s=`cp_wpa status`
-    case "$_c_s" in
-        *wpa_state=DISCONNECTED*)
-            _c_o=`cp_wpa reconnect`
-            glog "client Wi-Fi: $1: scan resumed (wpa_cli reconnect: $_c_o)" ;;
-        *) glog "client Wi-Fi: $1: the client is not DISCONNECTED any more (changed meanwhile): left as it is" ;;
-    esac
+    if ! cp_active "$CP_FIRST"; then
+        glog "client Wi-Fi: $1: left off until the next restart of the unit (WL never saw it active: ${CP_FIRST:-unknown} before; off in the menu of the car, nothing to search, or between two searches)"
+    elif ! cp_sync status; then
+        glog "client Wi-Fi: $1: wpa_cli gave no answer within $CP_MAX s: left as it is"
+    elif test "$CP_S" = DISCONNECTED; then
+        if cp_sync reconnect; then glog "client Wi-Fi: $1: on again (wpa_cli reconnect: ${CP_O:-no answer}; it was $CP_FIRST)"
+        else glog "client Wi-Fi: $1: wpa_cli reconnect gave no answer within $CP_MAX s"; fi
+    else glog "client Wi-Fi: $1: wpa_state=${CP_S:-none}, not DISCONNECTED (changed meanwhile): left as it is"; fi
     rm -f $CPM 2>/dev/null
     CP_ST=idle
-    CP_N=0
+    CP_FIRST=
+    CP_SAY=
+    CP_NEXT=0
+}
+cp_decide() {  # the answer of status
+    if test -z "$CP_S"; then
+        cp_say none "wpa_cli gave no wpa_state (wpa_supplicant not running yet?): asked again every $CP_INT s"
+        return 0
+    fi
+    if test "$CP_ST" = paused; then
+        if test "$CP_S" = DISCONNECTED; then cp_say off "off (wpa_state=DISCONNECTED)"; return 0; fi
+        if cp_active "$CP_S" && ! cp_active "$CP_FIRST"; then
+            CP_FIRST=$CP_S
+            cp_mark
+            glog "client Wi-Fi: switched on by the car (wpa_state=$CP_S): it will be switched on again when WL stops"
+        fi
+        if test $((T - CP_LAST)) -lt $CP_AGAIN; then
+            cp_say wait "on again (wpa_state=$CP_S) within $CP_AGAIN s of the last switch-off: switched off again at most once per $CP_AGAIN s"
+            return 0
+        fi
+    fi
+    CP_W=$CP_S
+    cp_spawn disconnect
+}
+cp_done() {    # the answer of disconnect
+    case "$CP_O" in
+        OK)
+            if test "$CP_ST" = paused; then glog "client Wi-Fi: on again (wpa_state=$CP_W): switched off again (wpa_cli disconnect)"
+            else CP_FIRST=$CP_W; glog "client Wi-Fi: wpa_state=$CP_W: switched off while WL runs (wpa_cli disconnect)"; fi
+            CP_ST=paused
+            CP_LAST=$T
+            CP_SAY=
+            cp_mark ;;
+        *)
+            cp_say fail "wpa_cli disconnect did not answer OK (wpa_state=$CP_W, answer ${CP_O:-none}): tried again in $CP_AGAIN s"
+            CP_NEXT=$((T + CP_AGAIN)) ;;
+    esac
 }
 g_cpause() {
-    if test -e $CP_OFF || test ! -x "$WPA_CLI"; then
+    if test -e $CP_OFF || test ! -x "$WPA_CLI" || test "$M" = off; then
+        cp_cancel
         if test "$CP_ST" = paused; then
-            if test -x "$WPA_CLI"; then cp_restore "CLIENT_PAUSE_DISABLED"; else rm -f $CPM 2>/dev/null; CP_ST=idle; fi
+            if test ! -x "$WPA_CLI"; then rm -f $CPM 2>/dev/null; CP_ST=idle; CP_FIRST=
+            elif test -e $CP_OFF; then cp_restore "CLIENT_PAUSE_DISABLED"
+            else cp_restore "the receiver is off"; fi
         fi
         return 0
     fi
-    if cp_up; then
-        CP_GONE=0
-        test "$CP_ST" = idle || return 0
-        _c_s=`cp_wpa status`
-        case "$_c_s" in
-            *wpa_state=SCANNING*|*wpa_state=ASSOCIATING*)
-                _c_o=`cp_wpa disconnect`
-                case "$_c_o" in
-                    *OK*)
-                        CP_ST=paused
-                        { echo "v=1"; echo "t=$T"; } > $CPM 2>/dev/null
-                        glog "client Wi-Fi was searching during the wireless session: scan paused (wpa_cli disconnect)" ;;
-                    *)
-                        CP_ST=skip
-                        glog "client Wi-Fi: wpa_cli disconnect did not answer OK: left as it is for this session" ;;
-                esac ;;
-            *wpa_state=COMPLETED*)
-                CP_ST=skip
-                glog "client Wi-Fi is connected: not paused" ;;
-            *)
-                CP_N=$((CP_N + 1))
-                if test $CP_N -ge 3; then CP_ST=skip; glog "client Wi-Fi not searching (or not readable): not paused for this session"; fi ;;
-        esac
+    if test -n "$CP_PID"; then
+        if kill -0 $CP_PID 2>/dev/null; then
+            test $((T - CP_T)) -lt $CP_MAX && return 0
+            cp_cancel
+            cp_say hang "wpa_cli $CP_CMD gave no answer within $CP_MAX s (wpa_supplicant hangs?): ended (SIGKILL), tried again in $CP_AGAIN s"
+            CP_NEXT=$((T + CP_AGAIN))
+            return 0
+        fi
+        wait $CP_PID 2>/dev/null
+        CP_PID=
+        cp_read
+        case $CP_CMD in status) cp_decide ;; disconnect) cp_done ;; esac
         return 0
     fi
-    test "$CP_ST" = idle && return 0
-    CP_GONE=$((CP_GONE + 1))
-    test $CP_GONE -ge 3 || return 0
-    if test "$CP_ST" = paused; then cp_restore "the wireless session ended"; else CP_ST=idle; CP_N=0; fi
+    test $T -ge $CP_NEXT || return 0
+    CP_NEXT=$((T + CP_INT))
+    cp_spawn status
+}
+# cp_orphan: the orphan watch gives the client back by the marker (review #4)
+cp_orphan() {
+    test -r $CPM && test -x "$WPA_CLI" || return 0
+    cp_marker_read
+    cp_restore "the guard is gone (orphan watch)"
 }
 
+# g_finish REASON: stop everything and end
 g_finish() {
     glog "guard stopping: $1"
-    test "$CP_ST" = paused && test -x "$WPA_CLI" && cp_restore "the guard stops"
     test -n "$OW_PID" && kill $OW_PID 2>/dev/null
     g_stop "$1" bj ap wd
+    cp_cancel
+    test "$CP_ST" = paused && test -x "$WPA_CLI" && cp_restore "the guard stops"
     hint_off
     gate_off
     rm -f $STATUSF $STATUSF.new $GERR $GERR.new $APPF $APPF.new $POLICYF 2>/dev/null
@@ -1263,7 +1340,7 @@ g_reset() {
         done < $RESETF
     fi
     case "$_r_seq" in ""|*[!0-9]*) _r_seq=0 ;; esac
-    case "$_r_from" in gem|hmi) ;; *) _r_from=other ;; esac
+    case "$_r_from" in gem|hmi|bt) ;; *) _r_from=other ;; esac
     rm -f $RESETF 2>/dev/null
     if test -e $RESETF; then
         test "$_r_seq" = "$RS_BAD" && return 0
@@ -1313,6 +1390,7 @@ g_orphan() {
     hint_off
     gate_off
     rm -f $STATUSF $STATUSF.new $GERR $GERR.new $APPF $APPF.new $POLICYF 2>/dev/null
+    cp_orphan
     if test -n "$FW_PID"; then
         ( exec $FW_SH $FWS close ) </dev/null >/dev/null 2>&1
         glog "orphan watch: hotspot firewall closed by wlcp-fw.sh close (exit status $?)"

@@ -58,8 +58,8 @@ public final class StandIn implements DSICarplay {
         return active;
     }
 
-    private void cmd(String line) {
-        if (active) rt.hmiCommand(line);
+    private boolean cmd(String line) {
+        return active && rt.hmiCommand(line);
     }
 
     private void note(String line) {
@@ -95,8 +95,7 @@ public final class StandIn implements DSICarplay {
             TouchEvent e = events != null && events.length > 0 ? events[0] : null;
             String c = touchCommand(state, e, touchDown);
             if (c == null) return;
-            touchDown = !c.startsWith("touch up");
-            cmd(c);
+            if (cmd(c)) touchDown = !c.startsWith("touch up");   // review M5: only a queued command changes the finger state
         } catch (Throwable t) {
             fail("postTouchEvent", t);
         }

@@ -2,8 +2,8 @@
 /* Based on LIVI by Lasse Heitgres (https://github.com/f-io/LIVI), GPL-3.0-or-later */
 /* The loopback command port (ctl_port, 127.0.0.1 only): one text command per datagram from the HMI package and from tests,
  * answered with "ok", "err <why>" or a status line. The format is defined in airplayd/IPC.md. Input commands become HID reports
- * (hid.h, the devices of info.c) sent with hidSendReport, or event commands (requestSiri, setNightMode, requestUI, forceKeyFrame,
- * changeModes) on the event channel of the active session. Coordinates are pixels of the main display. */
+ * (hid.h, the devices of info.c) sent with hidSendReport, or event commands (requestSiri, setNightMode, ui/mapAppearanceUpdate,
+ * requestUI, forceKeyFrame, changeModes) on the event channel of the active session. Coordinates are pixels of the main display. */
 #ifndef AP_CTL_H
 #define AP_CTL_H
 #include <stddef.h>

@@ -104,6 +104,9 @@ typedef struct ap_session {
     unsigned feedbacks, setups, teardowns;
     /* from the session SETUP; never logged (name and identifiers of the phone) */
     char phone_name[64], phone_device_id[24], phone_mac[24];
+    /* the day/night the phone last got on this control connection (/info, or the appearance updates of ctl "night"):
+       0 = unknown, 1 = day, 2 = night. Kept across session_close (the phone keeps it for the connection). */
+    int night_sent;
 } ap_session;
 
 void session_init(ap_session *s, const ap_conf *c, const ap_callbacks *cb, uint32_t peer_ip, const uint8_t shared[32]);

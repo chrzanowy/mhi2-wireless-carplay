@@ -231,7 +231,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `button home` / `button back` | knob report with AC Home / AC Back, then 0 |
 | `button siri` | `requestSiri` siriAction 2 (down) then 3 (up) |
 | `siri [down\|up]` | `requestSiri` 2 and 3; or only 2 or only 3 |
-| `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true. `status` ends in `night=0\|1\|?` |
+| `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true (every time). When the value differs from what the phone last got on that control connection (the `/info` value, or the last change; unknown = differs), also `uiAppearanceUpdate` and `mapAppearanceUpdate` `{uuid, appearanceMode 0 light / 1 dark, appearanceSetting 1}` for every display `/info` declares (main; alt when `alt_enable`), with the uuids of `/info`: the displays declare their appearance in `/info`, and `setNightMode` alone changed nothing on the phone (car 2026-12-17). Command names and params from the stock CarPlay SDK on MIB2 (reverse-engineering notes, not yet confirmed by a phone). Log: one INFO line `night N: setNightMode + uiAppearanceUpdate/mapAppearanceUpdate ...` per change, and the phone's reply to each of these three commands by name (`events: phone answered <status> to <type> cseq <n>`, INFO for 200, WARN otherwise). `status` ends in `night=0\|1\|?` |
 | `ui [URL]`, `showui [URL]` | `requestUI` (params.url when given) |
 | `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display |
 | `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
@@ -359,7 +359,7 @@ The event channel's queue and loss (issue #11 tester 2026-12-16: touch and the A
   CSeq the phone sees has no gaps. Sealed bytes are never dropped (the nonces count on); commands are sealed only while fewer
   than `EV_OUT_SOFT` (16 KiB) sealed bytes wait for the socket, so on a slow channel they wait unsealed.
 - A stale command gives way only to a newer one of the same kind and target: `forceKeyFrame` keeps the newest per display and
-  `setNightMode` the newest; a `hidSendReport` drops an older report of the same HID device only while the reports hold more than
+  `setNightMode` the newest, `uiAppearanceUpdate` and `mapAppearanceUpdate` the newest per display (each kind on its own); a `hidSendReport` drops an older report of the same HID device only while the reports hold more than
   `EV_DROP_PEND_MAX` (4 KiB). The newest report of each device and the newest night mode are never dropped; in a backlog over
   4 KiB an older release between two taps can go (two taps then read as a drag). Counted; one warning per connection,
   the count in the channel's end lines. `changeModes`, `requestUI`, `requestSiri` and `iAPSendMessage` are never dropped.

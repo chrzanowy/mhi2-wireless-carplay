@@ -102,7 +102,38 @@ static int cseq_is_iap(const ap_events *e, unsigned long cseq)
 }
 
 /* pend entries: flags (1 byte), body length (4 bytes, little endian), target key (4 bytes), plist body */
-enum { ENT_IAP = 1, ENT_HID = 2, ENT_KF = 4, ENT_NIGHT = 8 };
+enum { ENT_IAP = 1, ENT_HID = 2, ENT_KF = 4, ENT_NIGHT = 8, ENT_UI_APPEAR = 16, ENT_MAP_APPEAR = 32 };
+/* the day/night commands whose replies are logged by name (car test 2026-12-17: does the phone take them?) */
+#define ENT_WATCHED (ENT_NIGHT | ENT_UI_APPEAR | ENT_MAP_APPEAR)
+
+static const char *watched_name(uint8_t fl)
+{
+    if (fl & ENT_UI_APPEAR)
+        return "uiAppearanceUpdate";
+    if (fl & ENT_MAP_APPEAR)
+        return "mapAppearanceUpdate";
+    return "setNightMode";
+}
+
+/* a watched command was sealed with this CSeq: remembered (ring) until its reply */
+static void watch_sealed(ap_events *e, unsigned long cseq, uint8_t fl)
+{
+    ev_watch *w = &e->watch[e->watch_next++ % EV_WATCH_RING];
+    w->cseq = cseq;
+    w->what = watched_name(fl);
+}
+
+/* the name of the watched command with this CSeq (forgotten now); NULL = not a watched one */
+static const char *watch_reply(ap_events *e, unsigned long cseq)
+{
+    unsigned i;
+    for (i = 0; cseq && i < EV_WATCH_RING; i++)
+        if (e->watch[i].cseq == cseq) {
+            e->watch[i].cseq = 0;
+            return e->watch[i].what;
+        }
+    return NULL;
+}
 
 static uint32_t ent_key(const uint8_t *h)
 {
@@ -137,6 +168,8 @@ static void seal_pending(ap_events *e)
             break;
         e->cseq++;
         cseq_mark(e, e->cseq, fl & ENT_IAP);
+        if (fl & ENT_WATCHED)
+            watch_sealed(e, e->cseq, fl);
         e->olen += (size_t)r;
         off += EV_ENT_HEAD + bl;
         e->sent++;
@@ -262,7 +295,7 @@ static void drop_note(ap_events *e)
     }
 }
 
-/* kind: 0 (never dropped), ENT_HID, ENT_KF or ENT_NIGHT with the target key */
+/* kind: 0 (never dropped), ENT_HID, ENT_KF, ENT_NIGHT, ENT_UI_APPEAR or ENT_MAP_APPEAR with the target key */
 static int queue_cmd(ap_events *e, const uint8_t *plist, size_t n, uint8_t kind, uint32_t key)
 {
     size_t el = EV_ENT_HEAD + n;
@@ -275,7 +308,7 @@ static int queue_cmd(ap_events *e, const uint8_t *plist, size_t n, uint8_t kind,
         e->dropped++;
         return -1;
     }
-    if (kind == ENT_KF || kind == ENT_NIGHT)
+    if (kind == ENT_KF || kind == ENT_NIGHT || kind == ENT_UI_APPEAR || kind == ENT_MAP_APPEAR)
         while ((off = stale_of(e, kind, key)) >= 0) {
             remove_at(e, (size_t)off);
             drop_note(e);
@@ -370,6 +403,34 @@ int events_set_night_mode(ap_events *e, int night)
     bpw_put_bool(&w, p, "nightMode", night);
     bpw_put(&w, r, "params", p);
     return send_built(e, &w, r, "setNightMode", ENT_NIGHT, 1);
+}
+
+/* uiAppearanceUpdate / mapAppearanceUpdate {uuid, appearanceMode, appearanceSetting}: the command names and params of the stock
+   CarPlay SDK on MIB2 (its UIAppearanceUpdate / MapAppearanceUpdate wrappers; facts from reverse-engineering notes, no code) */
+static int appearance_update(ap_events *e, int map, const char *uuid, unsigned mode, unsigned setting)
+{
+    const char *type = map ? "mapAppearanceUpdate" : "uiAppearanceUpdate";
+    bp_writer w;
+    uint32_t r, p;
+    bpw_init(&w, g_nodes, 64, g_arena, sizeof g_arena);
+    r = bpw_dict(&w);
+    bpw_put_str(&w, r, "type", type);
+    p = bpw_dict(&w);
+    bpw_put_str(&w, p, "uuid", uuid);
+    bpw_put_uint(&w, p, "appearanceMode", mode);
+    bpw_put_uint(&w, p, "appearanceSetting", setting);
+    bpw_put(&w, r, "params", p);
+    return send_built(e, &w, r, type, map ? ENT_MAP_APPEAR : ENT_UI_APPEAR, key_of(uuid));
+}
+
+int events_ui_appearance_update(ap_events *e, const char *uuid, unsigned mode, unsigned setting)
+{
+    return appearance_update(e, 0, uuid, mode, setting);
+}
+
+int events_map_appearance_update(ap_events *e, const char *uuid, unsigned mode, unsigned setting)
+{
+    return appearance_update(e, 1, uuid, mode, setting);
 }
 
 int events_change_modes(ap_events *e, const ap_mode_req *q, unsigned n)
@@ -536,15 +597,22 @@ static void handle_messages(ap_events *e, uint64_t now)
         }
         if (m.is_response) {
             unsigned long cs = 0;
+            const char *what;
             e->replies++;
             e->last_status = m.status;
             if (rtsp_get_ulong(&m, "CSeq", &cs) == 0)
                 e->last_reply_cseq = cs;
+            what = watch_reply(e, cs);
+            if (what) { /* day/night commands: every reply logged by name (rare: only on a change of the car's day/night) */
+                e->watch_status = m.status;
+                e->watch_what = what;
+                wlcp_log(m.status == 200 ? WL_INFO : WL_WARN, "events: phone answered %d to %s cseq %lu", m.status, what, cs);
+            }
             if (m.status != 200) {
                 e->bad_replies++;
-                if (cs && cseq_is_iap(e, cs))
+                if (!what && cs && cseq_is_iap(e, cs))
                     iap_bad_reply(e, m.status, cs, now);
-                else
+                else if (!what)
                     wlcp_log(WL_WARN, "events: phone answered %d to cseq %lu", m.status, cs);
             }
         } else { /* a request from the phone on the event channel: acknowledge (LIVI does the same) */

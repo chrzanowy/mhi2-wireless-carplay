@@ -13,8 +13,10 @@
 # the identity of btstack itself and stays passive on any other build), and BEFORE that the supervisor bt/wlcp-guard.sh is started
 # (wlcpd, airplayd, wlcp-bonjour; see below), unless the crash guard says no.
 # Crash guard (review F2, F3), three rules, all of them end in the factory btstack for the rest of this boot:
-#   1. ONE hooked start per boot: a hooked start finds bt-count >= 1 (an earlier hooked start of this boot, however long it lived: a
-#      crash after 90 s, a hang that the launcher killed) -> bt-off, factory btstack. A healthy btstack is started once per boot.
+#   1. At most HOOK_MAX (3) hooked starts per boot: a hooked start finds bt-count >= HOOK_MAX (that many earlier hooked starts of
+#      this boot, each of which lived at least 90 s: a crash after 90 s, a hang that the launcher killed) -> bt-off, factory btstack.
+#      A healthy btstack is started once per boot; a btstack that dies within 90 s ends the hooked starts at once (rule 2).
+#      (Car 2026-12-17: one crash after 106 s left WL off until the next unit restart; 3 lets WL come back after a rare late crash.)
 #   2. A hooked start writes /ramdisk/wlcp/bt-pending; a background subshell removes it only after "sleep 90 && kill -0 <pid>", i.e.
 #      only on evidence of survival: if sleep cannot run (no sleep on the launcher's PATH, killed, failing) the marker stays, and the
 #      next start of this boot finds it -> bt-off. So a btstack that dies within 90 s is the factory one at its next start.
@@ -49,6 +51,7 @@ LOGOK=$R/log-space-ok
 LFLOOR=1024
 DFB=df
 L=$LOGD/bt-wrapper.log
+HOOK_MAX=3
 GD=$BT/wlcp-guard.sh
 GD_SH=/bin/sh
 GD_PID=$R/wlcp-guard.pid
@@ -121,8 +124,8 @@ else
     if test -e $R/bt-pending; then
         logline "wlcp-bt: the last hooked start of this boot did not survive 90 s (or its guard timer could not run), factory btstack until the next boot"
         echo off > $R/bt-off 2>/dev/null
-    elif test "$N" -ge 1; then
-        logline "wlcp-bt: second hooked start in this boot (the first was start $N), factory btstack until the next boot"
+    elif test "$N" -ge $HOOK_MAX; then
+        logline "wlcp-bt: hooked start limit of this boot reached ($N of $HOOK_MAX), factory btstack until the next boot"
         echo off > $R/bt-off 2>/dev/null
     elif ! tool_ok sleep || ! tool_ok kill || ! tool_ok rm; then
         logline "wlcp-bt: sleep, kill or rm not found on this PATH: the crash guard cannot be armed, factory btstack (nothing marked)"
@@ -141,6 +144,18 @@ if test $USE = yes; then
         logline "wlcp-bt: Wi-Fi driver trial start before btstack: ${WL_DS:-no outcome written}"
     fi
     # the guard first (with wlcpd), detached and without the preload; then the library for btstack
+    # A hooked start after a late crash (rule 1 allows HOOK_MAX) can find the guard of the earlier hooked start alive: it is kept
+    # (one guard; its wlcpd.started stays) and asked to start its daemons again (reset.request, from=bt), because the system
+    # power-cycles the shared Wi-Fi/Bluetooth chip after a btstack crash (car 2026-12-17).
+    GD_LV=
+    test -r $GD_PID && read GD_LV < $GD_PID
+    case "$GD_LV" in ""|*[!0-9]*) GD_LV= ;; esac
+    test -n "$GD_LV" && ! kill -0 $GD_LV 2>/dev/null && GD_LV=
+    if test -n "$GD_LV"; then
+        rm -f $GD_STOP 2>/dev/null
+        { echo v=1; echo seq=$((N + 9000)); echo from=bt; } > $R/reset.request 2>/dev/null
+        logline "wlcp-bt: hooked start $((N + 1)): wlcp-guard pid $GD_LV of an earlier start still runs: kept, asked to start its daemons again (reset.request); btstack starts with the bridge library"
+    else
     rm -f $WD_MINE $GD_STOP 2>/dev/null
     if test ! -r $GD; then
         logline "wlcp-bt: wlcp-guard not installed or not readable ($GD): btstack starts with the bridge library alone (it refuses the phone without wlcpd)"
@@ -160,6 +175,7 @@ if test $USE = yes; then
         else
             logline "wlcp-bt: wlcp-guard started; wlcpd does not listen after $WD_I s (pid ${WD_P:-none}): btstack starts with the bridge library anyway (the guard restarts a wlcpd that ends; until one listens the library refuses the phone)"
         fi
+    fi
     fi
     N=$((N + 1))
     HS=$N

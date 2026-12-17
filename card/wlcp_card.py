@@ -67,7 +67,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "fc97bb249952fb8eedbe8a1b09948589225e1aad66b0537ef66414f6de7d5c45", 891862)
+PINNED_AIRPLAYD = ("airplayd", "f99acd659d847d4d740b579c86a2a5adf2415767e17343c871529376635f74e6", 893769)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
@@ -82,8 +82,8 @@ AIRPLAYD_CARD = (("log_path", "/mnt/ota/wlcp/logs/airplayd.log"), ("log_cap_kb",
                  ("ltsk_file", "/mnt/persist/wlcp/pairing/ltsk"), ("peers_file", "/mnt/persist/wlcp/pairing/peers"),
                  ("hmi_session_path", "/ramdisk/wlcp/hmi/session"), ("hmi_request_path", "/ramdisk/wlcp/hmi/request"),
                  ("hmi_hint_path", "/ramdisk/wlcp/hmi-hint"),
-                 # media off in the base config: only the media switches (overlays bt/airplayd-<name>.conf) turn them on
-                 ("video_backend", "none"), ("audio_sink", "none"), ("mic_source", "none"))
+                 # picture, sound and mic always on (user decision 2026-12-16: no media switches any more)
+                 ("video_backend", "nvss"), ("audio_sink", "nvaudio"), ("mic_source", "nvaudio"))
 BONJOUR_CARD = (("log_path", "/mnt/ota/wlcp/logs/wlcp-bonjour.log"), ("pid_path", "/ramdisk/wlcp/wlcp-bonjour.pid"),
                 ("log_cap_kb", "32"), ("pi_file", "/mnt/persist/wlcp/pairing/pi"), ("pk_file", "/mnt/persist/wlcp/pairing/pk.hex"))
 # keys whose value would turn a test feature on: refused in a card config
@@ -469,22 +469,16 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("hmi", "HMI_DISABLED", "the HMI package wl; read at the next HMI start"),
             ("bt-delete", "BT_DELETE_WATCH_OFF", "emergency stop of the immediate Bluetooth delete path: wl's delete watch, bt-trusted and its reads (read every poll, off until the next HMI start); wlcpd takes no bt-deleted and holds its deletion marks and forget all; airplayd holds a forget.pending all=1; the slow miss-count path is not stopped"),
             ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
-            ("metadata", "METADATA_TRIAL", "the metadata trial of wlcpd (exists = ON, default off); read by wlcp-guard at every start of wlcpd"),
-            ("video", "VIDEO_ON", "picture of the own receiver through NVIDIA (exists = ON); read at every start of airplayd"),
-            ("audio", "AUDIO_ON", "sound of the own receiver through libnvaudio (exists = ON); read at every start of airplayd"),
-            ("mic", "MIC_ON", "microphone of the own receiver for calls and Siri (exists = ON); read at every start of airplayd"),
-            ("display", "DISPLAY_ON", "airplayd switches the display to the CarPlay context itself while a session shows video (exists = ON, default off; until the HMI package does it); read at every start of airplayd"),
-            ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
-            ("bt-release", "BT_RELEASE_ON", "the bridge library drops the phone's Bluetooth iAP2 channel when the phone asks (disableBluetooth) (exists = ON); read at every request"))
-INVERTED = ("metadata", "video", "audio", "mic", "display", "bt-client", "bt-release")
-# the switches a NEW install turns on, and the ones every install over an earlier one turns on when absent (owner, visit 3)
-DEFAULT_ON_FRESH = ("VIDEO_ON", "BT_CLIENT_ON", "BT_RELEASE_ON")
+            ("client-wifi", "CLIENT_PAUSE_DISABLED", "the radio's Wi-Fi client is switched off (wpa_cli disconnect) while WL runs, again when it comes back, and on again when WL stops if WL saw it active (else at the next restart); OFF: left alone (such a client gets wpa_cli reconnect); read every round by wlcp-guard"),
+            ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"))
+INVERTED = ("bt-client",)
+# the switch files a NEW install creates, and the ones every install over an earlier one creates when absent (owner, visit 3).
+# BT_RELEASE_ON has no button since 2026-12-17 (always on: every install creates it; the bridge library still reads the file)
+DEFAULT_ON_FRESH = ("BT_CLIENT_ON", "BT_RELEASE_ON")
 DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON")
-# issue #10: audio and mic on by default; created once per unit (marker MEDIA_DEFAULTS_2), also over an earlier install
-DEFAULT_ON_ONCE = ("AUDIO_ON", "MIC_ON")
-# the overlays of the media switches: wlcp-guard passes "-o bt/airplayd-<name>.conf" to airplayd for each switch that is ON
-MEDIA_OVERLAYS = (("MEDIA_VIDEO", "video", "video_backend = nvss\n"), ("MEDIA_AUDIO", "audio", "audio_sink = nvaudio\n"),
-                  ("MEDIA_MIC", "mic", "mic_source = nvaudio\n"), ("MEDIA_DISPLAY", "display", "video_dmdt = yes\n"))
+# files of switches removed on 2026-12-16 (picture, sound, mic, display and the metadata trial are no switches any more: picture,
+# sound and mic always on, display context and metadata trial never); every WL install deletes them from /mnt/persist/wlcp
+OBSOLETE_SWITCH_FILES = ("VIDEO_ON", "AUDIO_ON", "MIC_ON", "DISPLAY_ON", "METADATA_TRIAL", "MEDIA_DEFAULTS_2")
 
 
 def menu_entries(auto_fw=True, mac=False):
@@ -581,9 +575,6 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
              ("WLCPD", "bt/wlcpd", wd), ("WLCPD_CONF", "bt/wlcpd.conf", conf),
              ("RX_GUARD", "bt/wlcp-guard.sh", guard), ("AIRPLAYD", "bt/airplayd", ap), ("AIRPLAYD_CONF", "bt/airplayd.conf", aconf),
              ("BONJOUR", "bt/wlcp-bonjour", bj), ("BONJOUR_CONF", "bt/wlcp-bonjour.conf", bconf)]
-    for key, sw, line in MEDIA_OVERLAYS:
-        items.append((key, "bt/airplayd-%s.conf" % sw, ("# media switch %s (wlcp.sh switch %s): loaded by airplayd after airplayd.conf when "
-                                                       "the switch is ON\n%s" % (sw, sw, line)).encode("ascii")))
     items.append(("WLDRV", "bt/wlcp-wldrv.sh", (PROJ / "unit/wlcp-wldrv.sh").read_bytes()))
     # the CarPlay OEM icon (user choice 2026-12-09: the car with Wi-Fi arcs; tools/icon/oem_icon.swift draws it)
     icon = (HERE / "assets/oem-icon.png").read_bytes()
@@ -623,7 +614,7 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
             "@@SELFTEST_SIZE@@": str(len(selftest)), "@@HASHMAP@@": hashmap,
             "@@STOCK_BT_SHA@@": st_sha256, "@@STOCK_BT_SIZE@@": str(st_size), "@@WLCPD_UAP@@": uaptext,
             "@@SWITCHES@@": sw, "@@DEFAULT_ON_FRESH@@": " ".join(DEFAULT_ON_FRESH), "@@DEFAULT_ON_UPDATE@@": " ".join(DEFAULT_ON_UPDATE),
-            "@@DEFAULT_ON_ONCE@@": " ".join(DEFAULT_ON_ONCE),
+            "@@OBSOLETE_SWITCH_FILES@@": " ".join(OBSOLETE_SWITCH_FILES),
             "@@ID_AWK@@": m.group(0)}
     for k, v in subs.items():
         if k not in tpl:

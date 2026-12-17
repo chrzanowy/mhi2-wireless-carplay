@@ -62,8 +62,8 @@ wifi_channel = 6
 #wifi_bssid = 00:11:22:33:44:77
 # xcertplay only: send 0x5703 again after each 0x4E0E (at most twice). Default off.
 #wifi_resend_on_transport_id = no
-# the five update subscriptions after AuthenticationSucceeded (both references). Default off. wlcpd -m turns it on (the guard does
-# that while /mnt/persist/wlcp/METADATA_TRIAL exists); the answers are logged as structure only, never values.
+# the five update subscriptions after AuthenticationSucceeded (both references). Default off. wlcpd -m turns it on (manual use only:
+# the guard never adds it); the answers are logged as structure only, never values.
 #send_subscriptions = no
 # RouteGuidanceDisplayComponent (identification param 30: id, the accessory name, LIVI's limits 128/50) with the route guidance
 # ids (sent 0x5200, 0x5203; received 0x5201, 0x5202, 0x5204), per transport: ident_route_guidance on the session link (the iAP2

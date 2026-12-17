@@ -54,10 +54,15 @@ final class FactoryCp extends DSIInterceptor implements CpPort {
     /** Out of range for the skeleton (INST_NMBS[27] = 1): its UNREGISTERING is ignored. */
     static final int HIDDEN_INSTANCE = 0x574C;
 
+    /** Property of our own registration only (review L3): findNative never takes it for the native DSICarplay, also when
+     *  a failed unregister left it registered. */
+    static final String OURS = "WLCP_STANDIN";
+
     private static Hashtable props(int instance) {
         Hashtable p = new Hashtable(4);
         p.put("DEVICE_NAME", CP);
         p.put("DEVICE_INSTANCE", new Integer(instance));
+        p.put(OURS, "1");
         return p;
     }
 
@@ -73,15 +78,18 @@ final class FactoryCp extends DSIInterceptor implements CpPort {
 
     public void unregister(Object handle, boolean hideFromSkeleton) throws Exception {
         ServiceRegistration r = (ServiceRegistration) handle;
-        if (hideFromSkeleton) r.setProperties(props(HIDDEN_INSTANCE));
-        r.unregister();
+        try {
+            if (hideFromSkeleton) r.setProperties(props(HIDDEN_INSTANCE));
+        } finally {
+            r.unregister();   // review L3: also when setProperties failed
+        }
     }
 
     private ServiceReference findNative(Object own) throws Exception {
         ServiceReference[] refs = context().getServiceReferences(CP, null);
         ServiceReference mine = own == null ? null : ((ServiceRegistration) own).getReference();
         for (int i = 0; refs != null && i < refs.length; i++) {
-            if (refs[i] == null || refs[i].equals(mine)) continue;
+            if (refs[i] == null || refs[i].equals(mine) || refs[i].getProperty(OURS) != null) continue;
             Object inst = refs[i].getProperty("DEVICE_INSTANCE");
             if (inst instanceof Integer && ((Integer) inst).intValue() == 0) return refs[i];
         }
@@ -160,11 +168,47 @@ final class FactoryCp extends DSIInterceptor implements CpPort {
         dispatcher().sendSafe(e);
     }
 
+    static final String API_IMPL = "de.vw.mib.asl.internal.system.api.impl.ASLSystemAPIImpl";
+    static final String SERVICES_IMPL = "de.vw.mib.asl.internal.impl.system.SystemServicesImpl";
+    private Field sysApi, apiServices, servicesDn;
+    private boolean fieldsMissing;
+
     public int dayNight() throws Exception {
+        // review M4: getSystemApi() creates the factory system API (and its services) when nobody has yet, unsynchronised;
+        // that must never happen on our thread: before the HMI made it, the day/night is unknown (0, read again later).
+        // Supervisor 2026-12-17: SystemServicesImpl.getDayNightService() also creates DayNightServiceImpl lazily (with its
+        // DSI subscription): before the HMI made it, unknown as well. Fields (MU1161 javap): ASLSystemFactory.systemApiInstance,
+        // ASLSystemAPIImpl.systemServices, SystemServicesImpl.dayNightService.
+        if (fieldsMissing) return DAYNIGHT_NO_FIELDS;
+        Object api, services;
+        try {
+            if (sysApi == null) sysApi = field("de.vw.mib.asl.api.system.ASLSystemFactory", "systemApiInstance");
+            api = sysApi.get(null);
+            if (api == null) return 0;
+            if (!API_IMPL.equals(api.getClass().getName())) throw new NoSuchFieldException(api.getClass().getName());
+            if (apiServices == null) apiServices = field(API_IMPL, "systemServices");
+            services = apiServices.get(api);
+            if (services == null) return 0;
+            if (!SERVICES_IMPL.equals(services.getClass().getName())) throw new NoSuchFieldException(services.getClass().getName());
+            if (servicesDn == null) servicesDn = field(SERVICES_IMPL, "dayNightService");
+            if (servicesDn.get(services) == null) return 0;
+        } catch (NoSuchFieldException e) {
+            fieldsMissing = true;
+            return DAYNIGHT_NO_FIELDS;
+        } catch (ClassNotFoundException e) {
+            fieldsMissing = true;
+            return DAYNIGHT_NO_FIELDS;
+        }
         ASLSystemAPI a = ASLSystemFactory.getSystemApi();
         if (a == null) throw new IllegalStateException("no system API");
         DayNightService d = a.getDayNightService();
         if (d == null) throw new IllegalStateException("no day/night service");
         return d.getDayNightModeSensorValue();
+    }
+
+    private static Field field(String owner, String name) throws ClassNotFoundException, NoSuchFieldException {
+        Field f = Class.forName(owner).getDeclaredField(name);
+        f.setAccessible(true);
+        return f;
     }
 }

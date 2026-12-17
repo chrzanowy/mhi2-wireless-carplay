@@ -62,6 +62,28 @@ static int words(char *s, char **w, int max)
 
 static const char *q(int r) { return r ? "err queue" : "ok"; }
 
+/* the car's day/night to a running session: setNightMode (as before, every time), and when the value differs from what the phone
+   last got (/info at the start, else the last change) uiAppearanceUpdate + mapAppearanceUpdate for every display /info declares:
+   the displays declare their appearance in /info, and setNightMode alone changed nothing on the phone (car test 2026-12-17) */
+static int night_to_session(ap_ctl *t, ap_session *ss, int night)
+{
+    const ap_display_conf *d;
+    unsigned i, mode = night ? 1u : 0u;
+    int r = events_set_night_mode(&ss->ev, night);
+    if (ss->night_sent == (night ? 2 : 1))
+        return r;
+    for (i = 0; (d = info_display(t->c, i)) != NULL; i++) {
+        r |= events_ui_appearance_update(&ss->ev, d->uuid, mode, INFO_APPEARANCE_SETTING);
+        r |= events_map_appearance_update(&ss->ev, d->uuid, mode, INFO_APPEARANCE_SETTING);
+    }
+    wlcp_log(WL_INFO, "night %d: setNightMode + uiAppearanceUpdate/mapAppearanceUpdate (appearanceMode %u, appearanceSetting %u) "
+                      "for %u display(s) (main%s)%s", night, mode, INFO_APPEARANCE_SETTING, i, i > 1 ? " + alt" : "",
+             r ? ", some not queued (sent again on the next night)" : "");
+    if (!r)
+        ss->night_sent = night ? 2 : 1;
+    return r;
+}
+
 static int send_touch(ap_ctl *t, ap_events *ev)
 {
     uint8_t rep[HID_TOUCH_REPORT];
@@ -296,7 +318,7 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
             return "err usage: night 0|1";
         info_set_car_night(w[1][0] == '1');
         ss = t->active ? t->active(t->ctx) : NULL;
-        return ss ? q(events_set_night_mode(&ss->ev, w[1][0] == '1')) : "ok";
+        return ss ? q(night_to_session(t, ss, w[1][0] == '1')) : "ok";
     }
     ss = t->active ? t->active(t->ctx) : NULL;
     if (!ss)

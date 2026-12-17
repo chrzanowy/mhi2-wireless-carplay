@@ -2,18 +2,25 @@
 package com.wlcp.hmi;
 
 /**
- * V5-10: calls through CarPlay during a wireless session. With the switch file HFP_DROP_ON (next to the kill switch,
- * default absent = off) the session phone's hands-free profile is dropped once the session is live, through the stock
- * phone module (BtPort.disconnectBt: ASL_PHONE_DISCONNECT_BT, media kept). DESIGN.md "HFP drop".
+ * One profile (HFP or A2DP) of the session phone dropped while a wireless session lives, through the stock phone module.
+ * Two uses:
+ * HFP (hfp(), below) and A2DP (a2dp(): always on, no switch; issue #11 2026-12-17: the car reconnected A2DP and HFP to the
+ * iPhone in the middle of a wireless session, iOS then sent the music to Bluetooth audio, which was not the car's source:
+ * silence; DESIGN.md "A2DP drop"). For A2DP the switch and the call check below do not apply and the event keeps the
+ * phone profiles (media true, phone false).
+ *
+ * HFP (V5-10, calls through CarPlay during a wireless session): with the switch file HFP_DROP_ON (next to the kill switch,
+ * default absent = off) the session phone's hands-free profile is dropped once the session is live (BtPort.disconnectBt:
+ * ASL_PHONE_DISCONNECT_BT, media kept). DESIGN.md "HFP drop". Rules for both (the switch and the call check: HFP only):
  *
  * - live = our SI state CONNECTED with a session (state=up); the first request goes SETTLE_MS after that;
  * - the address is the session file's bt= (the session phone), compared in both byte orders with the trusted devices
  *   of the HMI's phone module; only exactly one matching device counts, and its address is sent exactly as the HMI
  *   keeps it. No match: nothing (logged once, watched on); more than one: nothing for this session (logged);
- * - only while HFP is connected to that device and no call line is in use;
- * - at most MAX_PER_SESSION (2) requests a session: the second only when HFP is seen connected again RETRY_MS after the
+ * - only while the profile is connected to that device (HFP: and no call line is in use);
+ * - at most MAX_PER_SESSION (2) requests a session: the second only when the profile is seen connected again RETRY_MS after the
  *   first (back after it went away, or never went away), at most MAX_PER_START a start, MIN_GAP_MS apart;
- * - session end: nothing is restored (HFP comes back at the next ignition or when the phone connects again);
+ * - session end: nothing is restored (the profile comes back at the next ignition or when the phone connects again);
  * - poll thread only (WlRuntime.step); any unexpected Throwable switches this part off for the start; a failed read of
  *   the trusted list is retried next time; the address is never logged, only a short hash.
  */
@@ -27,6 +34,10 @@ final class HfpDrop {
 
     private final BtPort bt;
     private final WlFiles files;
+    /** true: A2DP (always on, column 2 of BtPort.trusted, event media=true phone=false, log "a2dp"); false: HFP */
+    private final boolean media;
+    private final String name;           // "HFP" / "A2DP" in the log text
+    private final String tag;            // " | hfp " / " | a2dp "
 
     private boolean off;
     private String sessionId;        // the live session we act for; null: none
@@ -35,13 +46,26 @@ final class HfpDrop {
     private int sent;                // requests this session
     private int sentTotal;           // requests this start
     private long lastSent = -1L;
-    private boolean sawGone;         // HFP seen down after a request
+    private boolean sawGone;         // the profile seen down after a request
     private boolean done;            // nothing more this session (ambiguous, limit)
-    private boolean loggedSwitch, loggedMiss, loggedNotReady, loggedCall, loggedNoHfp, loggedRead;
+    private boolean loggedSwitch, loggedMiss, loggedNotReady, loggedCall, loggedNotOn, loggedRead;
 
-    HfpDrop(BtPort bt, WlFiles files) {
+    private HfpDrop(BtPort bt, WlFiles files, boolean media) {
         this.bt = bt;
         this.files = files;
+        this.media = media;
+        this.name = media ? "A2DP" : "HFP";
+        this.tag = media ? " | a2dp " : " | hfp ";
+    }
+
+    /** V5-10: HFP, behind HFP_DROP_ON (default off). */
+    static HfpDrop hfp(BtPort bt, WlFiles files) {
+        return new HfpDrop(bt, files, false);
+    }
+
+    /** A2DP: always on while WL runs (issue #11). */
+    static HfpDrop a2dp(BtPort bt, WlFiles files) {
+        return new HfpDrop(bt, files, true);
     }
 
     /** One poll. s: the session WlState holds; live: our SI state is CONNECTED. Never throws. */
@@ -58,7 +82,7 @@ final class HfpDrop {
     private void step(Session s, boolean live, long now) throws Exception {
         if (!live || s == null || !s.up) {
             if (sessionId != null) {
-                if (sent > 0) log("session ended: HFP not restored by wl (next ignition or the phone reconnects it)");
+                if (sent > 0) log("session ended: ".concat(name).concat(" not restored by wl (next ignition or the phone reconnects it)"));
                 sessionId = null;
             }
             return;
@@ -70,11 +94,11 @@ final class HfpDrop {
             sent = 0;
             sawGone = false;
             done = false;
-            loggedSwitch = loggedMiss = loggedNotReady = loggedCall = loggedNoHfp = loggedRead = false;
+            loggedSwitch = loggedMiss = loggedNotReady = loggedCall = loggedNotOn = loggedRead = false;
         }
         if (done || now < nextCheck) return;
         nextCheck = now + CHECK_MS;
-        if (!files.hfpDropOn()) {
+        if (!media && !files.hfpDropOn()) {
             if (sent > 0 && !loggedSwitch) log("switch HFP_DROP_ON removed: no further request this session");
             loggedSwitch = true;
             return;
@@ -121,44 +145,48 @@ final class HfpDrop {
             return;
         }
         String raw = hit[0];
-        boolean hfp = "1".equals(hit[1]);
+        int col = media ? 2 : 1;
+        boolean on = hit.length > col && "1".equals(hit[col]);   // the profile of this drop is connected
         if (raw.trim().length() == 0) {   // cannot happen after normalizeAddress; an empty address means every phone
             done = true;
             log("empty trusted address: nothing sent");
             return;
         }
-        if (!hfp) {
-            if (sent > 0 && !sawGone) log(ph.concat(": HFP disconnected"));
+        if (!on) {
+            if (sent > 0 && !sawGone) log(ph.concat(": ").concat(name).concat(" disconnected"));
             if (sent > 0) sawGone = true;
-            else if (!loggedNoHfp) log(ph.concat(": HFP not connected: nothing to drop, watching"));
-            loggedNoHfp = true;
+            else if (!loggedNotOn) log(ph.concat(": ").concat(name).concat(" not connected: nothing to drop, watching"));
+            loggedNotOn = true;
             return;
         }
         if (sent >= MAX_PER_SESSION || sentTotal >= MAX_PER_START) {
-            if (!done) log(ph.concat(": HFP connected again, request limit reached: left as it is this session"));
+            if (!done) log(ph.concat(": ").concat(name).concat(" connected again, request limit reached: left as it is this session"));
             done = true;
             return;
         }
         if (sent > 0 && now - lastSent < RETRY_MS) return;
         if (lastSent >= 0 && now - lastSent < MIN_GAP_MS) return;
-        boolean call;
-        try {
-            call = bt.callActive();
-        } catch (Exception e) {
-            call = true;
+        boolean call = false;
+        if (!media) {   // A2DP carries no call: dropped under a call too
+            try {
+                call = bt.callActive();
+            } catch (Exception e) {
+                call = true;
+            }
         }
         if (call) {
             if (!loggedCall) log(ph.concat(": call in progress (or unknown): waiting"));
             loggedCall = true;
             return;
         }
-        bt.disconnectBt(raw, false, true);
+        bt.disconnectBt(raw, media, !media);
         sent++;
         sentTotal++;
         lastSent = now;
-        log(new StringBuffer(sent == 1 ? "asked the phone module to drop HFP of " : "HFP connected again ("
+        log(new StringBuffer(sent == 1 ? "asked the phone module to drop ".concat(name).concat(" of ") : name.concat(" connected again (")
                 .concat(sawGone ? "back" : "first request had no effect").concat("): asked once more for "))
-                .append(ph).append(" (ASL_PHONE_DISCONNECT_BT, media kept), ").append(now - liveSince)
+                .append(ph).append(media ? " (ASL_PHONE_DISCONNECT_BT, phone profiles kept), " : " (ASL_PHONE_DISCONNECT_BT, media kept), ")
+                .append(now - liveSince)
                 .append(" ms after the session went live").toString());
         sawGone = false;
     }
@@ -212,7 +240,7 @@ final class HfpDrop {
 
     private void log(String text) {
         try {
-            files.log(new StringBuffer().append(System.currentTimeMillis() % 100000000L).append(" | hfp ").append(text)
+            files.log(new StringBuffer().append(System.currentTimeMillis() % 100000000L).append(tag).append(text)
                     .toString());
         } catch (Throwable t) {
             // never

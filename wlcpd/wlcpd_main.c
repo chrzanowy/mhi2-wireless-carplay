@@ -4,8 +4,8 @@
  *   wlcpd [-c CONFIG] [-o OVERLAY] [-n]
  *
  *   -c  config file (default /mnt/app/wlcp/wlcpd.conf)
- *   -m  metadata trial: send_subscriptions = yes whatever the config says (the guard adds it while /mnt/persist/wlcp/METADATA_TRIAL
- *       exists); the updates are logged as structure only, a rejected identification is sent again without the subscription ids
+ *   -m  metadata trial: send_subscriptions = yes whatever the config says (manual use only;
+ *       the card has no metadata switch since 2026-12-16); the updates are logged as structure only, a rejected identification is sent again without the subscription ids
  *   -o  overlay file read after -c (Mac test mode): only send_start_session, start_ip, start_port; a start_ip in it replaces
  *       the main file's start_ip list or "auto"; the merged result is validated
  *   -n  check the configuration and exit (prints key names only, never values)

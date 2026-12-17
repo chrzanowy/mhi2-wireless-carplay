@@ -741,6 +741,7 @@ static void events_tests(void)
     }
     pump(&e, 30);
     CHECK(e.bad_replies == 1 && e.last_status == 400, "non-200 reply counted");
+    CHECK(e.watch_status == 400 && e.watch_what && !strcmp(e.watch_what, "setNightMode"), "the reply to setNightMode is known by name");
     CHECK(phone_read(&ph, &d, &cseq, body) == 0 && cseq == 3 &&
               bp_get_uint(&d, bp_array_at(&d, bp_dict_get(&d, bp_dict_get(&d, bp_root(&d), "params"), "resources"), 0), "transferType", &v) == 0 &&
               v == EV_TAKE,
@@ -754,6 +755,31 @@ static void events_tests(void)
         CHECK(phone_read(&ph, &d, &cseq, body) == 0 && cseq == 5 && bp_get_str(&d, bp_root(&d), "uuid", s, sizeof s) > 0 &&
                   !strcmp(s, "2a2a2a2a") && bp_data(&d, bp_dict_get(&d, bp_root(&d), "hidReport"), &rp, &rl) == 0 && rl == 12,
               "hidSendReport stub: uuid and 12-byte report");
+    }
+    {   /* ui/mapAppearanceUpdate: params {uuid, appearanceMode, appearanceSetting}; their replies are known by name */
+        bp_obj p;
+        uint64_t m = 9, st = 9;
+        events_ui_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02", 1, INFO_APPEARANCE_SETTING);
+        pump(&e, 30);
+        CHECK(phone_read(&ph, &d, &cseq, body) == 0 && cseq == 6 && bp_get_str(&d, bp_root(&d), "type", s, sizeof s) > 0 &&
+                  !strcmp(s, "uiAppearanceUpdate") && (p = bp_dict_get(&d, bp_root(&d), "params")) != BP_NIL &&
+                  bp_get_str(&d, p, "uuid", s, sizeof s) > 0 && !strcmp(s, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02") &&
+                  bp_get_uint(&d, p, "appearanceMode", &m) == 0 && m == 1 && bp_get_uint(&d, p, "appearanceSetting", &st) == 0 && st == 1,
+              "uiAppearanceUpdate: uuid, appearanceMode 1, appearanceSetting 1");
+        phone_reply(&ph, cseq, 200);
+        pump(&e, 30);
+        CHECK(e.watch_status == 200 && e.watch_what && !strcmp(e.watch_what, "uiAppearanceUpdate") && e.bad_replies == 1,
+              "the 200 reply to uiAppearanceUpdate is known by name");
+        events_map_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01", 0, INFO_APPEARANCE_SETTING);
+        pump(&e, 30);
+        CHECK(phone_read(&ph, &d, &cseq, body) == 0 && cseq == 7 && bp_get_str(&d, bp_root(&d), "type", s, sizeof s) > 0 &&
+                  !strcmp(s, "mapAppearanceUpdate") && (p = bp_dict_get(&d, bp_root(&d), "params")) != BP_NIL &&
+                  bp_get_uint(&d, p, "appearanceMode", &m) == 0 && m == 0,
+              "mapAppearanceUpdate: appearanceMode 0");
+        phone_reply(&ph, cseq, 404);
+        pump(&e, 30);
+        CHECK(e.watch_status == 404 && e.watch_what && !strcmp(e.watch_what, "mapAppearanceUpdate") && e.bad_replies == 2,
+              "a non-200 reply to mapAppearanceUpdate is known by name and counted");
     }
     {   /* a request from the phone on the event channel gets 200 */
         uint8_t m[128], sl[256];
@@ -1731,13 +1757,18 @@ static void events_drop_tests(void)
     for (i = 0; i < 200; i++) {
         events_force_keyframe(&e, NULL);
         events_force_keyframe(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01");
-        if (i % 50 == 0)
+        if (i % 50 == 0) {
             events_set_night_mode(&e, (i / 50) & 1);
+            events_ui_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01", (unsigned)(i / 50) & 1u, 1);
+            events_map_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01", (unsigned)(i / 50) & 1u, 1);
+            events_ui_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02", (unsigned)(i / 50) & 1u, 1);
+            events_map_appearance_update(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02", (unsigned)(i / 50) & 1u, 1);
+        }
     }
     CHECK((int)e.dropped == n, "kind: nothing refused");
     CHECK(ev_connect_phone(&e, &ph, shared) == 0, "kind: phone connects");
     {
-        int kf_main = 0, kf_alt = 0, night = 0, touch = 0, night_val = -1;
+        int kf_main = 0, kf_alt = 0, night = 0, touch = 0, night_val = -1, appear[4] = {0, 0, 0, 0}, appear_dark = 0;
         unsigned long first = prev + 1;
         gapless = 1;
         while (phone_read(&ph, &d, &cseq, body) == 0) {
@@ -1750,6 +1781,14 @@ static void events_drop_tests(void)
                     kf_alt++;
                 else
                     kf_main++;
+            } else if (!strcmp(s, "uiAppearanceUpdate") || !strcmp(s, "mapAppearanceUpdate")) {
+                bp_obj p = bp_dict_get(&d, bp_root(&d), "params");
+                uint64_t m = 9;
+                int map = s[0] == 'm', alt = 0;
+                if (bp_get_str(&d, p, "uuid", s, sizeof s) > 0)
+                    alt = s[strlen(s) - 1] == '2';
+                appear[map * 2 + alt]++;
+                appear_dark += bp_get_uint(&d, p, "appearanceMode", &m) == 0 && m == 1;
             } else if (!strcmp(s, "setNightMode")) {
                 night++;
                 night_val = bp_get_truthy(&d, bp_dict_get(&d, bp_root(&d), "params"), "nightMode");
@@ -1760,7 +1799,10 @@ static void events_drop_tests(void)
         CHECK(touch == 1, "kind: the lone touch release behind 400 keyframe requests is kept");
         CHECK(kf_main == 1 && kf_alt == 1, "kind: one keyframe request per display (%d main, %d alt)", kf_main, kf_alt);
         CHECK(night == 1 && night_val == 1, "kind: only the newest night mode (%d sent, value %d)", night, night_val);
-        CHECK(gapless && prev - first + 1 == 4, "kind: 4 commands, CSeq without a gap (%lu..%lu)", first, prev);
+        CHECK(appear[0] == 1 && appear[1] == 1 && appear[2] == 1 && appear[3] == 1 && appear_dark == 4,
+              "kind: the newest ui and map appearance update per display, none replacing another (%d %d %d %d, %d dark)", appear[0],
+              appear[1], appear[2], appear[3], appear_dark);
+        CHECK(gapless && prev - first + 1 == 8, "kind: 8 commands, CSeq without a gap (%lu..%lu)", first, prev);
     }
     close(ph.fd);
     events_close(&e);

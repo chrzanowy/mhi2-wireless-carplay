@@ -10,8 +10,8 @@ device 0x574C, stand-in `DSICarplay`, session / request / reset files) and on th
 
 Owner's requirements (2026-11-17, refined 2026-11-22): a production app, not a test screen; English only; exactly five rows
 on the main page; settings persist and apply by themselves (no SD card, no GEM confirm); no forget button and no phone list
-(pairings of phones removed from Bluetooth are cleaned up automatically); engineering switches (sound, microphone, video,
-display, metadata, bt-release, mdnsd, firewall, receiver) stay GEM-only; no cable-takeover or connection-type setting; the
+(pairings of phones removed from Bluetooth are cleaned up automatically); engineering switches (mdnsd, firewall, receiver, client Wi-Fi, …)
+stay GEM-only (since 2026-12-16/17 sound, microphone, video, display, metadata and bt-release are no switches any more); no cable-takeover or connection-type setting; the
 AID map is not part of this app.
 
 Ground rules:

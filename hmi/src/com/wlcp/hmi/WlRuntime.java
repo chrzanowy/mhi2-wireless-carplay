@@ -45,6 +45,10 @@ public final class WlRuntime implements Runnable {
 
     static final long POLL_MS = 500L;
     static final long STALE_MS = 15000L;
+    /** The poll clock (now()) is built from the wall clock (CDC has no monotonic one): a step outside 0..JUMP_MS between two
+     *  polls is a clock change (time sync, the user setting the clock), counted as POLL_MS (review M3: a jump forward read as
+     *  a stale session ended everything; a jump back stopped the timers). */
+    static final long JUMP_MS = 10000L;
     /** The trusted-list reads (bt-trusted, the delete watch) start this long after the phone module's Bluetooth target was
      *  first seen: margin for the phone module's own start (review 2026-11-29 F1). */
     static final long BT_READ_DELAY_MS = 30000L;
@@ -55,6 +59,7 @@ public final class WlRuntime implements Runnable {
     private final SiPort port;
     private final CpRuntime cp;          // phase 2; null: phase 1 only
     private HfpDrop hfp;                 // V5-10; null: not available
+    private HfpDrop a2dp;                // issue #11: A2DP of the session phone off while a session lives; null: not available
     private BtPort bt;                   // trusted-list reads for btPub and btWatch; null: neither runs
     private BtTrustedPublisher btPub;    // APP-DESIGN 2.4; null: not available
     private BtDeleteWatch btWatch;       // DESIGN "Bluetooth delete watch"; null: not available
@@ -83,6 +88,21 @@ public final class WlRuntime implements Runnable {
     private Device[] lastNative;         // last native list without our entries; null: none seen since attach
     private volatile Thread injecting;   // our thread while it calls into the SI notification path
     private Thread thread;
+    /** under lock: wake() was called since the poll thread last looked (review H1: a bare notify during step() was lost) */
+    private boolean kick;
+    /** under lock: wakeFast() (the stand-in queued something): the poll thread only drains phase 2's queue, the full
+     *  step stays at POLL_MS (supervisor 2026-12-17: a full step per touch was too much) */
+    private boolean kickFast;
+    private long fullAt = -1L;           // poll thread: wall time of the last full step
+    private long wallLast = -1L;         // poll thread: now()
+    private long mono;
+    /** poll thread: the last valid session and whether the poll before already read a damaged file (review M3: one
+     *  unreadable or invalid read of an existing file keeps the last session for that poll, the second ends it; a missing
+     *  file, a stale one and a hotspot-only one end it at once: airplayd writes .new + rename, so it is never missing by
+     *  accident) */
+    private Session lastGood;
+    private int misses;
+    private boolean readBad;
     private int otherId = -1;            // native device that reported CONNECTED/STARTED
     private long clock;                  // time of the last poll; the interceptors use it (one clock for WlState)
     private long lastMtime;
@@ -129,9 +149,10 @@ public final class WlRuntime implements Runnable {
             BtPort fbt = null;
             try {
                 fbt = new FactoryBt();
-                instance.setHfpDrop(new HfpDrop(fbt, f));
+                instance.setHfpDrop(HfpDrop.hfp(fbt, f));
+                instance.setA2dpDrop(HfpDrop.a2dp(fbt, f));
             } catch (Throwable t) {
-                // HFP drop unavailable: nothing else depends on it
+                // HFP/A2DP drop unavailable: nothing else depends on it
             }
             try {
                 long hmi = instance.startedAt;
@@ -154,6 +175,11 @@ public final class WlRuntime implements Runnable {
         hfp = h;
     }
 
+    /** Before attach: the A2DP drop (HfpDrop.a2dp), run on the poll thread right after the HFP drop. */
+    void setA2dpDrop(HfpDrop h) {
+        a2dp = h;
+    }
+
     /** Before attach: the Bluetooth reconnect trace and priorised device (null: none). */
     void setBtReconnect(BtReconnect r) {
         btRe = r;
@@ -170,7 +196,32 @@ public final class WlRuntime implements Runnable {
     /** Any thread: run the poll thread now (phase 2 queued something). */
     void wake() {
         synchronized (lock) {
+            kick = true;
             lock.notifyAll();
+        }
+    }
+
+    /** Any thread: the stand-in queued a call; the poll thread drains it now (no full step). */
+    void wakeFast() {
+        synchronized (lock) {
+            kickFast = true;
+            lock.notifyAll();
+        }
+    }
+
+    /** ms until the next full step is due; wall time w, last full step at fullAt (-1: none yet). A clock set back makes
+     *  it due at once (supervisor 2026-12-17: else a stream of stand-in calls could hold the full step off). */
+    static long untilFull(long w, long fullAt) {
+        if (fullAt < 0L) return POLL_MS;
+        if (w < fullAt) return 0L;
+        long left = POLL_MS - (w - fullAt);
+        return left < 0L ? 0L : left;
+    }
+
+    /** test access: a wake is pending (the poll thread would not wait) */
+    boolean kicked() {
+        synchronized (lock) {
+            return kick;
         }
     }
 
@@ -269,6 +320,7 @@ public final class WlRuntime implements Runnable {
             if (!(args[0] instanceof Integer) || ((Integer) args[0]).intValue() != DEVICE_ID) return true;
             if (connect) state.onHmiConnect(clock, pending);
             else state.onHmiDisconnect(clock, pending);
+            kick = true;
             lock.notifyAll();
         }
         log(method == ids[SiPort.CONNECT] ? "hmi connectDevice(our id): swallowed" : "hmi disconnectDevice(our id): swallowed");
@@ -297,10 +349,12 @@ public final class WlRuntime implements Runnable {
                 } else if (st == WlState.DSI_CONNECTED || st == WlState.DSI_STARTED) {
                     otherId = id;
                     state.onOtherActive(true, clock, pending);
+                    kick = true;
                     lock.notifyAll();
                 } else if (id == otherId) {
                     otherId = -1;
                     state.onOtherActive(false, clock, pending);
+                    kick = true;
                     lock.notifyAll();
                 }
             }
@@ -314,14 +368,36 @@ public final class WlRuntime implements Runnable {
     public void run() {
         while (true) {
             try {
+                boolean end = false, fast = false;
                 synchronized (lock) {
                     if (off) {
                         thread = null;
-                        return;          // off for this start: the thread ends
+                        end = true;
+                    } else if (!kick) {
+                        long left = untilFull(System.currentTimeMillis(), fullAt);
+                        if (left > 0L && !kickFast) {
+                            lock.wait(left);
+                            left = untilFull(System.currentTimeMillis(), fullAt);
+                        }
+                        fast = !kick && kickFast && left > 0L;
                     }
-                    lock.wait(POLL_MS);
+                    kickFast = false;
+                    if (!fast) kick = false;
                 }
+                if (end) {
+                    if (cp != null) cp.finishShutdown();   // a switch-off requested from another thread (review L5)
+                    return;              // off for this start: the thread ends
+                }
+                if (fast) {
+                    if (cp != null) cp.fast(lastGood, now());
+                    continue;
+                }
+                fullAt = System.currentTimeMillis();
                 step(now());
+                // review H1: while the stand-in serves the HMI (touch, mode answers) the thread runs at normal priority
+                int want = cp != null && cp.registered() ? Thread.NORM_PRIORITY : Thread.MIN_PRIORITY;
+                Thread me = Thread.currentThread();
+                if (me.getPriority() != want) me.setPriority(want);
             } catch (Throwable t) {
                 fault("loop", t);
             }
@@ -335,6 +411,8 @@ public final class WlRuntime implements Runnable {
         synchronized (lock) {
             wasAttached = attached && !off;
             offNow = offRequest;
+            kick = false;        // this step serves every wake until now
+            kickFast = false;
         }
         if (!wasAttached) {
             if (cp != null && !isOff()) cp.detached(now);
@@ -349,6 +427,16 @@ public final class WlRuntime implements Runnable {
             return;
         }
         Session s = readSession(now);
+        if (s != null) {
+            lastGood = s;
+            misses = 0;
+        } else if (readBad && lastGood != null && misses == 0) {
+            misses = 1;
+            s = lastGood;        // one poll without a valid session file: keep the session for this poll
+        } else {
+            lastGood = null;
+            misses = 2;
+        }
         boolean visible;
         boolean live;
         Session held;
@@ -368,6 +456,7 @@ public final class WlRuntime implements Runnable {
         execute(work, visible);
         if (cp != null) cp.afterSi(s, hotspotWant, now);
         if (hfp != null) hfp.poll(held, live, now);
+        if (a2dp != null) a2dp.poll(held, live, now);
         btStep(now);
         if (btRe != null) btRe.poll(held, live, now);
         writeStateFile();
@@ -430,6 +519,7 @@ public final class WlRuntime implements Runnable {
     private Session readSession(long now) {
         long m = files.sessionMtime();
         hotspotWant = false;
+        readBad = false;
         if (m == 0L) {
             lastMtime = 0L;
             staleLogged = false;
@@ -454,6 +544,7 @@ public final class WlRuntime implements Runnable {
             invalidLogged = true;
         }
         if (s != null) invalidLogged = false;
+        readBad = s == null && !hotspotWant;
         return s;
     }
 
@@ -567,6 +658,7 @@ public final class WlRuntime implements Runnable {
             now = !attached;
             if (!now) {
                 offRequest = reason;
+                kick = true;
                 lock.notifyAll();
             }
         }
@@ -586,7 +678,7 @@ public final class WlRuntime implements Runnable {
             // never
         }
         if (installed == null) {
-            if (cp != null) cp.shutdown(reason);
+            cpShutdown(reason);
             return;
         }
         for (int i = 0; i < out.reportCount; i++) report(out.reports[i]);
@@ -599,8 +691,30 @@ public final class WlRuntime implements Runnable {
         synchronized (lock) {
             attached = false;
         }
-        if (cp != null) cp.shutdown(reason);   // after SI ended what it reported: the same order as at a session end
+        cpShutdown(reason);   // after SI ended what it reported: the same order as at a session end
         writeStateFileOff();
+    }
+
+    /** Phase 2 off: on the poll thread (or with no poll thread) at once; from another thread only requested, the poll
+     *  thread does it before it ends (review L5: the stand-in is withdrawn on the poll thread only). */
+    private void cpShutdown(String reason) {
+        if (cp == null) return;
+        boolean direct;
+        synchronized (lock) {
+            direct = thread == null || thread == Thread.currentThread();
+        }
+        if (direct) {
+            cp.shutdown(reason);
+            return;
+        }
+        cp.requestShutdown(reason);
+        boolean gone;
+        synchronized (lock) {
+            gone = thread == null;
+        }
+        // supervisor 2026-12-17: the poll thread may have ended between the two looks; then nobody else would do it
+        // (finishShutdown takes the request once: only one of the two runs it)
+        if (gone) cp.finishShutdown();
     }
 
     /** Marks off; returns the installed interceptors (null: none installed or already off) and the cleanup in out. */
@@ -685,7 +799,24 @@ public final class WlRuntime implements Runnable {
     }
 
     private long now() {
-        return System.currentTimeMillis();
+        return clock(System.currentTimeMillis());
+    }
+
+    /** The poll clock for wall time w (package access: the host tests). */
+    long clock(long w) {
+        if (wallLast < 0L) {
+            mono = w;
+        } else {
+            long d = w - wallLast;
+            if (d < 0L || d > JUMP_MS) {
+                log(new StringBuffer("clock changed by ").append(d / 1000L).append(" s: counted as ").append(POLL_MS)
+                        .append(" ms").toString());
+                d = POLL_MS;
+            }
+            mono += d;
+        }
+        wallLast = w;
+        return mono;
     }
 
     private void log(String text) {

@@ -223,7 +223,7 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
 
 | DSICarplay call | Command |
 |---|---|
-| `startService(cfg)` | `hmi start <xResolution> <yResolution>`, then `night 1\|0` from `cfg.startInNightMode` (the car's day/night at the start; the factory's `ASLHandler.handleDayNightMode` calls `requestNightMode` only on a change while connected); from then on the modes go to the HMI |
+| `startService(cfg)` | `hmi start <xResolution> <yResolution>`; `cfg.startInNightMode` is the HMI's day/night (sent only while the car's sensor is unknown, see below); from then on the modes go to the HMI |
 | `postButtonEvent(b, s)` | `s` 0 pressed / 1 released. SELECT `knob down`/`knob up`; VOICE `siri down`/`siri up`; LEFT/RIGHT/UP/DOWN (pressed) `knob nudge ±1 0`/`0 ±1`; on release: HOME `button home`, BACK `button back`, SKIP/SEEK_FORWARD `button next`, SKIP/SEEK_BACKWARD `button prev`, ACCEPT_CALL `button hook`, END_CALL `button drop`, FLASH_CALL `button flash`, PLAY_PAUSE / PLAY / PAUSE `button playpause`/`play`/`pause`; PRIMARY, SECONDARY: logged |
 | `postTouchEvent(src, st, ev[])` | factory caller `ASLHandler.handleHmiSimpleTouchEvent`: `(1, 1 pressed / 0 released, {TouchEvent(x, y)})`, 2 = two fingers. `touch down X Y`, a press while down `touch move X Y`, `touch up X Y` (first finger) |
 | `postRotaryEvent(n)` | `knob rotate n` (clamped ±127, 0 dropped); the factory sends ±1 |
@@ -232,7 +232,7 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
 | `responseUpdateMode`, `responseBTDeactivation` | logged |
 | `requestUI(ui)` | `showui` (HOME), `showui mobilephone:` / `maps:` / `music:` / `nowplaying:`; `updateMode` is sent again once the phone answered (the HMI waits for the screen at the device; "Screen echo") |
 | `requestUI2(url)` | `showui <url>` (printable, no spaces, ≤ 200 characters; else `showui`) |
-| `requestNightMode(b)` | `night 1` / `night 0` |
+| `requestNightMode(b)` | logged; `night 1` / `night 0` only while the car's sensor is unknown (below) |
 | `requestSIRIAction(a)` | START `siri down`, STOP `siri up`, PREWARM logged |
 | `responseUpdateMainAudioType(t)` | the audio grant, below |
 | `setNotification(…, l)` | `l` kept for the notifications; `clearNotification`: nothing |
@@ -242,11 +242,32 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
   from `startService` came too late for it. Now the poll thread also reads the factory `DayNightService`
   (`ASLSystemFactory.getSystemApi().getDayNightService().getDayNightModeSensorValue()`, MODE_DAY 1 / MODE_NIGHT 2; the
   factory Android Auto `ASLHandler` reads it the same way) once per second.
-  - It sends `night 0|1` to airplayd on a change and again every 30 s, also without a session. airplayd keeps the value
-    for the next `/info`. The 30 s resend is for a restarted airplayd.
-  - While a session's HMI has given its own value (`startService`, `requestNightMode`), that value wins until
-    `hmi stop` and is not resent, because it may follow a display setting the sensor does not.
-  - Unknown values (not 1/2) send nothing. Three failed reads in a row: off for this start (logged).
+  - It sends `night 0|1` to airplayd on a change, also without a session. Outside a session it is sent again every 30 s
+    (airplayd keeps the value for the next `/info`; the resend is for a restarted airplayd). In a session only on a
+    change, as wired CarPlay (airplayd passes every `night` to the phone as `setNightMode`, and on a change of the value also as
+    `uiAppearanceUpdate` / `mapAppearanceUpdate` per display, airplayd/IPC.md; a restarted airplayd ends the session anyway).
+  - The sensor stays the source during a session too (car 2026-12-17: the phone stayed in day mode all night over
+    wireless while wired CarPlay went dark). Root cause: a fixed coded default, or a change the factory never forwards to
+    the stand-in. The HMI's `requestNightMode` / `startInNightMode` come from
+    `AslTargetSystemGeneral.processDayNight(configManagerDiag.getSystemDayNightModeDefault())`, which uses the car's
+    DisplayDayNightDesign only when the coded default is 2 (auto); any other default is a FIXED day or night. And the
+    factory `ASLHandler.handleDayNightMode` calls `requestNightMode` only when its `properties.isConnected()`, which may
+    never be true for the stand-in: the old rule then kept the `startService` value for the whole session. The native
+    wired CarPlay (`dio_manager`, strings `ATTR_DISPLAYDAYNIGHTDESIGN`, `<NIGHT_MODE> Flag`) follows
+    `DSIGeneralVehicleStates` attribute 16 (DisplayDayNightDesign) directly; `DayNightService.getDayNightModeSensorValue()`
+    is that same attribute (`DayNightServiceImpl.updateDisplayDayNightDesign`: true → 2, false → 1; 1 until the first
+    update). So wl does what the wired path reportedly does (the strings alone do not prove it; the car showed wired
+    CarPlay going dark). Intended: a coded fixed default (for example permanent night) is ignored by wireless CarPlay,
+    which follows the sensor; the radio's own skin still follows the coded value.
+  - The stock sensor starts at 1 (day) until the first DSI update: a "day" right after boot cannot be told apart from
+    "not known yet" (at night a short day phase is possible before the first update).
+  - The HMI's own value (`startService`, `requestNightMode`) is logged ("the HMI says day, the car's sensor (night) is
+    kept") and sent only while the sensor is unknown (system API not made yet, a value other than 1/2, or reads paused
+    after failures); it is not resent.
+  - Unknown values (not 1/2) send nothing; before the HMI created the factory system API and its day/night service the value is unknown (read by reflection:
+    `ASLSystemFactory.systemApiInstance`, `ASLSystemAPIImpl.systemServices`, `SystemServicesImpl.dayNightService`, MU1161
+    javap; never created by us: `getDayNightService()` would create `DayNightServiceImpl` and its DSI subscription on our
+    thread). A missing field (another firmware): unknown for good, logged once. Three failed reads in a row: reads pause for 30 s, then go on (logged once, and again when readable).
   - Only the changes are logged ("day/night: night (the car's sensor)").
 
 - Modes → HMI (`updateMode`, after `startService`, when they change): `screen=` → `Resource(2 MAIN_SCREEN, owner)`,
@@ -371,6 +392,36 @@ btstack change, no bthook library touched).
   first use, which switches only this part off.
 - Classes: `HfpDrop` (logic), `BtPort` (interface), `FactoryBt` (unit side). Host tests in `TestWl` (`hfpDrop`,
   `factoryBt`: the real stock `EventGeneric` through a fake dispatcher).
+
+## A2DP drop: no Bluetooth audio while a wireless session lives (issue #11)
+
+Reason: issue #11, vitor 2026-12-17 (v2.2.1-rc.1). Music went silent while its progress ran on, Siri was audible. In that
+session the phone never set up a CarPlay audio stream. About 50 s after the session went live, the car reconnected HFP
+(DSIBluetooth service type 2) and A2DP/AVRCP source (65536) to the iPhone (reconnect indicator 65538 = 0x10002; our iAP2
+client channel had been released and the link had gone down). iOS then sent media to Bluetooth A2DP, which was not the
+car's source, and Siri to HFP; the HMI answered with "Borrow audio: Audio is not audible but overlain by another audio
+source". The stock CarPlay Java code never drops A2DP itself.
+
+- Same class and rules as the HFP drop (`HfpDrop.a2dp`, the HFP drop is `HfpDrop.hfp`): live session, SETTLE_MS, the
+  session phone `bt=` in both byte orders, exactly one trusted device, its address exactly as the HMI keeps it, at most 2
+  requests a session (the second only when A2DP is seen connected again >= 10 s after the first), >= 10 s apart, at most 8
+  a start, a new session id starts again, nothing restored after the session.
+- Differences: always on (no switch, user rule 2026-12-16: no media switches); A2DP carries no call, so no call check;
+  `BtPort.trusted()` has a third column (A2DP/AVRCP source connected, `FactoryBt`: `connectedServices` contains 65536).
+- Event: the same `ASL_PHONE_DISCONNECT_BT` (3600032) with `setBoolean(1, true)` (media profiles) and
+  `setBoolean(2, false)` (phone profiles kept). MU1161 (javap of `StateBluetoothServiceConnectInit`, 2026-12-17): case
+  3600032 reads P1 into local 4 and P2 into local 5 and calls `disconnectBT(P0, P2, P1)`; there P1 (media) alone guards
+  `DSIBluetooth.requestDisconnectService(address, 65536)`, P2 guards HFP (2) and SIM access (4). The stock media source
+  handling sends the related `ASL_PHONE_CANCEL_BT_AUDIO` (3600001: every device, media only) when it leaves Bluetooth audio.
+- Log: `/mnt/ota/wlcp/logs/hmi.log`, lines ` | a2dp `, the phone as `phone#<FNV-1a 32>`. Any Throwable switches only this
+  part off for the start; the kill switch and wl off stop it with the poll thread.
+- The stock handler acts on 3600032 only in its idle state (`StateBluetoothServiceConnectInit`); in any other state of the
+  Bluetooth HSM (for example during a connect) the event goes to the parent state and is lost without a trace. The retry
+  after 10 s ("first request had no effect") covers this once (supervisor 2026-12-17).
+- Open (car): whether btstack or the phone connects A2DP again at once (then the second request and the limit show it),
+  and whether the bt-prio naming makes btstack reconnect the phone in the session (`btrc reconnect indicator`). If the
+  naming is the trigger, the fix is to skip the priorised-device naming while a session is live (not done yet), not to raise
+  the A2DP limits.
 
 ## Bluetooth delete watch and bt-trusted (APP-DESIGN.md 2.4, 2.6)
 
@@ -588,6 +639,18 @@ V5-10 (HFP drop, switch `HFP_DROP_ON`):
 17. HFP stays off for the session (no reconnect by the iPhone or the stock `bluetooth` app; else the second change
     `requestReconnectSuspend`), calls run over CarPlay with audio both ways, no VW call popup; what the phone menu shows.
 18. After the session: when HFP comes back and who brings it (next ignition at the latest).
+
+A2DP drop (always on, issue #11):
+
+A1. Before the session the phone is connected to the car as Bluetooth audio; after the session went live (and whenever the
+    car reconnects it mid-session): `a2dp asked the phone module to drop A2DP of phone#…`, then `a2dp phone#…: A2DP
+    disconnected`; music and Siri stay on CarPlay (airplayd `SETUP main high audio`), no Bluetooth audio source in the car.
+A2. Calls through the car (HFP kept, HFP_DROP_ON absent) still work during the session.
+A3. Read the `btrc reconnect indicator` lines together with the `a2dp` lines: an indicator naming the session phone with
+    svc=0x10000 right after `btrc priorised device: on …` or after each A2DP drop means the bt-prio naming (or btstack's
+    own reconnect) brings A2DP back; with the limit reached the music goes silent again (open point above).
+A4. After the session ends, and at the next ignition (wired CarPlay or no CarPlay), Bluetooth audio connects again for that
+    phone: the drop leaves no lasting "media off" on the unit or the phone.
 
 Bluetooth delete watch (switch `BT_DELETE_WATCH_OFF` absent = on; GEM "WL switch bt-delete on/off"). Before the test keep a
 copy of `/mnt/persist/wlcp/pairing/peers`, `peers.bak`, `/mnt/persist/wlcp/phones` and `forget.pending` (if present) on the Mac

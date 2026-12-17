@@ -48,4 +48,8 @@ public interface CpPort {
     /** The car's day/night as the factory DayNightService has it (ASLSystemFactory.getSystemApi().getDayNightService()
      *  .getDayNightModeSensorValue(), the source Android Auto uses): MODE_DAY 1, MODE_NIGHT 2, anything else unknown. */
     int dayNight() throws Exception;
+
+    /** dayNight(): the factory fields that tell whether the HMI made its day/night service are not there (another
+     *  firmware): unknown for good, never created by us. */
+    int DAYNIGHT_NO_FIELDS = -2;
 }
