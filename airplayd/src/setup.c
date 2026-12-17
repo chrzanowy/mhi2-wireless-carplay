@@ -438,8 +438,9 @@ void session_close(ap_session *s)
         wlcp_log(WL_INFO, "timing: %u requests, %u responses, %u bogus, %u duplicate, %u answered", s->tc.sent, s->tc.received,
                  s->tc.bogus, s->tc.duplicate, s->tc.answered);
     if (s->ev.lfd >= 0 || s->ev.fd >= 0)
-        wlcp_log(WL_INFO, "events: %u commands sent, %u replies (%u not 200), %u dropped", s->ev.sent, s->ev.replies,
-                 s->ev.bad_replies, s->ev.dropped);
+        wlcp_log(WL_INFO, "events: %u commands sent, %u replies (%u not 200), %u dropped, %lu stale dropped for newer%s%s", s->ev.sent,
+                 s->ev.replies, s->ev.bad_replies, s->ev.dropped, s->ev.dropped_old, s->ev.lost_ns ? ", lost: " : "",
+                 s->ev.lost_ns ? s->ev.lost_why : "");
     close_fd(&s->tfd);
     close_fd(&s->kfd);
     events_close(&s->ev);

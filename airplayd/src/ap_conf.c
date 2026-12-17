@@ -57,6 +57,8 @@ static const key_def KEYS[] = {
     {"gone_silence_s", U(gone_silence_s, 2, 3600)},
     {"gone_timing_miss", U(gone_timing_miss, 0, 100)},
     {"gone_after_events_s", U(gone_after_events_s, 0, 60)},
+    {"events_lost_end_s", U(events_lost_end_s, 0, 60)},
+    {"events_stall_s", U(events_stall_s, 0, 120)},
     {"udp_rcvbuf", U(udp_rcvbuf, 0, 4194304)},
     {"ctl_port", U(ctl_port, 0, 65535)},
     {"event_port", U(event_port, 0, 65535)},
@@ -255,6 +257,8 @@ void ap_conf_defaults(ap_conf *c)
     c->gone_silence_s = 15;   /* review 2026-11-28: above the ~10 s keep-alive period of keepAliveLowPower */
     c->gone_timing_miss = 3;
     c->gone_after_events_s = 3; /* visit 6 live drive (2026-12-04): the phone closed the event channel at 53.8 s, we noticed at 68.9 s */
+    c->events_lost_end_s = 3;   /* issue #11 tester 2026-12-16: touch and the AID map froze while the picture and audio went on */
+    c->events_stall_s = 10;
     /* the phone-facing ports, IPC.md "Ports": the hotspot firewall opens exactly these */
     c->event_port = 5001;
     c->screen_port = 6030;

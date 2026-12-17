@@ -1153,6 +1153,69 @@ static hfield g_touch[16], g_knob[16], g_media[2], g_tel[2];
 static int g_nt, g_nk, g_nm, g_ntl;
 static unsigned g_tbits;
 
+/* Issue #11 tester 2026-12-16: music paused, a WhatsApp voice message recorded and played (stream 100 "default" -> MPL5 too,
+   with the microphone), music resumed: silent. Our side of it with the stand-in library: two sinks on MPL5 at once, the
+   microphone beside them, the connection inactive for a while (no route), then routed again. The music sink must neither need a
+   reopen nor be touched by the other sink's close, and must play again by itself once the route is back. */
+static void voice_message_audio_tests(void)
+{
+    char lib[400], err[120];
+    struct sink_nvaudio_cfg nc;
+    struct sink_nvaudio_stats a, b;
+    audio_sink *music, *vm;
+    audio_source *mic;
+    int16_t pcm[1024 * 2];
+    int i;
+    uint64_t w0;
+    snprintf(lib, sizeof lib, "%s/libnvaudio.so", g_stub);
+    remove(P("nva-vm.log"));
+    setenv("FAKE_NVA_LOG", P("nva-vm.log"), 1);
+    unsetenv("FAKE_NVA_FAIL");
+    unsetenv("FAKE_NVA_WRITE");
+    for (i = 0; i < 1024 * 2; i++)
+        pcm[i] = (int16_t)(i * 5);
+    memset(&nc, 0, sizeof nc);
+    nc.lib = lib;
+    nc.connection = "MPL5";
+    music = sink_nvaudio_open(&nc, err, sizeof err);
+    CHECK(music && sink_write(music, pcm, 1024, 48000, 2, 0) == 0 && sink_nvaudio_wait_idle(music, 2000) == 0, "vm: music (102) plays on MPL5");
+    if (!music)
+        return;
+    /* the route is gone (inactive) while the voice message stream opens a second MPL5 sink and the microphone */
+    setenv("FAKE_NVA_WRITE", "4", 1);
+    vm = sink_nvaudio_open(&nc, err, sizeof err);
+    mic = source_nvaudio_open(lib, "MIC2", 0, err, sizeof err);
+    CHECK(vm && mic, "vm: a second MPL5 sink (100 default) and the microphone open beside the music sink");
+    if (vm) {
+        CHECK(sink_write(vm, pcm, 1024, 48000, 2, 0) == 0 && sink_nvaudio_wait_idle(vm, 3000) == 0, "vm: voice message written while inactive");
+        sink_nvaudio_get_stats(vm, &b);
+        CHECK(b.inactive > 0 && b.errors == 0, "vm: inactive fragments dropped, not errors (%llu)", (unsigned long long)b.inactive);
+    }
+    CHECK(sink_write(music, pcm, 1024, 48000, 2, 0) == 0 && sink_nvaudio_wait_idle(music, 3000) == 0, "vm: music written while inactive");
+    /* the route comes back */
+    unsetenv("FAKE_NVA_WRITE");
+    if (vm) {
+        sink_nvaudio_get_stats(vm, &b);
+        w0 = b.writes;
+        CHECK(sink_write(vm, pcm, 1024, 48000, 2, 0) == 0 && sink_nvaudio_wait_idle(vm, 2000) == 0, "vm: voice message after the route is back");
+        sink_nvaudio_get_stats(vm, &b);
+        CHECK(b.writes == w0 + 4 && b.opens == 1, "vm: the voice message plays again without a reopen (%llu)", (unsigned long long)(b.writes - w0));
+        sink_close(vm);
+    }
+    if (mic)
+        mic->close(mic);
+    sink_nvaudio_get_stats(music, &a);
+    w0 = a.writes;
+    CHECK(sink_write(music, pcm, 1024, 48000, 2, 0) == 0 && sink_write(music, pcm, 1024, 48000, 2, 0) == 0 &&
+              sink_nvaudio_wait_idle(music, 2000) == 0, "vm: music resumed after the voice message stream closed");
+    sink_nvaudio_get_stats(music, &a);
+    CHECK(a.writes == w0 + 8 && a.opens == 1 && a.errors == 0 && a.inactive > 0,
+          "vm: the music sink plays again by itself, one open, no errors, the other sink's close did not touch it (%llu writes, %llu opens)",
+          (unsigned long long)(a.writes - w0), (unsigned long long)a.opens);
+    sink_close(music);
+    unsetenv("FAKE_NVA_LOG");
+}
+
 static void hid_tests(void)
 {
     uint8_t desc[256], r[HID_TOUCH_REPORT], k[HID_KNOB_REPORT];
@@ -1408,6 +1471,28 @@ static void ctl_tests(void)
         CHECK(next_type(&ph, &g_ss.ev, "forceKeyFrame", &d) == 0 &&
                   bp_get_str(&d, bp_dict_get(&d, bp_root(&d), "params"), "uuid", s, sizeof s) > 0 && !strcmp(s, c.alt.uuid),
               "keyframe alt: forceKeyFrame with the alt display uuid");
+    }
+    /* zoom (issue #13): only with a map stream on the alt display; changeMapZoomLevel with the direction and the alt uuid */
+    {
+        char zs[48];
+        int zk;
+        CHECK(!strcmp(RUN("zoom in"), "err no map stream") && !strncmp(RUN("zoom up"), "err usage", 9), "zoom: no alt stream / bad word");
+        for (zk = 0; zk < AP_MAX_STREAMS && g_ss.st[zk].used; zk++)
+            ;
+        CHECK(zk < AP_MAX_STREAMS, "zoom: a free stream slot");
+        if (zk < AP_MAX_STREAMS) {
+            g_ss.st[zk].used = 1;
+            g_ss.st[zk].type = AP_ST_ALT_SCREEN;
+            CHECK(!strcmp(RUN("zoom in"), "ok") && !strcmp(RUN("zoom out"), "ok"), "zoom in, zoom out accepted");
+            CHECK(next_type(&ph, &g_ss.ev, "changeMapZoomLevel", &d) == 0 &&
+                      bp_get_uint(&d, bp_dict_get(&d, bp_root(&d), "params"), "zoomDirection", &v) == 0 && v == 0 &&
+                      bp_get_str(&d, bp_dict_get(&d, bp_root(&d), "params"), "uuid", zs, sizeof zs) > 0 && !strcmp(zs, c.alt.uuid),
+                  "zoom in: changeMapZoomLevel 0 on the alt display");
+            CHECK(next_type(&ph, &g_ss.ev, "changeMapZoomLevel", &d) == 0 &&
+                      bp_get_uint(&d, bp_dict_get(&d, bp_root(&d), "params"), "zoomDirection", &v) == 0 && v == 1,
+                  "zoom out: changeMapZoomLevel 1");
+            memset(&g_ss.st[zk], 0, sizeof g_ss.st[zk]);
+        }
     }
     /* modes: the optional 4th word is the HMI's transfer priority (user 500, nice 100); without it take 100, borrow 500 */
     {
@@ -1665,6 +1750,17 @@ static void hmi_audio_tests(void)
     CHECK(hmi_audio_manual(&a, HA_SPEECH, 1, 6000) == 0 && !hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 9 want speech on\n") &&
               hmi_audio_manual(&a, HA_NONE, 1, 6000) == -1,
           "manual want (ctl)");
+    hmi_audio_close(&a);
+    /* issue #11 tester 2026-12-16: a new stream of a kind already wanted (music 102 while the voice message's 100 holds media)
+       says "want media on" again, so wl checks the grant; a kind not wanted, or not announced yet, says nothing extra */
+    hmi_audio_init(&a, port, 1000);
+    hmi_audio_set_streams(&a, 1u << HA_MEDIA, 100);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 1 want media on\n"), "again: first want (%s)", got);
+    hmi_audio_set_streams(&a, 1u << HA_MEDIA, 200);
+    hmi_audio_stream_started(&a, HA_MEDIA, 200);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 2 want media on\n") && hau_none(fd), "again: a new media stream (%s)", got);
+    hmi_audio_stream_started(&a, HA_PHONE, 300);
+    CHECK(hau_none(fd), "again: a kind not wanted: nothing");
     hmi_audio_close(&a);
     hmi_audio_init(&a, 0, 1000);
     hmi_audio_set_streams(&a, 1u << HA_MEDIA, 100);
@@ -3275,6 +3371,7 @@ int main(int argc, char **argv)
         nvss_tests();
     }
     nvaudio_tests();
+    voice_message_audio_tests();
     hid_tests();
     ctl_tests();
     modes_tests();

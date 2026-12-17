@@ -253,6 +253,10 @@ public final class TestCp {
         screenEcho();
         oemIcon();
         audioExchange();
+        audioVoiceMessage();
+        audioReask();
+        audioReaskCarOwns();
+        audioReaskPending();
         audioOverUdp();
         hotspot();
         killSwitch();
@@ -830,6 +834,156 @@ public final class TestCp {
                 && !e.cpr.onAudio("WLAUDIO 1 1 want media on extra x y z w"), "malformed datagrams ignored");
         check(CpRuntime.effective((1 << 1) | (1 << 2)) == 1 && CpRuntime.effective((1 << 4) | (1 << 2)) == 4
                 && CpRuntime.effective(0) == 0, "priority phone > speech > alert > media");
+    }
+
+    /** Issue #11 tester 2026-12-16: music paused, a WhatsApp voice message recorded (stream 100 with the microphone, audioType
+     *  "default" -> media) and played, music resumed: silent, chimes (stream 101, no grant needed) audible. Every media want
+     *  after an all-off must ask the HMI again (updateMainAudioType(media)) and
+     *  pass the answer on; overlapping streams of the same kind ask nothing new and keep the grant. */
+    static void audioVoiceMessage() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B.replace("audio=car", "audio=phone"));
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        // music (102)
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "music: updateMainAudioType(media)");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cmds().endsWith("audio granted media 1"), "music: granted");
+        // paused: the phone tears 102 down after a while, the phone keeps audio=phone in its modes
+        e.cpr.onAudio("WLAUDIO 1 2 want media off");
+        e.step();
+        check(e.ev().endsWith("cp audioType 0") && e.cpr.granted() == 0, "pause: type none, nothing granted");
+        e.cmds();
+        // voice message: stream 100 "default" (media) with the microphone
+        e.cpr.onAudio("WLAUDIO 1 3 want media on");
+        e.step();
+        String ev = e.ev();
+        check(ev.endsWith("cp audioType 2"), "recording: updateMainAudioType(media) again (" + ev + ")");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cmds().endsWith("audio granted media 3") && e.cpr.granted() == 2, "recording: granted media");
+        // music resumed while the voice message stream is still open: same kind, nothing new asked, the grant stays
+        e.cpr.onAudio("WLAUDIO 1 4 want media on");
+        e.step();
+        check(e.ev().isEmpty() && e.cmds().endsWith("audio granted media 4"), "resume overlapping: nothing asked, still granted");
+        // the 100 stream ends after 102 started: the set stays {media}
+        e.cpr.onAudio("WLAUDIO 1 5 wants media");
+        e.step();
+        check(e.ev().isEmpty() && e.cpr.granted() == 2, "100 ended, 102 plays: still media, still granted");
+        // the other order: everything off between the voice message and the music
+        e.cpr.onAudio("WLAUDIO 1 6 wants none");
+        e.step();
+        check(e.ev().endsWith("cp audioType 0"), "all off again: type none");
+        e.cmds();
+        e.cpr.onAudio("WLAUDIO 1 7 want media on");
+        e.step();
+        ev = e.ev();
+        check(ev.endsWith("cp audioType 2"), "resume after all off: asked again (" + ev + ")");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cmds().endsWith("audio granted media 7"), "resume after all off: granted again");
+    }
+
+    /** Issue #11 tester 2026-12-16: the HMI refused (or did not answer) a media request; the kind stays media, so before the fix
+     *  nothing was asked again and the music stayed silent. Now: asked again after AUDIO_TIMEOUT_MS + AUDIO_REASK_MS (then
+     *  doubling), at once on a new stream's "want ... on", never while granted. */
+    static void audioReask() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B.replace("audio=car", "audio=phone"));
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "reask: asked for media");
+        e.standIn().responseUpdateMainAudioType(0);
+        e.step();
+        check(e.cmds().endsWith("audio granted none 1") && e.cpr.granted() == 0, "reask: the HMI refused");
+        e.run(8000);
+        check(e.ev().isEmpty(), "reask: not before 10 s after the request");
+        e.run(2500);
+        check(e.ev().equals("cp audioType 2") && e.logText().contains("asked again: granted none"), "reask: asked again after 10 s");
+        e.run(5500);
+        check(e.cpr.granted() == 0 && e.cmds().contains("audio granted none"), "reask: no answer within 5 s: still not granted");
+        e.ev();
+        e.cpr.onAudio("WLAUDIO 1 2 want media on");
+        e.step();
+        check(e.ev().equals("cp audioType 2") && e.logText().contains("(a new stream)"), "reask: a new media stream asks again at once");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.step();
+        check(e.cpr.granted() == 2 && e.cmds().endsWith("audio granted media 2"), "reask: granted now");
+        e.cpr.onAudio("WLAUDIO 1 3 want media on");
+        e.step();
+        check(e.ev().isEmpty(), "reask: a new stream within 2 s of the last request: not asked at once (review M2)");
+        e.run(2000);
+        check(e.ev().equals("cp audioType 2"), "reask: ... but kept and asked once 2 s passed (re-review M1)");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.run(30000);
+        check(e.ev().isEmpty(), "reask: granted: not asked again by time");
+        e.cpr.onAudio("WLAUDIO 1 4 want media on");
+        e.step();
+        check(e.ev().equals("cp audioType 2"), "reask: a new media stream asks again even when granted, as the factory does (review M1)");
+    }
+
+    /** Re-review M1/M2: a new stream's "want on" while a request is open (or within 2 s) is kept and asked once the request
+     *  ended; a repeated request that gets no answer keeps the earlier grant. */
+    static void audioReaskPending() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B.replace("audio=car", "audio=phone"));
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");   // the voice message's stream 100
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "pending: asked for media");
+        e.cpr.onAudio("WLAUDIO 1 2 want media on");   // the music's 102 while that request is still open
+        e.step();
+        check(e.ev().isEmpty(), "pending: not asked twice while a request is open");
+        e.standIn().responseUpdateMainAudioType(DSICarplay.AUDIOTYPE_MEDIA);
+        e.run(2500);
+        check(e.ev().equals("cp audioType 2") && e.logText().contains("(a new stream)"),
+                "pending: the new stream is asked for once the open request ended and 2 s passed, although granted");
+        e.cmds();
+        e.run(6000);                                    // no answer to the repeated request
+        check(e.cpr.granted() == 2 && !e.cmds().contains("audio granted none") && e.logText().contains("the grant stays"),
+                "pending: a repeated request without an answer keeps the grant");
+        e.run(30000);
+        check(e.ev().isEmpty(), "pending: granted, nothing more asked");
+    }
+
+    /** Review H1: the car uses main audio itself (its modes audio=car: a traffic announcement, a call on another phone):
+     *  a refused request is never repeated; once the phone owns main audio again, asked at once. */
+    static void audioReaskCarOwns() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.start();
+        e.ev();
+        e.cmds();
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(e.ev().endsWith("cp audioType 2"), "car owns: the first request goes out (as before)");
+        e.standIn().responseUpdateMainAudioType(0);
+        e.step();
+        e.run(70000);
+        e.cpr.onAudio("WLAUDIO 1 2 want media on");
+        e.run(3000);
+        check(!e.ev().contains("cp audioType"), "car owns: refused, not asked again for 70 s, not for a new stream either");
+        e.write(UP_B.replace("audio=car", "audio=phone"));
+        e.run(1000);
+        check(e.ev().contains("cp audioType 2") && e.logText().contains("asked again"),
+                "car owns: main audio back at the phone: asked at once");
     }
 
     static void audioOverUdp() throws Exception {

@@ -40,6 +40,10 @@ const char *hmi_audio_name(int kind);
 int hmi_audio_parse(const char *name); /* HA_* or -1; "none" = HA_NONE */
 /* The wants of the open streams (bit 1 << kind); one "want" datagram per kind that changed. */
 void hmi_audio_set_streams(hmi_audio *a, unsigned mask, uint64_t now_ms);
+/* A main audio stream of this kind started while the kind was wanted already (hmi_audio_set_streams sent nothing): "want KIND on"
+   once more, so wl checks the grant at once (issue #11 tester 2026-12-16: music silent after a voice message). Call it after
+   hmi_audio_set_streams. */
+void hmi_audio_stream_started(hmi_audio *a, int kind, uint64_t now_ms);
 /* ctl "audio want KIND on|off" (tests, diagnostics). 0 or -1 (kind). */
 int hmi_audio_manual(hmi_audio *a, int kind, int on, uint64_t now_ms);
 /* The refresh ("wants"): while anything is wanted, and three times after the set became empty. */

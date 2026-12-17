@@ -30,6 +30,12 @@ final class CpRuntime implements Runnable {
      *  requestModeChange, whose missing answer would block the HMI's DSI queue until its timeout. */
     static final int MODE_RESERVE = 16;
     static final long AUDIO_TIMEOUT_MS = 5000L;
+    /** Main audio wanted but not granted (the HMI answered otherwise, or not within AUDIO_TIMEOUT_MS): asked again this long
+     *  after the last request, doubling up to AUDIO_REASK_MAX_MS; at once when a new stream of that kind starts (issue #11
+     *  tester 2026-12-16: music silent after a voice message, nothing asked again because the kind stayed "media"). */
+    static final long AUDIO_REASK_MS = 5000L;
+    static final long AUDIO_REASK_MAX_MS = 60000L;
+    static final long AUDIO_NEWSTREAM_GAP_MS = 2000L;
     static final long HOTSPOT_PERIOD_MS = 2000L;
     static final long HOTSPOT_SETTLE_MS = 20000L;
     static final int HOTSPOT_MAX_TOGGLES = 2;
@@ -75,6 +81,8 @@ final class CpRuntime implements Runnable {
     private int wantMask;
     private String wantSeq = "0";
     private boolean wantEvent;
+    /** the kind of the last "want KIND on" not yet handled (0 none): a new stream of that kind */
+    private int wantOnKind;
     private String faultReason;
 
     // ---- poll thread only ----
@@ -97,6 +105,14 @@ final class CpRuntime implements Runnable {
     private int granted;
     private boolean audioPending;
     private long audioSince;
+    private long reaskMs = AUDIO_REASK_MS;
+    private boolean lastPhoneOwns;
+    /** poll thread: a new stream of this kind still to be asked for (kept until the gap and any open request allow it) */
+    private int pendingNew;
+    /** poll thread: main audio came back to the phone without a grant: ask at once when possible */
+    private boolean ownBackPending;
+    /** poll thread: the grant held when the open request went out (a repeated request that gets no answer keeps it) */
+    private int grantBeforeAsk;
     private boolean hsWant;
     private boolean hsDone;
     private boolean hsBroken;
@@ -267,7 +283,7 @@ final class CpRuntime implements Runnable {
             if (reg != null) {
                 modes(s, now);
                 oemUi(s, now);
-                audio(now);
+                audio(s, now);
             } else {
                 audioIdle();
             }
@@ -333,6 +349,9 @@ final class CpRuntime implements Runnable {
         showuiNext = 0;
         hmiHolds = false;
         sentType = 0;
+        pendingNew = 0;
+        ownBackPending = false;
+        grantBeforeAsk = 0;
         granted = 0;
         audioPending = false;
         Object r;
@@ -390,6 +409,9 @@ final class CpRuntime implements Runnable {
             sendGrant();
         }
         sentType = 0;
+        pendingNew = 0;
+        ownBackPending = false;
+        grantBeforeAsk = 0;
         lastModeKey = null;
         echoKind = ECHO_NONE;
         hmiHolds = false;
@@ -669,8 +691,8 @@ final class CpRuntime implements Runnable {
 
     /** The audio grant exchange: wants from airplayd -> updateMainAudioType -> the HMI's responseUpdateMainAudioType ->
      *  "audio granted KIND SEQ" to airplayd. */
-    private void audio(long now) {
-        int mask, answer;
+    private void audio(Session s, long now) {
+        int mask, answer, onKind;
         boolean st, event;
         String seq;
         DSIListener l;
@@ -681,11 +703,24 @@ final class CpRuntime implements Runnable {
             st = started;
             event = wantEvent;
             wantEvent = false;
+            onKind = wantOnKind;
+            wantOnKind = 0;
             seq = wantSeq;
             l = listener;
         }
+        // review H1: asked again only while the phone's modes say it owns main audio; the car's own use (a traffic
+        // announcement, a call on another phone, its navigation prompt) is never interrupted by a repeated request
+        boolean phoneOwns = s != null && "phone".equals(s.audio);
+        if (phoneOwns && !lastPhoneOwns) {
+            ownBackPending = true;
+            reaskMs = AUDIO_REASK_MS;
+        }
+        if (!phoneOwns) ownBackPending = false;
+        lastPhoneOwns = phoneOwns;
+        if (onKind != 0) pendingNew = onKind;
         if (answer >= 0) {
             granted = answer;
+            if (answer == sentType) reaskMs = AUDIO_REASK_MS;
             audioPending = false;
             log("HMI audio answer: ".concat(KIND[answer]));
             sendGrant();
@@ -699,11 +734,32 @@ final class CpRuntime implements Runnable {
             return;
         }
         int eff = effective(mask);
-        if (eff != sentType) {
+        // a new stream of the wanted kind asks again even when granted, as the factory receiver asks before every main audio
+        // open (review M1), but not within AUDIO_NEWSTREAM_GAP_MS of the last request (review M2: no burst); the timer and the
+        // audio coming back to the phone ask again only while not granted
+        if (pendingNew != 0 && pendingNew != eff) pendingNew = 0; // the wanted kind changed: that asks anyway
+        boolean newStream = pendingNew != 0 && (now - audioSince >= AUDIO_NEWSTREAM_GAP_MS || now < audioSince);
+        boolean ownBack = ownBackPending && granted != eff;
+        boolean reask = eff != 0 && eff == sentType && !audioPending && phoneOwns
+                && (newStream || (granted != eff && (ownBack || now - audioSince >= AUDIO_TIMEOUT_MS + reaskMs || now < audioSince)));
+        if (eff != sentType || reask) {
             try {
+                grantBeforeAsk = granted;
                 port.updateMainAudioType(l, eff);
-                log(new StringBuffer("updateMainAudioType(").append(eff).append(" ").append(KIND[eff]).append(", 1) seq ")
-                        .append(seq).toString());
+                pendingNew = 0;
+                ownBackPending = false;
+                if (reask) {
+                    log(new StringBuffer("updateMainAudioType(").append(eff).append(" ").append(KIND[eff])
+                            .append(", 1) asked again: granted ").append(KIND[granted])
+                            .append(newStream ? " (a new stream)" : ownBack ? " (main audio back at the phone)" : "")
+                            .append(", next check in ").append((AUDIO_TIMEOUT_MS + Math.min(reaskMs * 2, AUDIO_REASK_MAX_MS)) / 1000)
+                            .append(" s, seq ").append(seq).toString());
+                    reaskMs = Math.min(reaskMs * 2, AUDIO_REASK_MAX_MS);
+                } else {
+                    log(new StringBuffer("updateMainAudioType(").append(eff).append(" ").append(KIND[eff]).append(", 1) seq ")
+                            .append(seq).toString());
+                    reaskMs = AUDIO_REASK_MS;
+                }
                 sentType = eff;
                 audioPending = eff != 0;
                 audioSince = now;
@@ -718,10 +774,16 @@ final class CpRuntime implements Runnable {
         }
         if (audioPending && (now - audioSince > AUDIO_TIMEOUT_MS || now < audioSince)) {
             audioPending = false;
-            granted = 0;
-            log("HMI did not answer updateMainAudioType(".concat(KIND[sentType]).concat(") within 5 s: not granted"));
-            sendGrant();
-            event = false;
+            if (grantBeforeAsk == sentType && sentType != 0) {
+                // a repeated request while granted got no answer: the HMI may not answer when the source is at the device
+                // already; the grant stays (re-review M2)
+                log("HMI did not answer the repeated updateMainAudioType(".concat(KIND[sentType]).concat(") within 5 s: the grant stays"));
+            } else {
+                granted = 0;
+                log("HMI did not answer updateMainAudioType(".concat(KIND[sentType]).concat(") within 5 s: not granted"));
+                sendGrant();
+                event = false;
+            }
         }
         if (event && !audioPending) sendGrant();
     }
@@ -731,6 +793,7 @@ final class CpRuntime implements Runnable {
         synchronized (lock) {
             event = wantEvent;
             wantEvent = false;
+            wantOnKind = 0;
             audioAnswer = -1;
         }
         if (event) {
@@ -964,11 +1027,13 @@ final class CpRuntime implements Runnable {
         synchronized (lock) {
             mask = wantMask;
         }
+        int on = 0;
         if (w[3].equals("want") && w.length == 6) {
             int k = kind(w[4]);
             if (k <= 0 || !(w[5].equals("on") || w[5].equals("off"))) return false;
             mask = w[5].equals("on") ? mask | (1 << k) : mask & ~(1 << k);
             event = true;
+            on = w[5].equals("on") ? k : 0;
         } else if (w[3].equals("wants") && w.length == 5) {
             mask = 0;
             if (!w[4].equals("none")) {
@@ -992,6 +1057,7 @@ final class CpRuntime implements Runnable {
                 wantSeq = w[2];
             }
             wantEvent |= event;
+            if (on != 0) wantOnKind = on;
         }
         return true;
     }

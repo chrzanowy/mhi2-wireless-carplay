@@ -14,18 +14,28 @@
 #include "ap_net.h"
 #include "frame.h"
 
-/* the queue holds one whole iAPSendMessage (an iAP2 packet of up to 65 535 B plus plist and request head) next to the small
-   commands; EV_PEND_RESERVE of it stays free for those (HID, keyframes, modes): iAP2 traffic never crowds them out */
+/* the queue (pend) holds the plist bodies of the commands not sealed yet, each behind a 5-byte entry head (flags, length); the
+   request line, headers and CSeq are written when a command is sealed, so CSeq stays gapless whatever is dropped from pend.
+   pend holds one whole iAPSendMessage (an iAP2 packet of up to 65 535 B plus plist) next to the small commands; EV_PEND_RESERVE of
+   it stays free for those (HID, keyframes, modes): iAP2 traffic never crowds them out */
 #define EV_PEND_CAP 98304u
 #define EV_PEND_RESERVE 8192u
 #define EV_OUT_CAP 81920u
+/* commands are sealed into out only while it holds less than this (one command may go over it): on a slow channel the commands
+   wait in pend, where the stale ones can still be dropped, not sealed (sealed bytes can never be dropped: the nonces count) */
+#define EV_OUT_SOFT 16384u
+/* stale commands give way only to a newer one of the same kind for the same target (review M1: a lone touch release or night mode
+   change is never dropped): forceKeyFrame per display and setNightMode keep only the newest in pend; hidSendReport (each report is
+   the device's whole state) drops an older report of the same device only while the HID reports hold more than this many bytes */
+#define EV_DROP_PEND_MAX 4096u
+#define EV_ENT_HEAD 9u /* flags, body length (4), target key (4) */
 #define EV_IN_CAP 16384u
 #define EV_IAP_MAX 65535u
 /* fairness: iAPSendMessage requests waiting in pend (not yet sealed into out) may hold at most EV_IAP_PEND_MAX bytes, or one
    request of any size up to the largest packet when none waits: a HID report, keyframe or modes command queued behind them
    waits for at most that much iAP data, not for the whole queue */
 #define EV_IAP_PEND_MAX 16384u
-#define EV_IAP_RING 128u           /* iAP requests tracked in pend (more = no room) */
+#define EV_IAP_RING 128u           /* iAP requests in pend at most (more = no room) */
 #define EV_CSEQ_MAP 4096u          /* CSeq values remembered as iAPSendMessage or not (for the replies) */
 #define EV_IAP_BAD_LOG_MS 30000u   /* non-200 replies to iAPSendMessage: the first logged, then a summary at most this often */
 
@@ -49,12 +59,16 @@ typedef struct {
     int last_status;
     unsigned sent, replies, bad_replies, dropped, requests_in, connects, refused;
     unsigned long iap_sent; /* iAPSendMessage commands queued (part of sent once sealed) */
-    /* iAP requests in pend: stream position (pend_out + plen right after it was queued) where each one ends, and its length */
-    uint64_t pend_out;      /* bytes moved from pend to out since the queue was emptied */
-    uint64_t iap_end[EV_IAP_RING];
-    size_t iap_len[EV_IAP_RING];
-    unsigned iap_head, iap_cnt;
-    size_t iap_pend;        /* bytes of iAP requests in pend */
+    unsigned iap_cnt;       /* iAP requests in pend */
+    size_t iap_pend;        /* bytes of iAP entries in pend */
+    size_t drop_pend;       /* bytes of hidSendReport entries in pend */
+    unsigned long dropped_old; /* droppable commands removed from pend unsent (the oldest, for a newer one) */
+    int drop_logged;        /* the first such drop on this connection was logged */
+    /* the channel is lost for good (the phone cannot reopen it: one connection per pair-verify): when (0 = not lost) and why.
+       Set when the phone closes it, when we drop it (bad frame or message, send error, input overflow) and when it stalls. */
+    uint64_t lost_ns;
+    char lost_why[64];
+    uint64_t out_wait_ns;   /* out holds bytes the socket did not take since then (0 = out empty or moving) */
     uint8_t iap_cseq[EV_CSEQ_MAP / 8]; /* bit set = that CSeq (mod EV_CSEQ_MAP) was an iAPSendMessage */
     unsigned long iap_bad, iap_bad_unlogged; /* non-200 replies to iAPSendMessage: all, not yet in a log line */
     int iap_bad_last;
@@ -83,6 +97,9 @@ int events_hid_report(ap_events *e, uint32_t hid_uid, const uint8_t *report, siz
 /* requestSiri with params.siriAction: 2 = button down, 3 = button up (LIVI sends 2 then 3 for a click) */
 enum { EV_SIRI_DOWN = 2, EV_SIRI_UP = 3 };
 int events_request_siri(ap_events *e, unsigned action);
+/* changeMapZoomLevel {zoomDirection 0 = in / 1 = out, uuid: the display} (LIVI e4b4430): the steering-wheel zoom for the map on
+   the alt display (issue #13). Never dropped as stale. */
+int events_change_map_zoom(ap_events *e, int zoom_in, const char *display_uuid);
 /* iAPSendMessage {type, params: {data: <one iAP2 link packet>}} (iaps.h). Only on a keyed channel. Never waits for the reply of the
    previous one (the replies are read and discarded by the channel reader). 0 queued, 1 no room now (nothing queued: try again once
    the channel drained), -1 not possible (channel not connected, packet too large, plist error). Not logged per packet. */
@@ -91,4 +108,7 @@ int events_iap_send(ap_events *e, const uint8_t *pkt, size_t n);
    calls it when it closes; the channel itself does it at most every EV_IAP_BAD_LOG_MS. */
 void events_iap_report(ap_events *e, uint64_t now);
 void events_add_poll(ap_events *e, ap_pollset *ps);
+/* Stall check (ctrl_conn tick): bytes waited in out for stall_ms with nothing taken by the socket -> the channel is dropped and
+   marked lost ("stalled"). stall_ms 0 = off. */
+void events_check(ap_events *e, uint64_t now, unsigned stall_ms);
 #endif

@@ -94,6 +94,17 @@ void hmi_audio_set_streams(hmi_audio *a, unsigned mask, uint64_t now_ms)
     announce(a, now_ms);
 }
 
+void hmi_audio_stream_started(hmi_audio *a, int kind, uint64_t now_ms)
+{
+    char t[96];
+    if (kind <= HA_NONE || kind >= HA_KINDS || !(wants(a) & (1u << kind)) || !(a->sent & (1u << kind)))
+        return;
+    /* the kind was wanted already (announce sent nothing): "want ... on" again, so wl checks the grant at once */
+    snprintf(t, sizeof t, "WLAUDIO 1 %lu want %s on\n", ++a->seq, NAMES[kind]);
+    send_text(a, t, now_ms);
+    wlcp_log(WL_INFO, "hmi audio: want %s on again: a new stream of that kind (seq %lu)", NAMES[kind], a->seq);
+}
+
 int hmi_audio_manual(hmi_audio *a, int kind, int on, uint64_t now_ms)
 {
     if (kind <= HA_NONE || kind >= HA_KINDS)

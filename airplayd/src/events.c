@@ -6,6 +6,7 @@
 #include "events.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -30,6 +31,27 @@ static void drop_conn(ap_events *e)
     e->fd = -1;
     e->keyed = 0;
     e->olen = e->ilen = e->plainlen = 0;
+    e->out_wait_ns = 0;
+}
+
+/* the channel is gone for good on this pair-verify: the phone cannot open it again (one connection per pair-verify), so the
+   session has no touch, no keyframe requests, no night mode any more; ctrl_conn ends it after events_lost_end_s */
+static void mark_lost(ap_events *e, uint64_t now, const char *why)
+{
+    if (e->lost_ns)
+        return;
+    e->lost_ns = now ? now : 1;
+    snprintf(e->lost_why, sizeof e->lost_why, "%s", why);
+}
+
+/* fail fast: a frame that does not open, a message that does not parse, a send error or an overflow cannot be skipped (the
+   stream nonces count on, the next message's start is unknown): drop the channel and mark it lost */
+static void fail(ap_events *e, uint64_t now, const char *why)
+{
+    wlcp_log(WL_WARN, "events: %s, channel dropped (sent %u, replies %u, %lu stale commands dropped)", why, e->sent, e->replies,
+             e->dropped_old);
+    drop_conn(e);
+    mark_lost(e, now, why);
 }
 
 int events_open(ap_events *e, const char *addr, unsigned port, uint32_t peer_ip, const uint8_t shared[32])
@@ -40,6 +62,8 @@ int events_open(ap_events *e, const char *addr, unsigned port, uint32_t peer_ip,
         return -1;
     e->peer_ip = peer_ip;
     memcpy(e->shared, shared, 32);
+    if (e->keyed_once) /* review M2: a new session SETUP on the same pair-verify: the phone's new connection will be refused */
+        mark_lost(e, ap_now_ns(), "cannot be reopened on this pair-verify (a second session SETUP)");
     return 0;
 }
 
@@ -53,45 +77,14 @@ void events_close(ap_events *e)
     memset(&e->rd, 0, sizeof e->rd);
     memset(&e->wr, 0, sizeof e->wr);
     e->plen = 0;
-    e->pend_out = 0;
-    e->iap_head = e->iap_cnt = 0;
+    e->iap_cnt = 0;
     e->iap_pend = 0;
+    e->drop_pend = 0;
+    e->lost_ns = 0;
+    e->lost_why[0] = 0;
 }
 
 int events_connected(const ap_events *e) { return e->fd >= 0 && e->keyed; }
-
-/* seal as much of the pending plaintext as fits into out (whole messages only) */
-static void seal_pending(ap_events *e)
-{
-    size_t off = 0;
-    while (off < e->plen) {
-        rtsp_msg m;
-        long r;
-        size_t need;
-        if (rtsp_parse(e->pend + off, e->plen - off, EV_PEND_CAP, &m) != RTSP_OK)
-            break; /* cannot happen: we queue whole messages */
-        need = m.total + (m.total / FRAME_HAP_MAX_PLAIN + 1) * FRAME_OVERHEAD;
-        if (need > EV_OUT_CAP - e->olen)
-            break;
-        r = frame_seal_stream(&e->wr, e->pend + off, m.total, e->out + e->olen, EV_OUT_CAP - e->olen);
-        if (r < 0)
-            break;
-        e->olen += (size_t)r;
-        off += m.total;
-        e->sent++;
-    }
-    if (off) {
-        memmove(e->pend, e->pend + off, e->plen - off);
-        e->plen -= off;
-        e->pend_out += off;
-        /* iAP requests that went out with it */
-        while (e->iap_cnt && e->iap_end[e->iap_head] <= e->pend_out) {
-            e->iap_pend -= e->iap_len[e->iap_head];
-            e->iap_head = (e->iap_head + 1) % EV_IAP_RING;
-            e->iap_cnt--;
-        }
-    }
-}
 
 static void cseq_mark(ap_events *e, unsigned long cseq, int iap)
 {
@@ -106,6 +99,103 @@ static int cseq_is_iap(const ap_events *e, unsigned long cseq)
 {
     unsigned b = (unsigned)(cseq % EV_CSEQ_MAP);
     return (e->iap_cseq[b / 8] >> (b % 8)) & 1;
+}
+
+/* pend entries: flags (1 byte), body length (4 bytes, little endian), target key (4 bytes), plist body */
+enum { ENT_IAP = 1, ENT_HID = 2, ENT_KF = 4, ENT_NIGHT = 8 };
+
+static uint32_t ent_key(const uint8_t *h)
+{
+    return (uint32_t)h[5] | (uint32_t)h[6] << 8 | (uint32_t)h[7] << 16 | (uint32_t)h[8] << 24;
+}
+
+static size_t ent_len(const uint8_t *h)
+{
+    return (size_t)h[1] | (size_t)h[2] << 8 | (size_t)h[3] << 16 | (size_t)h[4] << 24;
+}
+
+static uint8_t g_req[EV_IAP_MAX + 1024];
+
+/* seal pending commands into out, whole requests only, while out holds less than EV_OUT_SOFT (one may go over it); each gets its
+   CSeq now, so the CSeq sequence the phone sees has no gaps whatever was dropped from pend */
+static void seal_pending(ap_events *e)
+{
+    size_t off = 0;
+    while (off < e->plen && e->olen < EV_OUT_SOFT) {
+        uint8_t fl = e->pend[off];
+        size_t bl = ent_len(e->pend + off), need;
+        int n = rtsp_write_request(g_req, sizeof g_req, "POST", "/command", "RTSP/1.0", e->cseq + 1, NULL, PLIST_TYPE,
+                                   e->pend + off + EV_ENT_HEAD, bl);
+        long r;
+        if (n < 0)
+            break; /* cannot happen: g_req holds the largest body */
+        need = (size_t)n + ((size_t)n / FRAME_HAP_MAX_PLAIN + 1) * FRAME_OVERHEAD;
+        if (need > EV_OUT_CAP - e->olen)
+            break;
+        r = frame_seal_stream(&e->wr, g_req, (size_t)n, e->out + e->olen, EV_OUT_CAP - e->olen);
+        if (r < 0)
+            break;
+        e->cseq++;
+        cseq_mark(e, e->cseq, fl & ENT_IAP);
+        e->olen += (size_t)r;
+        off += EV_ENT_HEAD + bl;
+        e->sent++;
+        if (fl & ENT_IAP) {
+            e->iap_pend -= EV_ENT_HEAD + bl;
+            e->iap_cnt--;
+        }
+        if (fl & ENT_HID)
+            e->drop_pend -= EV_ENT_HEAD + bl;
+    }
+    if (off) {
+        memmove(e->pend, e->pend + off, e->plen - off);
+        e->plen -= off;
+    }
+}
+
+static void remove_at(ap_events *e, size_t off)
+{
+    size_t el = EV_ENT_HEAD + ent_len(e->pend + off);
+    if (e->pend[off] & ENT_HID)
+        e->drop_pend -= el;
+    memmove(e->pend + off, e->pend + off + el, e->plen - off - el);
+    e->plen -= el;
+    e->dropped_old++;
+}
+
+/* the offset of the oldest entry of this kind and key in pend (the caller queues a newer one of the same); -1 none */
+static long stale_of(const ap_events *e, uint8_t kind, uint32_t key)
+{
+    size_t off = 0;
+    while (off < e->plen) {
+        const uint8_t *h = e->pend + off;
+        if ((h[0] & kind) && ent_key(h) == key)
+            return (long)off;
+        off += EV_ENT_HEAD + ent_len(h);
+    }
+    return -1;
+}
+
+static void enqueue(ap_events *e, uint8_t fl, uint32_t key, const uint8_t *body, size_t n)
+{
+    uint8_t *h = e->pend + e->plen;
+    h[0] = fl;
+    h[1] = (uint8_t)n;
+    h[2] = (uint8_t)(n >> 8);
+    h[3] = (uint8_t)(n >> 16);
+    h[4] = (uint8_t)(n >> 24);
+    h[5] = (uint8_t)key;
+    h[6] = (uint8_t)(key >> 8);
+    h[7] = (uint8_t)(key >> 16);
+    h[8] = (uint8_t)(key >> 24);
+    memcpy(h + EV_ENT_HEAD, body, n);
+    e->plen += EV_ENT_HEAD + n;
+    if (fl & ENT_IAP) {
+        e->iap_pend += EV_ENT_HEAD + n;
+        e->iap_cnt++;
+    }
+    if (fl & ENT_HID)
+        e->drop_pend += EV_ENT_HEAD + n;
 }
 
 void events_iap_report(ap_events *e, uint64_t now)
@@ -139,37 +229,68 @@ static void flush(ap_events *e)
     while (e->fd >= 0 && e->olen) {
         ssize_t n = send(e->fd, e->out, e->olen, 0);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                if (!e->out_wait_ns)
+                    e->out_wait_ns = ap_now_ns();
                 return;
-            wlcp_log(WL_WARN, "events: send failed (errno %d), channel dropped", errno);
-            drop_conn(e);
+            }
+            {
+                char why[48];
+                snprintf(why, sizeof why, "send failed (errno %d)", errno);
+                fail(e, ap_now_ns(), why);
+            }
             return;
         }
+        e->out_wait_ns = 0;
         memmove(e->out, e->out + n, e->olen - (size_t)n);
         e->olen -= (size_t)n;
         if (e->plen)
             seal_pending(e);
     }
+    if (e->fd >= 0 && e->plen)
+        seal_pending(e); /* out emptied below EV_OUT_SOFT: more of pend goes in (sent with the next POLLOUT) */
+    if (e->fd >= 0 && e->olen && !e->out_wait_ns)
+        e->out_wait_ns = ap_now_ns();
 }
 
-int events_send_plist(ap_events *e, const uint8_t *plist, size_t n)
+static void drop_note(ap_events *e)
 {
-    int len;
+    if (!e->drop_logged && e->fd >= 0) {
+        e->drop_logged = 1;
+        wlcp_log(WL_WARN, "%s", "events: the phone takes the commands slower than they come: stale keyframe / night mode / touch "
+                                "commands give way to a newer one of the same kind and target (counted, summed up when the channel ends)");
+    }
+}
+
+/* kind: 0 (never dropped), ENT_HID, ENT_KF or ENT_NIGHT with the target key */
+static int queue_cmd(ap_events *e, const uint8_t *plist, size_t n, uint8_t kind, uint32_t key)
+{
+    size_t el = EV_ENT_HEAD + n;
+    long off;
     if (e->lfd < 0 && e->fd < 0) {
         e->dropped++;
         return -1;
     }
-    e->cseq++;
-    len = rtsp_write_request(e->pend + e->plen, EV_PEND_CAP - e->plen, "POST", "/command", "RTSP/1.0", e->cseq, NULL, PLIST_TYPE,
-                             plist, n);
-    if (len < 0) {
-        e->cseq--;
+    if (e->lost_ns) { /* nothing reaches the phone any more; the session ends shortly (review L3) */
+        e->dropped++;
+        return -1;
+    }
+    if (kind == ENT_KF || kind == ENT_NIGHT)
+        while ((off = stale_of(e, kind, key)) >= 0) {
+            remove_at(e, (size_t)off);
+            drop_note(e);
+        }
+    if (kind == ENT_HID)
+        while ((e->drop_pend + el > EV_DROP_PEND_MAX || e->plen + el > EV_PEND_CAP) && (off = stale_of(e, ENT_HID, key)) >= 0) {
+            remove_at(e, (size_t)off);
+            drop_note(e);
+        }
+    if (e->plen + el > EV_PEND_CAP) {
         e->dropped++;
         wlcp_log(WL_WARN, "events: queue full, command dropped (%lu bytes)", (unsigned long)n);
         return -1;
     }
-    cseq_mark(e, e->cseq, 0);
-    e->plen += (size_t)len;
+    enqueue(e, kind, key, plist, n);
     if (events_connected(e)) {
         seal_pending(e);
         flush(e);
@@ -177,11 +298,13 @@ int events_send_plist(ap_events *e, const uint8_t *plist, size_t n)
     return 0;
 }
 
+int events_send_plist(ap_events *e, const uint8_t *plist, size_t n) { return queue_cmd(e, plist, n, 0, 0); }
+
 static bpw_node g_nodes[64];
 static char g_arena[256];
 static uint8_t g_plist[2048];
 
-static int send_built(ap_events *e, bp_writer *w, uint32_t root, const char *what)
+static int send_built(ap_events *e, bp_writer *w, uint32_t root, const char *what, uint8_t kind, uint32_t key)
 {
     long n = bpw_serialize(w, root, g_plist, sizeof g_plist);
     if (n < 0) {
@@ -192,8 +315,19 @@ static int send_built(ap_events *e, bp_writer *w, uint32_t root, const char *wha
        the statistics, not logged one by one: at the unit's log_level 3 they pushed the session start out of airplayd.log
        within 5 minutes (car test 2026-12-13). Every other event (setNightMode, requestUI, changeModes, ...) stays visible. */
     if (strcmp(what, "forceKeyFrame") && strcmp(what, "hidSendReport"))
-        wlcp_log(WL_DEBUG, "events: > %s (%ld bytes, cseq %lu)", what, n, e->cseq + 1);
-    return events_send_plist(e, g_plist, (size_t)n);
+        wlcp_log(WL_DEBUG, "events: > %s (%ld bytes)", what, n); /* the CSeq is given when it is sealed (review L1) */
+    return queue_cmd(e, g_plist, (size_t)n, kind, key);
+}
+
+/* the display a keyframe request is for: FNV-1a of its uuid (0 = the main display, no uuid) */
+static uint32_t key_of(const char *uuid)
+{
+    uint32_t h = 2166136261u;
+    if (!uuid)
+        return 0;
+    for (; *uuid; uuid++)
+        h = (h ^ (uint8_t)*uuid) * 16777619u;
+    return h | 1u;
 }
 
 int events_force_keyframe(ap_events *e, const char *uuid)
@@ -207,7 +341,7 @@ int events_force_keyframe(ap_events *e, const char *uuid)
     if (uuid)
         bpw_put_str(&w, p, "uuid", uuid);
     bpw_put(&w, r, "params", p);
-    return send_built(e, &w, r, "forceKeyFrame");
+    return send_built(e, &w, r, "forceKeyFrame", ENT_KF, key_of(uuid));
 }
 
 int events_request_ui(ap_events *e, const char *url)
@@ -222,7 +356,7 @@ int events_request_ui(ap_events *e, const char *url)
         bpw_put_str(&w, p, "url", url);
         bpw_put(&w, r, "params", p);
     }
-    return send_built(e, &w, r, "requestUI");
+    return send_built(e, &w, r, "requestUI", 0, 0);
 }
 
 int events_set_night_mode(ap_events *e, int night)
@@ -235,7 +369,7 @@ int events_set_night_mode(ap_events *e, int night)
     p = bpw_dict(&w);
     bpw_put_bool(&w, p, "nightMode", night);
     bpw_put(&w, r, "params", p);
-    return send_built(e, &w, r, "setNightMode");
+    return send_built(e, &w, r, "setNightMode", ENT_NIGHT, 1);
 }
 
 int events_change_modes(ap_events *e, const ap_mode_req *q, unsigned n)
@@ -264,7 +398,7 @@ int events_change_modes(ap_events *e, const ap_mode_req *q, unsigned n)
     }
     bpw_put(&w, p, "resources", arr);
     bpw_put(&w, r, "params", p);
-    return send_built(e, &w, r, "changeModes");
+    return send_built(e, &w, r, "changeModes", 0, 0);
 }
 
 int events_hid_report(ap_events *e, uint32_t uid, const uint8_t *report, size_t n)
@@ -276,7 +410,7 @@ int events_hid_report(ap_events *e, uint32_t uid, const uint8_t *report, size_t 
     bpw_put_str(&w, r, "type", "hidSendReport");
     bpw_put_str(&w, r, "uuid", bpw_printf(&w, "%x", (unsigned)uid));
     bpw_put_data(&w, r, "hidReport", report, n);
-    return send_built(e, &w, r, "hidSendReport");
+    return send_built(e, &w, r, "hidSendReport", ENT_HID, uid);
 }
 
 int events_request_siri(ap_events *e, unsigned action)
@@ -289,7 +423,22 @@ int events_request_siri(ap_events *e, unsigned action)
     p = bpw_dict(&w);
     bpw_put_uint(&w, p, "siriAction", action);
     bpw_put(&w, r, "params", p);
-    return send_built(e, &w, r, "requestSiri");
+    return send_built(e, &w, r, "requestSiri", 0, 0);
+}
+
+int events_change_map_zoom(ap_events *e, int zoom_in, const char *uuid)
+{
+    bp_writer w;
+    uint32_t r, p;
+    bpw_init(&w, g_nodes, 64, g_arena, sizeof g_arena);
+    r = bpw_dict(&w);
+    bpw_put_str(&w, r, "type", "changeMapZoomLevel");
+    p = bpw_dict(&w);
+    bpw_put_uint(&w, p, "zoomDirection", zoom_in ? 0u : 1u);
+    if (uuid)
+        bpw_put_str(&w, p, "uuid", uuid);
+    bpw_put(&w, r, "params", p);
+    return send_built(e, &w, r, "changeMapZoomLevel", 0, 0);
 }
 
 static bpw_node g_inodes[8];
@@ -301,13 +450,11 @@ int events_iap_send(ap_events *e, const uint8_t *pkt, size_t n)
     bp_writer w;
     uint32_t r, p;
     long len;
-    int q;
-    const size_t head = 256; /* request line and headers, generous */
     if (!events_connected(e) || n > EV_IAP_MAX)
         return -1;
     /* checked before the plist is built: a stalled link asks again every loop round */
-    if (e->plen + n + 128 + head > EV_PEND_CAP - EV_PEND_RESERVE || e->iap_cnt >= EV_IAP_RING ||
-        (e->iap_pend && e->iap_pend + n + 128 + head > EV_IAP_PEND_MAX))
+    if (e->plen + n + 128 + EV_ENT_HEAD > EV_PEND_CAP - EV_PEND_RESERVE || e->iap_cnt >= EV_IAP_RING ||
+        (e->iap_pend && e->iap_pend + n + 128 + EV_ENT_HEAD > EV_IAP_PEND_MAX))
         return 1;
     bpw_init(&w, g_inodes, 8, g_iarena, sizeof g_iarena);
     r = bpw_dict(&w);
@@ -318,25 +465,10 @@ int events_iap_send(ap_events *e, const uint8_t *pkt, size_t n)
     len = bpw_serialize(&w, r, g_iplist, sizeof g_iplist);
     if (len < 0)
         return -1;
-    if (e->plen + (size_t)len + head > EV_PEND_CAP - EV_PEND_RESERVE ||
-        (e->iap_pend && e->iap_pend + (size_t)len + head > EV_IAP_PEND_MAX))
+    if (e->plen + (size_t)len + EV_ENT_HEAD > EV_PEND_CAP - EV_PEND_RESERVE ||
+        (e->iap_pend && e->iap_pend + (size_t)len + EV_ENT_HEAD > EV_IAP_PEND_MAX))
         return 1;
-    e->cseq++;
-    q = rtsp_write_request(e->pend + e->plen, EV_PEND_CAP - e->plen, "POST", "/command", "RTSP/1.0", e->cseq, NULL, PLIST_TYPE,
-                           g_iplist, (size_t)len);
-    if (q < 0) {
-        e->cseq--;
-        return 1;
-    }
-    cseq_mark(e, e->cseq, 1);
-    e->plen += (size_t)q;
-    {
-        unsigned t = (e->iap_head + e->iap_cnt) % EV_IAP_RING;
-        e->iap_end[t] = e->pend_out + e->plen;
-        e->iap_len[t] = (size_t)q;
-        e->iap_cnt++;
-        e->iap_pend += (size_t)q;
-    }
+    enqueue(e, ENT_IAP, 0, g_iplist, (size_t)len);
     e->iap_sent++;
     seal_pending(e);
     flush(e);
@@ -382,6 +514,7 @@ static void on_accept(void *obj, int fd, short rev, uint64_t now)
     e->keyed = 1;
     e->keyed_once = 1;
     e->connects++;
+    e->drop_logged = 0;
     wlcp_log(WL_INFO, "events: phone connected from %s, %lu bytes queued", mask, (unsigned long)e->plen);
     seal_pending(e);
     flush(e);
@@ -396,8 +529,9 @@ static void handle_messages(ap_events *e, uint64_t now)
         if (r == RTSP_NEED_MORE)
             break;
         if (r != RTSP_OK) {
-            wlcp_log(WL_WARN, "events: bad message from the phone (%s), channel dropped", rtsp_strerror(r));
-            drop_conn(e);
+            char why[64];
+            snprintf(why, sizeof why, "bad message from the phone (%s)", rtsp_strerror(r));
+            fail(e, now, why);
             return;
         }
         if (m.is_response) {
@@ -450,9 +584,11 @@ static void on_conn(void *obj, int fd, short rev, uint64_t now)
     if (rev & (POLLIN | POLLHUP | POLLERR)) {
         ssize_t n = recv(e->fd, e->in + e->ilen, EV_IN_CAP - e->ilen, 0);
         if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-            wlcp_log(WL_INFO, "events: phone closed the event channel (sent %u, replies %u)", e->sent, e->replies);
+            wlcp_log(WL_INFO, "events: phone closed the event channel (sent %u, replies %u, %lu stale commands dropped)", e->sent,
+                     e->replies, e->dropped_old);
             drop_conn(e);
             e->closed_by_phone_ns = now ? now : 1;
+            mark_lost(e, now, "closed by the phone");
             return;
         }
         if (n < 0)
@@ -464,8 +600,9 @@ static void on_conn(void *obj, int fd, short rev, uint64_t now)
             if (r == FRAME_NEED_MORE)
                 break;
             if (r != FRAME_OK) {
-                wlcp_log(WL_WARN, "events: frame error %d, channel dropped", r);
-                drop_conn(e);
+                char why[48];
+                snprintf(why, sizeof why, "frame error %d (the stream cannot be resumed)", r);
+                fail(e, now, why);
                 return;
             }
             memmove(e->in, e->in + used, e->ilen - used);
@@ -473,8 +610,7 @@ static void on_conn(void *obj, int fd, short rev, uint64_t now)
             e->plainlen += pl;
         }
         if (e->ilen == EV_IN_CAP) {
-            wlcp_log(WL_WARN, "%s", "events: input overflow, channel dropped");
-            drop_conn(e);
+            fail(e, now, "input overflow");
             return;
         }
         handle_messages(e, now);
@@ -488,4 +624,15 @@ void events_add_poll(ap_events *e, ap_pollset *ps)
         pollset_add(ps, e->lfd, POLLIN, on_accept, e);
     if (e->fd >= 0)
         pollset_add(ps, e->fd, (short)(POLLIN | (e->olen ? POLLOUT : 0)), on_conn, e);
+}
+
+void events_check(ap_events *e, uint64_t now, unsigned stall_ms)
+{
+    if (!stall_ms || e->fd < 0 || !e->olen || !e->out_wait_ns || now < e->out_wait_ns)
+        return;
+    if (now - e->out_wait_ns >= (uint64_t)stall_ms * 1000000ull) {
+        char why[64];
+        snprintf(why, sizeof why, "stalled (%lu bytes not taken for %u ms)", (unsigned long)e->olen, stall_ms);
+        fail(e, now, why);
+    }
 }

@@ -770,9 +770,11 @@ static void events_tests(void)
         send(ph.fd, junk, sizeof junk, 0);
         pump(&e, 30);
         CHECK(!events_connected(&e), "bad tag: channel dropped");
+        CHECK(e.lost_ns != 0 && strstr(e.lost_why, "frame error") != NULL, "bad tag: the channel is marked lost (%s)", e.lost_why);
     }
     close(ph.fd);
     events_close(&e);
+    CHECK(e.lost_ns == 0 && !e.lost_why[0], "events_close clears the lost mark");
 }
 
 static void session_tests(void)
@@ -1258,6 +1260,36 @@ static void idle_tests(void)
     ctrl_conn_close(&cc, "test");
     CHECK(ap_conf_set(&c, "gone_after_events_s", "60", err, sizeof err) == 0 && ap_conf_set(&c, "gone_after_events_s", "61", err, sizeof err) != 0,
           "gone_after_events_s range 0..60");
+    /* the event channel lost for good (issue #11 tester 2026-12-16): a recorded session ends after events_lost_end_s (3) even when
+       the phone still sends picture, sound and timing; not before, not unrecorded, not with the rule off */
+    CHECK(c.events_lost_end_s == 3 && c.events_stall_s == 10, "events_lost_end_s default 3, events_stall_s default 10");
+    c.gone_after_events_s = 3;
+    CHECK(ctrl_conn_open(&cc, &env, -1, 0x7f000001u, t0) == 0, "lost: open");
+    cc.verified = 1;
+    cc.sess.recorded = 1;
+    cc.sess.ev.lost_ns = t0 + 10 * S;
+    snprintf(cc.sess.ev.lost_why, sizeof cc.sess.ev.lost_why, "frame error -3");
+    cc.sess.last_activity_ns = t0 + 12 * S;
+    cc.sess.tc.sent = cc.sess.tc.sent_at_rx = 5;
+    CHECK(ctrl_conn_timeout_ms(&cc, t0 + 11 * S) >= 0 && ctrl_conn_timeout_ms(&cc, t0 + 11 * S) <= 250, "lost: the loop ticks at least every 250 ms");
+    ctrl_conn_tick(&cc, t0 + 12 * S);
+    CHECK(!cc.dead, "lost: 2 s after the loss, the session still runs");
+    cc.sess.recorded = 0;
+    ctrl_conn_tick(&cc, t0 + 13 * S + 100);
+    CHECK(!cc.dead, "lost: an unrecorded session is left to the other rules");
+    cc.sess.recorded = 1;
+    c.events_lost_end_s = 0;
+    ctrl_conn_tick(&cc, t0 + 13 * S + 200);
+    CHECK(!cc.dead, "lost: events_lost_end_s = 0 switches the rule off");
+    c.events_lost_end_s = 3;
+    ctrl_conn_tick(&cc, t0 + 13 * S + 300);
+    CHECK(cc.dead, "lost: 3 s after the loss, with the phone still sending: the session ends");
+    ctrl_conn_close(&cc, "test");
+    CHECK(ap_conf_set(&c, "events_lost_end_s", "60", err, sizeof err) == 0 && ap_conf_set(&c, "events_lost_end_s", "61", err, sizeof err) != 0 &&
+              ap_conf_set(&c, "events_stall_s", "120", err, sizeof err) == 0 && ap_conf_set(&c, "events_stall_s", "121", err, sizeof err) != 0,
+          "events_lost_end_s 0..60, events_stall_s 0..120");
+    c.events_lost_end_s = 3;
+    c.events_stall_s = 10;
     fd = net_udp_bind("127.0.0.1", 0, &port);
     got = fd >= 0 ? net_set_rcvbuf(fd, 65536) : -1;
     CHECK(got >= 65536, "net_set_rcvbuf: 64 KB granted on the host (got %d)", got);
@@ -1598,6 +1630,158 @@ static void events_iap_tests(void)
     close(g_bph.fd);
     events_close(&e);
 }
+
+static int ev_connect_phone(ap_events *e, fake_phone *ph, const uint8_t shared[32])
+{
+    pair_channel_keys k;
+    struct sockaddr_in sa;
+    memset(ph, 0, sizeof *ph);
+    ph->fd = socket(AF_INET, SOCK_STREAM, 0);
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(e->port);
+    sa.sin_addr.s_addr = htonl(0x7f000001u);
+    if (connect(ph->fd, (struct sockaddr *)&sa, sizeof sa))
+        return -1;
+    pair_derive_events_keys(shared, 32, &k);
+    frame_dir_init(&ph->rd, k.write_key);
+    frame_dir_init(&ph->wr, k.read_key);
+    pump(e, 50);
+    return events_connected(e) ? 0 : -1;
+}
+
+/* issue #11 tester 2026-12-16 (touch and the AID map froze, picture and sound went on): stale droppable commands give way to newer
+   ones in pend, the CSeq the phone sees stays gapless, nothing else is dropped; a phone that closes the channel or a stalled
+   socket mark it lost */
+static void events_drop_tests(void)
+{
+    static ap_events e;
+    fake_phone ph;
+    uint8_t shared[32], body[4096], rep[12];
+    bp_doc d;
+    unsigned long cseq = 0, prev = 0;
+    char s[64];
+    const uint8_t *rp;
+    size_t rl;
+    int i, n, gapless = 1, modes = 0, ui = 0, hid = 0, last_x = -1, newest = 1;
+    for (i = 0; i < 32; i++)
+        shared[i] = (uint8_t)(i * 11 + 5);
+    events_init(&e);
+    CHECK(events_open(&e, "127.0.0.1", 0, 0x7f000001u, shared) == 0, "drop: event listener");
+    /* 400 touch reports before the phone connects (each ~100 B: far more than EV_DROP_PEND_MAX), a changeModes and a requestUI among them */
+    memset(rep, 0, sizeof rep);
+    for (i = 0; i < 400; i++) {
+        rep[2] = (uint8_t)i;
+        rep[3] = (uint8_t)(i >> 8);
+        events_hid_report(&e, INFO_HID_TOUCH_UID, rep, sizeof rep);
+        if (i == 100) {
+            ap_mode_req r = {EV_RES_SCREEN, EV_TAKE, 100, 100, 100, 100};
+            events_change_modes(&e, &r, 1);
+        }
+        if (i == 300)
+            events_request_ui(&e, "maps:");
+    }
+    CHECK(e.dropped_old > 300 && e.dropped == 0 && e.drop_pend <= EV_DROP_PEND_MAX,
+          "drop: %lu stale touch reports dropped for newer ones, none refused, %lu droppable bytes in pend", e.dropped_old,
+          (unsigned long)e.drop_pend);
+    CHECK(ev_connect_phone(&e, &ph, shared) == 0, "drop: phone connects");
+    for (n = 0; n < 400 && phone_read(&ph, &d, &cseq, body) == 0; n++) {
+        gapless &= cseq == prev + 1;
+        prev = cseq;
+        if (bp_get_str(&d, bp_root(&d), "type", s, sizeof s) <= 0)
+            continue;
+        if (!strcmp(s, "changeModes"))
+            modes++;
+        else if (!strcmp(s, "requestUI"))
+            ui++;
+        else if (!strcmp(s, "hidSendReport") && bp_data(&d, bp_dict_get(&d, bp_root(&d), "hidReport"), &rp, &rl) == 0 && rl == 12) {
+            int x = rp[2] | rp[3] << 8;
+            newest &= x > last_x;
+            last_x = x;
+            hid++;
+        }
+    }
+    CHECK(gapless && prev == (unsigned long)n, "drop: the phone sees CSeq 1..%d without a gap", n);
+    CHECK(modes == 1 && ui == 1, "drop: changeModes and requestUI are never dropped");
+    CHECK(hid > 0 && hid < 400 && newest && last_x == 399, "drop: %d touch reports arrive, in order, ending with the newest", hid);
+    CHECK(e.lost_ns == 0, "drop: dropping stale commands does not lose the channel");
+    /* the phone closes the channel: lost, "closed by the phone" */
+    close(ph.fd);
+    pump(&e, 50);
+    CHECK(!events_connected(&e) && e.lost_ns && !strcmp(e.lost_why, "closed by the phone") && e.closed_by_phone_ns,
+          "drop: the phone closed the channel: lost (%s)", e.lost_why);
+    CHECK(ev_connect_phone(&e, &ph, shared) != 0 && e.refused == 1, "drop: no second connection on the same pair-verify");
+    close(ph.fd);
+    CHECK(events_hid_report(&e, INFO_HID_TOUCH_UID, rep, sizeof rep) == -1, "drop: a lost channel takes no more commands");
+    /* review M2: a second session SETUP on the same pair-verify (events_open again): the phone's new connection would be refused,
+       so the channel is lost at once */
+    CHECK(events_open(&e, "127.0.0.1", 0, 0x7f000001u, shared) == 0 && e.lost_ns && strstr(e.lost_why, "second session SETUP"),
+          "drop: a second session SETUP on the same pair-verify: lost (%s)", e.lost_why);
+    events_close(&e);
+
+    /* review M1: only a newer command of the same kind and target replaces a stale one */
+    e.keyed_once = 0;
+    CHECK(events_open(&e, "127.0.0.1", 0, 0x7f000001u, shared) == 0 && !e.lost_ns, "kind: event listener, not lost");
+    n = (int)e.dropped;
+    prev = e.cseq; /* the CSeq goes on across events_open (one per control connection) */
+    memset(rep, 0, sizeof rep);
+    rep[0] = 0;            /* a lone touch release */
+    rep[2] = 0x77;
+    events_hid_report(&e, INFO_HID_TOUCH_UID, rep, sizeof rep);
+    for (i = 0; i < 200; i++) {
+        events_force_keyframe(&e, NULL);
+        events_force_keyframe(&e, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b01");
+        if (i % 50 == 0)
+            events_set_night_mode(&e, (i / 50) & 1);
+    }
+    CHECK((int)e.dropped == n, "kind: nothing refused");
+    CHECK(ev_connect_phone(&e, &ph, shared) == 0, "kind: phone connects");
+    {
+        int kf_main = 0, kf_alt = 0, night = 0, touch = 0, night_val = -1;
+        unsigned long first = prev + 1;
+        gapless = 1;
+        while (phone_read(&ph, &d, &cseq, body) == 0) {
+            gapless &= cseq == prev + 1;
+            prev = cseq;
+            if (bp_get_str(&d, bp_root(&d), "type", s, sizeof s) <= 0)
+                continue;
+            if (!strcmp(s, "forceKeyFrame")) {
+                if (bp_dict_get(&d, bp_root(&d), "params") && bp_get_str(&d, bp_dict_get(&d, bp_root(&d), "params"), "uuid", s, sizeof s) > 0)
+                    kf_alt++;
+                else
+                    kf_main++;
+            } else if (!strcmp(s, "setNightMode")) {
+                night++;
+                night_val = bp_get_truthy(&d, bp_dict_get(&d, bp_root(&d), "params"), "nightMode");
+            } else if (!strcmp(s, "hidSendReport") && bp_data(&d, bp_dict_get(&d, bp_root(&d), "hidReport"), &rp, &rl) == 0 && rl == 12 &&
+                       rp[2] == 0x77)
+                touch++;
+        }
+        CHECK(touch == 1, "kind: the lone touch release behind 400 keyframe requests is kept");
+        CHECK(kf_main == 1 && kf_alt == 1, "kind: one keyframe request per display (%d main, %d alt)", kf_main, kf_alt);
+        CHECK(night == 1 && night_val == 1, "kind: only the newest night mode (%d sent, value %d)", night, night_val);
+        CHECK(gapless && prev - first + 1 == 4, "kind: 4 commands, CSeq without a gap (%lu..%lu)", first, prev);
+    }
+    close(ph.fd);
+    events_close(&e);
+
+    /* stall: the phone stops reading; out fills, the socket takes nothing; events_check drops it after stall_ms, not before */
+    e.keyed_once = 0; /* a new pair-verify in this test */
+    CHECK(events_open(&e, "127.0.0.1", 0, 0x7f000001u, shared) == 0, "stall: event listener");
+    CHECK(ev_connect_phone(&e, &ph, shared) == 0, "stall: phone connects");
+    for (i = 0; i < 4000 && !e.out_wait_ns; i++)
+        events_iap_send(&e, g_bpkt, mkpkt(g_bpkt, 0x40, g_bpay, 4000));
+    CHECK(e.out_wait_ns != 0 && e.olen > 0, "stall: the socket stopped taking bytes (%lu in out)", (unsigned long)e.olen);
+    events_check(&e, e.out_wait_ns + 9000000000ull, 10000);
+    CHECK(events_connected(&e) && !e.lost_ns, "stall: 9 s waiting: still connected");
+    events_check(&e, e.out_wait_ns + 10000000000ull, 0);
+    CHECK(events_connected(&e), "stall: stall_ms 0 = off");
+    events_check(&e, e.out_wait_ns + 10000000000ull, 10000);
+    CHECK(!events_connected(&e) && e.lost_ns && strstr(e.lost_why, "stalled") != NULL, "stall: 10 s: dropped and lost (%s)", e.lost_why);
+    close(ph.fd);
+    events_close(&e);
+}
+
 
 /* ---- settings app (hmi/APP-DESIGN.md 3.1): D2 forget and forget.pending, D3 policy and phones map, D1/D4 files, the record's bt ---- */
 static int slurp_eq(const char *name, const char *want)
@@ -2002,6 +2186,7 @@ int main(void)
     info_tests();
     events_tests();
     events_iap_tests();
+    events_drop_tests();
     session_tests();
     reconnect_tests();
     emfile_tests();

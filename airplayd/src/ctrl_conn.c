@@ -656,6 +656,22 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
         c->dead = 1;
         return;
     }
+    {
+        /* the event channel (touch, knob, keyframe requests for both screens, night mode) is lost for good: the phone cannot
+           reopen it on this pair-verify, and a session without it keeps picture and sound but no touch and a frozen AID map
+           (issue #11 tester 2026-12-16). Fail fast: end the session, the phone starts a new one with a new channel. */
+        const ap_conf *cf = c->env->conf;
+        events_check(&c->sess.ev, now, cf->events_stall_s * 1000u);
+        if (cf->events_lost_end_s && c->sess.recorded && c->sess.ev.lost_ns && now >= c->sess.ev.lost_ns &&
+            now - c->sess.ev.lost_ns >= (uint64_t)cf->events_lost_end_s * 1000000000ull) {
+            wlcp_log(WL_WARN,
+                     "control %s: the event channel is lost (%s, %llu ms ago) and the phone cannot reopen it: session ended so the "
+                     "phone starts a new one (touch, keyframes, night mode); %lu stale commands were dropped",
+                     c->mask, c->sess.ev.lost_why, (unsigned long long)((now - c->sess.ev.lost_ns) / 1000000u), c->sess.ev.dropped_old);
+            c->dead = 1;
+            return;
+        }
+    }
     if (idle) {
         /* anything from the phone counts: control bytes, keep-alive beacons, timing replies, stream data, event channel (with the
            screen taken by the car the phone may send only keep-alive beacons every ~10 s) */
@@ -708,7 +724,13 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
 
 int ctrl_conn_timeout_ms(const ctrl_conn *c, uint64_t now)
 {
+    int t;
     if (!c->used || c->dead)
         return -1;
-    return session_timeout_ms(&c->sess, now);
+    t = session_timeout_ms(&c->sess, now);
+    /* the event channel rules above need a tick while they can still fire (review L2) */
+    if (((c->sess.ev.out_wait_ns && c->env->conf->events_stall_s) ||
+         (c->sess.ev.lost_ns && c->env->conf->events_lost_end_s && c->sess.recorded)) && (t < 0 || t > 250))
+        t = 250;
+    return t;
 }

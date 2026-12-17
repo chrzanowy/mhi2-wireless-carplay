@@ -304,6 +304,19 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
     ev = &ss->ev;
     if (!strcmp(w[0], "keyframe"))
         return q(events_force_keyframe(ev, n > 1 && !strcmp(w[1], "alt") ? t->c->alt.uuid : t->c->main.uuid));
+    if (!strcmp(w[0], "zoom")) { /* the steering-wheel zoom from CP's ZoomHook (issue #13): only for a shown map on the alt display */
+        int i, alt = 0;
+        if (n != 2 || (strcmp(w[1], "in") && strcmp(w[1], "out")))
+            return "err usage: zoom in|out";
+        for (i = 0; i < AP_MAX_STREAMS; i++)
+            alt |= ss->st[i].used && ss->st[i].type == AP_ST_ALT_SCREEN;
+        if (!alt) {
+            wlcp_log(WL_INFO, "zoom %s skipped: no map stream on the alt display", w[1]);
+            return "err no map stream";
+        }
+        wlcp_log(WL_INFO, "zoom %s: changeMapZoomLevel on the alt display", w[1]);
+        return q(events_change_map_zoom(ev, !strcmp(w[1], "in"), t->c->alt.uuid));
+    }
     if (!strcmp(w[0], "ui") || !strcmp(w[0], "showui"))
         return q(events_request_ui(ev, n > 1 ? w[1] : NULL));
     if (!strcmp(w[0], "siri")) {

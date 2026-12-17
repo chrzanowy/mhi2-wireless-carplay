@@ -79,6 +79,11 @@
 # faster: when the PHONE closed the event channel of a recorded session, it is gone after gone_after_events_s of silence and one
 # timing request unanswered since the close (visit 6: 15 s earlier than the rule above); 0..60, 0 = off (needs idle_timeout_s > 0)
 #gone_after_events_s = 3
+# the event channel carries touch, knob, keyframe requests (AID map) and night mode; the phone cannot reopen it on the same
+# pair-verify. Lost for good (closed by the phone, a bad frame, a send error, or stalled: nothing taken for events_stall_s) -> a
+# recorded session ends after events_lost_end_s and the phone starts a new one (0 = off; stall 0..120, end 0..60)
+#events_stall_s = 10
+#events_lost_end_s = 3
 # loopback UDP command port for the HMI side and tests (127.0.0.1 only; 0 = off). One command per datagram, optional "WC " prefix;
 # the format is in IPC.md (touch, knob, button, siri, night, ui/showui, keyframe, modes, hid, audio, hmi, status, stats). It must differ from
 # hmi_nudge_port (57343, hmi/DESIGN.md) and listen_port.

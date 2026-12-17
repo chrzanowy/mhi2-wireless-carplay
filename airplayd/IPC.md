@@ -234,6 +234,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true. `status` ends in `night=0\|1\|?` |
 | `ui [URL]`, `showui [URL]` | `requestUI` (params.url when given) |
 | `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display |
+| `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
 | `modes screen\|audio take\|untake\|borrow\|unborrow [user\|nice]` | `changeModes` for that resource; the optional word is the HMI's transfer priority (`user` → transferPriority 500 userInitiated, `nice` → 100 niceToHave); without it a take is 100 and a borrow 500 (as before). Constraints unchanged (take: take/borrow/unborrow 100; borrow: unborrow 500) |
 | `hid touch\|knob\|media\|telephony HEX` | `hidSendReport` with these report bytes (diagnostics) |
 | `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped` |
@@ -333,6 +334,13 @@ same through the HMI package (`src/hmi_audio.h`):
   it did not answer within 5 s (`none`), in reply to every `want` datagram, and `none` when its stand-in goes away.
 - Nothing waits for the grant: the streams open at once (as before); the grant is logged (`hmi audio: granted ...`, a warning
   when `none` while something is wanted) and shown in `status`. [unverified: whether the connection runs once granted]
+- A main audio stream that starts while its kind is wanted already (music 102 while a voice message's 100 holds `media`) sends
+  `want <kind> on` once more. `wl` asks the HMI again (`updateMainAudioType`) only while the phone's modes say it owns main
+  audio (`audio=phone`; the car's own use, a traffic announcement or a call on another phone, is never interrupted): on such a
+  `want <wanted kind> on` even when granted, as the factory asks before every main audio open (not within 2 s of the last
+  request); while not granted, at once when main audio comes back to the phone, else 10 s after the last request, then 15, 25,
+  45, 65 s (issue #11 tester 2026-12-16: music silent after a voice message; before, a kind once asked was never asked again
+  while it stayed wanted).
 
 ## Screen and event connections
 
@@ -344,6 +352,23 @@ connection with pair-verify new event keys. When the phone closes a stream conne
 TEARDOWN (review A-W1): for 110 the decoder is released, the layer hidden and the loop priority dropped; for 111 the ring
 owner is given back. [unverified: whether a real phone reconnects 110/111 without a new SETUP after a Wi-Fi drop; if it does,
 the stream stays dark until the phone sets it up again]
+
+The event channel's queue and loss (issue #11 tester 2026-12-16: touch and the AID map froze while picture and sound went on):
+
+- Commands wait in a queue as plist bodies; the request line, headers and CSeq are written when a command is sealed, so the
+  CSeq the phone sees has no gaps. Sealed bytes are never dropped (the nonces count on); commands are sealed only while fewer
+  than `EV_OUT_SOFT` (16 KiB) sealed bytes wait for the socket, so on a slow channel they wait unsealed.
+- A stale command gives way only to a newer one of the same kind and target: `forceKeyFrame` keeps the newest per display and
+  `setNightMode` the newest; a `hidSendReport` drops an older report of the same HID device only while the reports hold more than
+  `EV_DROP_PEND_MAX` (4 KiB). The newest report of each device and the newest night mode are never dropped; in a backlog over
+  4 KiB an older release between two taps can go (two taps then read as a drag). Counted; one warning per connection,
+  the count in the channel's end lines. `changeModes`, `requestUI`, `requestSiri` and `iAPSendMessage` are never dropped.
+- Fail fast: a frame that does not open, a message that does not parse, a send error or an input overflow drop the channel
+  (`events: <why>, channel dropped ...`); the phone closing it, or the socket taking none of our bytes for `events_stall_s`
+  (10 s), and a second session SETUP on the same pair-verify (the phone's new connection would be refused), too. Each marks the
+  channel lost (a lost channel takes no more commands): the phone cannot reopen it on the same pair-verify, so a recorded session ends
+  `events_lost_end_s` (3 s) later (`control ...: the event channel is lost (<why>, <ms> ms ago) ...: session ended`) and the
+  phone starts a new one. [unverified: that a real phone starts a new session at once after we close the control connection]
 
 ## In-session iAP2 link (airplayd ↔ wlcpd)
 

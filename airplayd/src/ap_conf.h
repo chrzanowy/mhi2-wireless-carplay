@@ -44,6 +44,9 @@ typedef struct {
     unsigned gone_timing_miss;  /*       this many timing requests in a row went unanswered (0 = rule off; idle_timeout_s stays) */
     unsigned gone_after_events_s; /* a recorded session whose event channel the PHONE closed ends after this long with nothing from the phone
                                      and one unanswered timing request since the close (0 = rule off; the two above stay) */
+    unsigned events_lost_end_s; /* a recorded session whose event channel is lost for good (closed or failed: the phone cannot reopen it)
+                                   ends after this long, so the phone starts a new one with touch and keyframes (0 = rule off) */
+    unsigned events_stall_s;    /* the event channel is dropped (lost) when the socket took nothing of our queued bytes this long (0 = off) */
     unsigned udp_rcvbuf; /* SO_RCVBUF asked for the audio data sockets (bytes; 0 = system default) */
     /* fixed ports of the phone-facing sockets: the hotspot firewall (card/wlcp.sh.in FW_TCP, FW_UDP) opens exactly these; 0 = any
        free port, refused unless allow_ephemeral_ports (host tests) */

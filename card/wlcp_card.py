@@ -67,7 +67,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "f9ea5a2c35b3dd902a195977c9476a64921715670c534236cc47d2182e993071", 888185)
+PINNED_AIRPLAYD = ("airplayd", "fc97bb249952fb8eedbe8a1b09948589225e1aad66b0537ef66414f6de7d5c45", 891862)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written

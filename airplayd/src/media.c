@@ -1518,8 +1518,12 @@ static void cb_stream_setup(void *ctx, ap_session *ss, const ap_stream *st)
 {
     ap_media *m = ctx;
     if (is_audio(st->type)) {
-        m->hau_kind[st->type - 100] = hmi_audio_kind(st->type, st->audio_type);
+        unsigned before = m->hau.sent;
+        int k = hmi_audio_kind(st->type, st->audio_type);
+        m->hau_kind[st->type - 100] = k;
         hau_sync(m);
+        if (k > HA_NONE && (before & (1u << k)))
+            hmi_audio_stream_started(&m->hau, k, ms_of(ap_now_ns()));
         audio_open(m, ss, st, ap_now_ns());
     }
 }
