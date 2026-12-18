@@ -53,7 +53,6 @@ In v2.2.2-rc.1, not yet confirmed in the car:
 Known limits:
 
 * MU1161 only;
-* a cold start is slower when the other paired phones are absent, because the radio pages the last-used phone first;
 * a second iPhone may take over the wireless session;
 * it needs the companion project (below): the HMI package is loaded through its boot list, and the cluster map and the
   settings page use its bridge and its extension API.
