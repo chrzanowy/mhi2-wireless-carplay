@@ -7,8 +7,9 @@ the iAP2 phase, the unit's own Wi-Fi is the hotspot, and an HMI package integrat
 Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay without an adapter.
 
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
-[chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases), since
-[v2.1.0](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.1.0) (WL `wl-202612121212`). One card installs the
+[chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
+[v2.2.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.1) (WL `wl-202612172109`); current pre-release:
+[v2.2.2-rc.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2-rc.1) (WL `wl-202612172351`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
@@ -19,8 +20,9 @@ tester with that unit; the receiver (airplayd) and the hotspot side are expected
 
 ## Status
 
-Experimental, but in daily use in one car (the author's) since late November 2026. It was stable in the car tests of
-2026-11-29 and 2026-12-04. It has not been tested on any other unit.
+In daily use in the author's car since late November 2026 and released as part of the companion project's installer since
+v2.1.0 (2026-12-13). Last full car test: 2026-12-17 (v2.2.1). Other MU1161 users run it too and report issues in the companion
+project.
 
 Confirmed in the car:
 
@@ -33,17 +35,28 @@ Confirmed in the car:
 * the cable wins: plugging in a cable hands over to wired CarPlay, and wireless comes back after unplugging;
 * an in-radio settings page (status, paired phones, switches) through the companion project's settings extension API;
 * "delete all" Bluetooth pairings on the radio also removes the CarPlay pairings;
-* the CarPlay OEM icon (a car with Wi-Fi arcs) returns to the radio's App-Connect screen.
+* the CarPlay OEM icon (a car with Wi-Fi arcs) returns to the radio's App-Connect screen;
+* since v2.2.1 (car test 2026-12-17): CarPlay follows the car's day/night (lights) also during a session; the phone's
+  Bluetooth audio (A2DP) is dropped during a wireless session so all audio stays on CarPlay; the radio's Wi-Fi client is
+  switched off while wireless CarPlay runs (it moved the hotspot channel); with two paired phones the iPhone still connects
+  automatically.
 
-New and not yet confirmed in the car (2026-12-09): a music rate servo against the clock drift between the phone and the unit's
-audio clock (the cause of short music cut-outs about every 3.5 minutes), a larger voice-prompt buffer, and faster detection of
-a phone that hung.
+In v2.2.2-rc.1, not yet confirmed in the car:
+
+* the first wireless session after a short stop of the unit survives: the factory hotspot DHCP server (dnsmasq) is made
+  authoritative once per unit start, so the phone's request for its old address is answered instead of timing out (the
+  cause of "the first session fails, the second works"). Rescue: switch `dnsmasq-auth off` (a button on the RC card), then
+  restart the unit;
+* CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts streaming;
+* the MFi certificate is read ahead while no phone is connected.
 
 Known limits:
 
 * MU1161 only;
 * after a cable unplug the screen stays black for about 11 s: the factory `dio_manager` is restarted by the system watchdog;
   this is not caused by this project;
+* the first wireless session after a short stop of the unit often fails and the second one works (fix in v2.2.2-rc.1,
+  see above);
 * a cold start is slower when the other paired phones are absent, because the radio pages the last-used phone first;
 * a second iPhone may take over the wireless session;
 * it needs the companion project (below): the HMI package is loaded through its boot list, and the cluster map and the
@@ -52,9 +65,10 @@ Known limits:
 ## Requirements and the companion project
 
 This project works together with [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay): the AID cluster
-map, the MOST bridge, the `pmcp-ui` settings extension API and the HMI boot list. A single installer from that project is
-planned to install both. Today the wireless part is installed from its own SD card through the GEM menu, which needs
-M.I.B. - More Incredible Bash on the unit; see "Build the cards" below. The companion project is required: its HMI boot list
+map, the MOST bridge, the `pmcp-ui` settings extension API and the HMI boot list. Since v2.1.0 the companion project's
+installer card installs both (it pins a bundle built from this repository). The GEM menu used by the cards needs
+M.I.B. - More Incredible Bash on the unit. For development the wireless part can also be built and installed from its own
+SD card; see "Build the cards" below. The companion project is required: its HMI boot list
 loads this project's HMI package, which the radio needs to show wireless CarPlay at all.
 
 ## Licensing, disclaimer, privacy
