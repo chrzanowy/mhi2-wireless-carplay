@@ -156,6 +156,12 @@ static void note_cb(void *ctx, const char *code)
     wlcp_app_note(c->app, code, mono_ms());
 }
 
+static int ap_session_cb(void *ctx, char *id, size_t cap)
+{
+    const conn *c = ctx;
+    return wlcp_ap_session_read(c->conf->airplay_session_path, id, cap);
+}
+
 /* write what the socket takes; partial writes keep the rest queued */
 static int flush_out(conn *c)
 {
@@ -437,6 +443,7 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
     env.uptime_ms = NULL; /* CLOCK_MONOTONIC */
     env.policy = policy_cb;
     env.note = note_cb;
+    env.ap_session = conf->airplay_session_path[0] ? ap_session_cb : NULL; /* the Bluetooth session only uses it (HANDOVER) */
     wlcp_session_init(&sess, conf, signer, &env);
     c.sess = &sess;
     senv = env;

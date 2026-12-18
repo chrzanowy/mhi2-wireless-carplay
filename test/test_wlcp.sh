@@ -142,7 +142,7 @@ WEOF
         --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib" --start-target 10.173.189.20:7100 --no-auto-fw > "$WORK/gen-mac.out" 2>&1 \
         && ok "test build of wlcp/ with the Mac test (--start-target, --no-auto-fw) generated" || { bad "generator with the Mac test failed"; cat "$WORK/gen-mac.out"; }
     # the GEM menu: exactly these buttons, these labels (the GEM texts the car steps quote)
-    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 20 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
+    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 21 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
 import pathlib, re, sys
 R, wd, mac = (pathlib.Path(a) for a in sys.argv[1:4])
 want = [
@@ -159,7 +159,7 @@ want = [
  ("wl-uninstall", "wl-uninstall", "WL uninstall: factory Bluetooth stack back (verified); switches, pairing and logs stay")]
 sw = [("receiver", "RECEIVER_DISABLED"), ("auto-fw", "AUTO_FW_DISABLED"), ("fw-watch", "FW_WATCH_DISABLED"), ("mdnsd", "MDNSD_DISABLED"), ("hmi", "HMI_DISABLED"),
       ("bt-delete", "BT_DELETE_WATCH_OFF"), ("bt-prio", "BT_PRIO_OFF"),
-      ("client-wifi", "CLIENT_PAUSE_DISABLED"), ("bt-client", "BT_CLIENT_ON")]
+      ("client-wifi", "CLIENT_PAUSE_DISABLED"), ("bt-client", "BT_CLIENT_ON"), ("dnsmasq-auth", "DNSMASQ_AUTH_OFF")]
 want += [("sw-" + n, "switch " + n, "WL switch %s on/off (toggles /mnt/persist/wlcp/%s; shows every switch)" % (n, f)) for n, f in sw]
 def menu(d):
     out = {}
@@ -168,7 +168,7 @@ def menu(d):
         out[p.stem] = (re.search(r"^/bin/ksh /net/mmx/fs/sda0/wlcp/wlcp.sh (.*)$", t, re.M).group(1), re.search(r'^echo "wlcp: (.*)"$', t, re.M).group(1))
     return out
 got = menu(wd)
-assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 20, sorted(set(got) ^ set(n for n, _, _ in want))
+assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 21, sorted(set(got) ^ set(n for n, _, _ in want))
 gm = menu(mac)
 assert set(gm) == set(got) - {"sw-auto-fw"} | {"wl-mac-test"}, sorted(gm)
 assert gm["wl-mac-test"] == ("wl-mac-test", "WL Mac test: send the phone to the Mac (IP:PORT from the card) until the next restart; receiver off meanwhile")
@@ -421,7 +421,7 @@ PYEOF
     if WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$WORK/card" "${BC[@]}" > "$WORK/bc.out" 2>&1; then ok "build_card.py, no M.I.B. tree: $(cat "$WORK/bc.out")"
     else bad "build_card.py"; cat "$WORK/bc.out"; fi
     PYC "$R/card/verify_card.py" "$WORK/card" > "$WORK/vc.out" 2>&1 && ok "verify_card.py on the built card: $(cat "$WORK/vc.out")" || { bad "verify_card.py"; cat "$WORK/vc.out"; }
-    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 20 buttons, every button path in the tree, no AID names" || bad "card tree / menu file"
+    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 21 buttons, every button path in the tree, no AID names" || bad "card tree / menu file"
 import pathlib, re, sys
 card = pathlib.Path(sys.argv[1])
 files = sorted(p.relative_to(card).as_posix() for p in card.rglob("*") if p.is_file())
@@ -436,7 +436,7 @@ ver = (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[0]
 assert '    label   "%s"' % ver in lines and lines.index("screen   =>M.I.B.<= main") < lines.index('    label   "%s"' % ver)
 paths = [re.match(r'^    value   sys 1 0x0100 "/net/mmx/fs/sda0/(.*)"$', l).group(1) for l in lines if l.startswith("    value   sys 1 ")]
 btn = sorted(p.stem for p in (card / "wlcp/menu").glob("*.sh"))
-assert len(paths) == lines.count("script") == len(btn) == 20, (len(paths), btn)
+assert len(paths) == lines.count("script") == len(btn) == 21, (len(paths), btn)
 for rel in paths: assert (card / rel).is_file(), rel
 assert sorted(pathlib.PurePosixPath(r).stem for r in paths) == btn
 labels = [l for l in lines if l.startswith("    label ")]
@@ -735,11 +735,12 @@ for f in BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (def
 # ---- integration after a new install: every switch is shown, and picture, sound and mic reach airplayd through its installed config
 # alone (2026-12-16: no media switches; issue #10: a release user has no switch buttons, so it must work as installed)
 run wl-status; rc_is 0; e=0
-for n in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client; do grep -q "^  switch $n: " "$W/out" || { e=1; echo "     $n not shown"; }; done
+for n in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client dnsmasq-auth; do grep -q "^  switch $n: " "$W/out" || { e=1; echo "     $n not shown"; }; done
 for sn in bt-client; do grep -q "^  switch $sn: ON (" "$W/out" || { e=1; echo "     $sn not ON"; }; done
-for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
-[ "$(grep -c "^  switch " "$W/out")" = 9 ] && [ -e "$P/BT_RELEASE_ON" ] || { e=1; echo "     not 9 switches or no BT_RELEASE_ON"; }
-[ $e = 0 ] && ok "  ... WL status after a new install: the 9 switches shown; bt-client ON; the kill switches on; BT_RELEASE_ON there (no button)" || bad "switches after install"
+for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi dnsmasq-auth; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
+[ "$(grep -c "^  switch " "$W/out")" = 10 ] && [ -e "$P/BT_RELEASE_ON" ] || { e=1; echo "     not 10 switches or no BT_RELEASE_ON"; }
+grep -q "^  dnsmasq authoritative in this unit start: not set by wlcp-guard (no marker" "$W/out" || { e=1; echo "     no dnsmasq-auth line"; }
+[ $e = 0 ] && ok "  ... WL status after a new install: the 10 switches shown (dnsmasq-auth default on); bt-client ON; the kill switches on; BT_RELEASE_ON there (no button); the dnsmasq-auth marker line" || bad "switches after install"
 grep -qx "video_backend = nvss" "$BTD/airplayd.conf" && grep -qx "audio_sink = nvaudio" "$BTD/airplayd.conf" && grep -qx "mic_source = nvaudio" "$BTD/airplayd.conf" \
     && ! grep -q "video_dmdt" "$BTD/airplayd.conf" && [ -z "$(ls "$BTD" | grep '^airplayd-.*\.conf$')" ] \
     && ok "  ... the installed airplayd config has picture, sound and mic on (no display context); no overlay files" || bad "installed airplayd config: $(grep 'video_backend\|audio_sink\|mic_source\|dmdt' "$BTD/airplayd.conf"; ls "$BTD")"
@@ -922,15 +923,33 @@ wl_unit; run switch bt-release; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN" "switc
 run switch mdnsd; rc_is 0; expect_out "RESULT=SWITCH_mdnsd_OFF" "switch mdnsd (a kill switch): OFF"; [ -e "$P/MDNSD_DISABLED" ] && ok "  ... MDNSD_DISABLED written (read by wlcp-guard)" || bad "mdnsd file"
 expect_out "switch mdnsd: OFF (MDNSD_DISABLED exists)" "  ... shown"; run switch mdnsd; [ ! -e "$P/MDNSD_DISABLED" ] && ok "  ... and back on" || bad "mdnsd back"
 e=0
-for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF bt-prio:BT_PRIO_OFF:OFF client-wifi:CLIENT_PAUSE_DISABLED:OFF bt-client:BT_CLIENT_ON:ON; do
+for n in receiver:RECEIVER_DISABLED:OFF auto-fw:AUTO_FW_DISABLED:OFF fw-watch:FW_WATCH_DISABLED:OFF hmi:HMI_DISABLED:OFF bt-delete:BT_DELETE_WATCH_OFF:OFF bt-prio:BT_PRIO_OFF:OFF client-wifi:CLIENT_PAUSE_DISABLED:OFF bt-client:BT_CLIENT_ON:ON dnsmasq-auth:DNSMASQ_AUTH_OFF:OFF; do
     IFS=: read sn sf sv <<EOF
 $n
 EOF
     run switch $sn; grep -q "RESULT=SWITCH_${sn}_$sv" "$W/out" && [ -e "$P/$sf" ] || { e=1; echo "     $sn"; }
     run switch $sn; [ ! -e "$P/$sf" ] || { e=1; echo "     $sn back"; }
 done
-[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, bt-prio, client-wifi, bt-client)" || bad "switches"
-run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client)" "unknown switch name: refused, the names listed"
+[ $e = 0 ] && ok "every other switch toggles its file both ways (receiver, auto-fw, fw-watch, hmi, bt-delete, bt-prio, client-wifi, bt-client, dnsmasq-auth)" || bad "switches"
+run switch dnsmasq-auth; expect_out "RESULT=SWITCH_dnsmasq-auth_OFF (the factory hotspot dnsmasq answers at once (dhcp-authoritative)" "switch dnsmasq-auth (kill switch DNSMASQ_AUTH_OFF, default on): OFF, said when it acts (next restart)"
+mkdir -p "$RD"; printf 'v=1\nstate=ok\npid=4242\nredo=1\n' > "$RD/dnsmasq-auth"; : > "$RD/dnsmasq-auth.restarting"
+run wl-status; expect_out "switch dnsmasq-auth: OFF (DNSMASQ_AUTH_OFF exists)" "  ... WL status shows it OFF"
+expect_out "dnsmasq authoritative in this unit start (/ramdisk/wlcp/dnsmasq-auth): state=ok pid=4242 redo=1" "  ... and the guard's marker of this unit start"
+expect_out "dnsmasq: wlcp-guard is restarting it now (dnsmasq-auth.restarting)" "  ... and a restart in progress"
+rm -f "$RD/dnsmasq-auth" "$RD/dnsmasq-auth.restarting"; run switch dnsmasq-auth; expect_out "RESULT=SWITCH_dnsmasq-auth_ON" "  ... and back ON"; [ ! -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... DNSMASQ_AUTH_OFF deleted" || bad "dnsmasq-auth back"
+run switch bogus; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN (one of: receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client dnsmasq-auth)" "unknown switch name: refused, the names listed"
+# "switch NAME on|off": sets the state without toggling (idempotent; the RC rescue button: switch dnsmasq-auth off)
+rm -f "$P/DNSMASQ_AUTH_OFF" "$W/gem.log"; run switch dnsmasq-auth off; rc_is 0; expect_out "RESULT=SWITCH_dnsmasq-auth_OFF (" "switch dnsmasq-auth off: OFF"
+[ -e "$P/DNSMASQ_AUTH_OFF" ] && grep -q "^=== .* switch dnsmasq-auth off " "$W/gem.log" && ok "  ... DNSMASQ_AUTH_OFF written, the GEM log names the argument" || bad "switch off: $(ls "$P"; cat "$W/gem.log")"
+run switch dnsmasq-auth off; rc_is 0; expect_out "RESULT=SWITCH_dnsmasq-auth_OFF (" "  ... again: still OFF (no toggle)"
+expect_out "DNSMASQ_AUTH_OFF already exists: nothing changed" "  ... said so"; [ -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... the file stays" || bad "switch off twice toggled"
+run switch dnsmasq-auth on; rc_is 0; expect_out "RESULT=SWITCH_dnsmasq-auth_ON (" "switch dnsmasq-auth on: ON"; [ ! -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... DNSMASQ_AUTH_OFF deleted" || bad "switch on"
+run switch dnsmasq-auth on; rc_is 0; expect_out "DNSMASQ_AUTH_OFF is already absent: nothing changed" "  ... again: still ON, said so"; [ ! -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... no file" || bad "switch on twice toggled"
+run switch bt-client off; rc_is 0; expect_out "RESULT=SWITCH_bt-client_OFF" "an inverted switch (bt-client: the file means ON): off deletes BT_CLIENT_ON"; [ ! -e "$P/BT_CLIENT_ON" ] && ok "  ... gone" || bad "bt-client off"
+run switch bt-client on; rc_is 0; expect_out "RESULT=SWITCH_bt-client_ON" "  ... on writes it"; [ -e "$P/BT_CLIENT_ON" ] && ok "  ... there" || bad "bt-client on"
+run switch dnsmasq-auth Off; rc_is 1; expect_out "WLCP_FAIL=SWITCH_ARGUMENT_UNKNOWN_Off (on, off or none: none toggles)" "switch with an unknown argument: refused (fail closed)"
+[ ! -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... nothing written" || bad "unknown argument wrote"
+run switch bogus off; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN" "  ... an unknown name with off: refused"
 dfset persist 100; run switch receiver; rc_is 1; expect_out "LOW_SPACE_PERSIST" "switch on a full persist: refused"; dfset persist 100000
 # ---- Wi-Fi driver trial (visit 5): the GEM buttons and unit/wlcp-wldrv.sh
 wl_unit; run wl-install; rc_is 0
@@ -1487,7 +1506,8 @@ mkguard() {   # [sed args]: unit/wlcp-guard.sh with the fake unit's paths and sh
     sed -e "s#^BT=.*#BT=$U/wlcp/bt#" -e "s#^P=.*#P=$P#" -e "s#^R=.*#R=$RD#" -e "s#^AID_OFF=.*#AID_OFF=$W/unit/mnt/persist/pmcp/DISABLED#" \
         -e "s#^TICK=.*#TICK=0.05#" -e "s#^STOPW=.*#STOPW=8#" -e "s#^FWS=.*#FWS=$W/fw-auto.sh#" -e "s#^FW_SH=.*#FW_SH=$SH#" \
         -e "s#^SYSCTL=.*#SYSCTL=$W/fake-sysctl#" -e "s#^MDNSD_BIN=.*#MDNSD_BIN=$W/fake-mdnsd#" -e "s#^MDNSD_DIR=.*#MDNSD_DIR=$W/mdnsd-run#" \
-        -e "s#^PIDIN=.*#PIDIN=$W/fake-pidin#" -e "s#^WPA_CLI=.*#WPA_CLI=$W/fake-wpa_cli#" -e "s#^LOGD=.*#LOGD=$LG#" -e "s#^DFB=.*#DFB=$W/fakebin/df#" -e "s#^IFCONFIG=.*#IFCONFIG=$W/fake-ifconfig#" "$@" "$R/unit/wlcp-guard.sh" > "$GR"
+        -e "s#^PIDIN=.*#PIDIN=$W/fake-pidin#" -e "s#^WPA_CLI=.*#WPA_CLI=$W/fake-wpa_cli#" -e "s#^LOGD=.*#LOGD=$LG#" -e "s#^DFB=.*#DFB=$W/fakebin/df#" -e "s#^IFCONFIG=.*#IFCONFIG=$W/fake-ifconfig#" \
+        -e "s#^DNSMASQ_BIN=.*#DNSMASQ_BIN=$W/no-dnsmasq#" -e "s#^SDISF=.*#SDISF=$W/no-dnsmasq.sdis.conf#" "$@" "$R/unit/wlcp-guard.sh" > "$GR"
 }
 gpid() { cat "$RD/wlcp-guard.pid" 2>/dev/null; }
 g_reap() {   # end a guard of the test (SIGTERM: it stops its daemons), then every fake daemon that is left
@@ -1914,6 +1934,213 @@ printf 'v=1\nt=9\nfirst=SCANNING\n' > "$W/cp-marker"; cp_case restart DISCONNECT
 printf 'v=1\nt=9\n' > "$W/cp-marker"; cp_case oldmark DISCONNECTED - - off
 ! grep -q reconnect "$W/cp/calls" && grep -q "left off until the next restart of the unit (WL never saw it active: unknown before" "$W/cp/out" \
   && ok "client Wi-Fi off: a marker of the earlier V5-3 guard (no first=): left off, said so" || bad "old marker: $(cat "$W/cp/out"; calls)"
+# ---- dnsmasq authoritative (2026-12-17): g_dnsauth and helpers cut out of the guard, run under this shell with a fake pidin
+# ("pidin -p dnsmasq arg": a header and one line per live pid of $d/dq/<pid>, whose content is the argument list) and a fake dnsmasq
+# (records its environment and whether the include had the line, then leaves a "sleep" as the daemon, like the real one that puts
+# itself in the background; a file fail<n> makes our start n fail). Short limits here: DA_WAIT=4, DA_INT=1, DA_TERMW=2, DA_VERW=3,
+# DA_WATCH=2, DA_REDO=2. Steps: rx / off / mac (mode), sw / nosw (DNSMASQ_AUTH_OFF), up (the factory start of one more dnsmasq),
+# sdis (what the connection manager does: the include rewritten with a dhcp-host line, dnsmasq ended, the factory one started),
+# sdisq (only the include rewritten), race (the include rewritten by "the connection manager" right after our append, before the
+# read-back), die (every dnsmasq ends by itself), late (guard round 1000), later (an earlier guard ran in this unit start),
+# rst (dnsmasq-auth.restarting of a dead earlier guard, old pid dead), rstlive (the same with the pid of the running dnsmasq), ghost
+# (rst whose old pid 99998 the next list still shows once, dead by the time it is read), orphan (the guard dies: its orphan watch runs da_orphan),
+# stop (da_finish, as when the guard stops), - (a round).
+{ echo 'glog() { echo "LOG $*"; }'
+  echo 'd=$1; P=$d/p; R=$d/r; T=0; M=rx; TICK=0.1; PIDIN_MAX=10; PI_BIN=$d/pidin'
+  echo 'g_pi_find() { test -n "$PI_BIN"; }'
+  sed -n '/^g_ctl() {/,/^}/p' "$R/unit/wlcp-guard.sh"
+  sed -n '/^DNSMASQ_BIN=/,/^# Client Wi-Fi off while WL runs/p' "$R/unit/wlcp-guard.sh" | sed '$d' | sed 's/^da_scan() {/da_scan_real() {/'
+  echo 'DA_SC=0; da_scan() { if test -e $d/race; then DA_SC=$((DA_SC + 1)); if test $DA_SC = 2; then rm -f $d/race; echo "dhcp-host=02:00:00:00:00:88,SDIS2,10.173.189.101" > $SDISF; fi; fi; da_scan_real; }'
+  echo 'g_ctl; DNSMASQ_BIN=$d/dnsmasq; SDISF=$d/sdis.conf; DA_WAIT=4; DA_INT=1; DA_TERMW=2; DA_VERW=3; DA_WATCH=2; DA_REDO=2'
+  echo 'while read cmd; do case $cmd in rx|off|mac) M=$cmd ;; sw) : > $DA_OFF ;; nosw) rm -f $DA_OFF ;; up) DQ_FACT=1 $d/dnsmasq ;; sdis) $d/sdis ;; stop) da_finish ;;'
+  echo '  sdisq) echo "dhcp-host=02:00:00:00:00:77,SDIS1,10.173.189.100" > $SDISF ;; race) : > $d/race ;; late) T=1000 ;; later) DA_LATER=1 ;; rst) echo 99998 > $DAR ;;'
+  echo '  rstlive) for f in $d/dq/*; do test -f $f && echo ${f##*/} > $DAR; done ;; ghost) echo 99998 > $DAR; echo "99998 /eso/bin/apps/dnsmasq" > $d/ghost ;;'
+  echo '  die) for f in $d/dq/*; do test -f $f && kill -9 ${f##*/} 2>/dev/null; done; sleep 0.2 ;; orphan) da_orphan; DA_ST=done ;; esac'
+  echo '  case $cmd in stop|orphan) ;; *) g_dnsauth ;; esac; i=0; while test -n "$DA_QPID" && kill -0 $DA_QPID 2>/dev/null && test $i -lt 10; do sleep 0.1; i=$((i + 1)); done'
+  echo '  sleep 0.1; echo "ST $DA_ST"; T=$((T + 1)); done'
+} > "$W/dnsauth-harness.sh"
+da_reap() { local f; for f in "$W/da"/dq/*; do [ -f "$f" ] && kill -9 "${f##*/}" 2>/dev/null; done; }
+da_case() {   # FACTORY (none | "" = plain | its arguments) INCLUDE (none | content) STEPS... -> $W/da/out, our starts in $W/da/starts;
+              # DA_KEEP=1: the same unit (dir, processes, marker), a new guard; DA_STUB=1: the factory dnsmasq ignores SIGTERM; DA_FAIL="n...": our start n fails
+    local d="$W/da" n
+    if [ "${DA_KEEP:-}" != 1 ]; then
+        da_reap; rm -rf "$d"; mkdir -p "$d/p" "$d/r" "$d/dq"
+        { echo '#!/bin/sh'; echo 'd='"$d"; echo '[ "$*" = "-p dnsmasq arg" ] || exit 9'; echo 'echo "     pid Arguments"'
+          echo 'for f in $d/dq/*; do [ -f "$f" ] || continue; p=${f##*/}; kill -0 $p 2>/dev/null && echo "$p $(cat $f)"; done'
+          echo '[ -f $d/ghost ] && { cat $d/ghost; rm -f $d/ghost; }; exit 0'; } > "$d/pidin"
+        { echo '#!/bin/sh'; echo 'd='"$d"
+          echo 'if [ -z "$DQ_FACT" ]; then n=$(cat $d/startn 2>/dev/null || echo 0); n=$((n + 1)); echo $n > $d/startn'
+          echo '  echo "start $n preload=[${LD_PRELOAD:-}] hook=[${WLCP_BTHOOK:-}] args=[$*]" >> $d/starts; [ -e $d/fail$n ] && exit 2'
+          echo '  if grep -qx dhcp-authoritative $d/sdis.conf 2>/dev/null; then echo "conf $n auth" >> $d/starts; else echo "conf $n plain" >> $d/starts; fi; fi'
+          echo 'if [ -n "$DQ_STUB" ]; then sh -c "trap \"\" TERM; exec sleep 300" </dev/null >/dev/null 2>&1 & else sleep 300 </dev/null >/dev/null 2>&1 & fi'
+          echo 'echo "/eso/bin/apps/dnsmasq${DQ_ARGS:+ $DQ_ARGS}" > $d/dq/$!; exit 0'; } > "$d/dnsmasq"
+        { echo '#!/bin/sh'; echo 'd='"$d"; echo 'echo "dhcp-host=02:00:00:00:00:77,SDIS1,10.173.189.100" > $d/sdis.conf'
+          echo 'for f in $d/dq/*; do [ -f "$f" ] && kill ${f##*/} 2>/dev/null; done; sleep 0.2; DQ_FACT=1 $d/dnsmasq'; } > "$d/sdis"
+        chmod +x "$d/pidin" "$d/dnsmasq" "$d/sdis"
+        [ "$2" = none ] || printf '%s' "$2" > "$d/sdis.conf"
+        echo "leases" > "$d/leases"
+        [ "$1" = none ] || DQ_FACT=1 DQ_ARGS=$1 DQ_STUB=${DA_STUB:-} "$d/dnsmasq"
+    fi
+    for n in ${DA_FAIL:-}; do : > "$d/fail$n"; done
+    shift 2; for n in "$@"; do echo "$n"; done | ( LD_PRELOAD=/lib/launcher-test.so WLCP_BTHOOK=bridge; export LD_PRELOAD WLCP_BTHOOK; exec $SH "$W/dnsauth-harness.sh" "$d" ) > "$d/out" 2>&1
+}
+da_pids() { local f; for f in "$W/da"/dq/*; do [ -f "$f" ] && kill -0 "${f##*/}" 2>/dev/null && echo "${f##*/}"; done; }
+da_live() { da_pids | grep -c . ; }
+da_starts() { grep -c '^start' "$W/da/starts" 2>/dev/null || true; }
+D0='dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100
+'
+da_case "" "$D0" - - - - - - -
+OLD=$(ls "$W/da/dq"); NEW=$(da_pids)
+[ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100
+dhcp-authoritative" ] && [ "$(cat "$W/da/starts")" = "start 1 preload=[] hook=[] args=[]
+conf 1 auth" ] && [ "$(da_live)" = 1 ] && [ -n "$NEW" ] && [ "$(echo "$OLD" | grep -cvx "$NEW")" = 1 ] \
+  && grep -q "SIGTERM to pid .* to restart it (leases kept, no station deauthenticated)" "$W/da/out" && grep -q "dnsmasq pid $NEW runs again, now authoritative" "$W/da/out" \
+  && grep -qx "state=ok" "$W/da/r/dnsmasq-auth" && grep -qx "pid=$NEW" "$W/da/r/dnsmasq-auth" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && [ "$(cat "$W/da/leases")" = leases ] \
+  && [ "$(cat "$W/da/r/dnsmasq-auth.orig")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] && [ ! -e "$W/da/sdis.conf.new" ] \
+  && ok "dnsmasq authoritative: the line appended to the include (old content kept), the factory dnsmasq restarted once (SIGTERM, start without arguments, no preload), checked, marker; then watched" \
+  || bad "dnsmasq authoritative: $(cat "$W/da/out" "$W/da/starts" "$W/da/sdis.conf" 2>&1)"
+# a second guard of the same unit start: the marker -> only watched, no restart
+DA_KEEP=1 da_case x x - - - - -
+[ "$(da_starts)" = 1 ] && grep -q "already made authoritative in this unit start" "$W/da/out" && [ "$(da_pids)" = "$NEW" ] \
+  && ok "dnsmasq authoritative: the marker of this unit start: a restarted guard only watches (no second restart)" || bad "marker: $(cat "$W/da/out" "$W/da/starts")"
+# SDIS rewrites the include and restarts dnsmasq: redone, at most DA_REDO (2) times per unit start
+DA_KEEP=1 da_case x x - - sdis - - - - - - - sdis - - - - - - - sdis - - - - - - -
+[ "$(da_starts)" = 3 ] && [ "$(grep -c '^conf . auth' "$W/da/starts")" = 3 ] && [ "$(grep -c 'is gone from .* redo [12] of 2' "$W/da/out")" = 2 ] \
+  && [ "$(grep -c 'is gone from .* again: already redone 2 times in this unit start, left as it is' "$W/da/out")" = 1 ] && [ "$(da_live)" = 1 ] && [ "$(tail -1 "$W/da/out")" = "ST done" ] \
+  && ! grep -qx dhcp-authoritative "$W/da/sdis.conf" && grep -qx 'redo=2' "$W/da/r/dnsmasq-auth" \
+  && ok "dnsmasq authoritative: SDIS rewrote the include and restarted dnsmasq -> line added and restarted again, at most DA_REDO times per unit start (logged)" \
+  || bad "SDIS redo: $(cat "$W/da/out" "$W/da/starts")"
+# the line already there -> no restart
+da_case "" "dhcp-authoritative
+" - - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 1 ] && grep -q "dhcp-authoritative is already in .*: nothing to restart" "$W/da/out" && [ "$(cat "$W/da/sdis.conf")" = dhcp-authoritative ] \
+  && ok "dnsmasq authoritative: the line already in the include -> nothing written, no restart" || bad "present: $(cat "$W/da/out")"
+# the kill switch; then the receiver off; then both allow it -> acts
+da_case "" "" sw - - - nosw off - - rx - - - - -
+[ "$(grep -c "DNSMASQ_AUTH_OFF: dnsmasq left as it is" "$W/da/out")" = 1 ] && [ "$(da_starts)" = 1 ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && [ "$(sed -n '1,9p' "$W/da/out" | grep -c 'SIGTERM')" = 0 ] \
+  && ok "dnsmasq authoritative: nothing with DNSMASQ_AUTH_OFF (one line) or while the receiver is off; done once both allow it" || bad "switch: $(cat "$W/da/out")"
+da_case "" "" sw - - - - -
+[ ! -e "$W/da/starts" ] && [ ! -s "$W/da/sdis.conf" ] && [ ! -e "$W/da/r/dnsmasq-auth" ] && [ "$(da_live)" = 1 ] && ok "  ... DNSMASQ_AUTH_OFF: include, dnsmasq and marker untouched" || bad "switch untouched: $(cat "$W/da/out")"
+da_case "" "" off - - - -
+[ ! -e "$W/da/starts" ] && [ ! -s "$W/da/sdis.conf" ] && [ ! -e "$W/da/r/dnsmasq-auth" ] && ! grep -q LOG "$W/da/out" && ok "  ... receiver off (WL off): nothing touched, nothing logged" || bad "mode off: $(cat "$W/da/out")"
+# no dnsmasq: never started by the guard; looked for for DA_WAIT rounds, then given up
+da_case none "" - - - - - - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 0 ] && [ "$(grep -c "none runs (yet)" "$W/da/out")" = 1 ] && grep -q "none runs 4 s after the guard started: not started by WL" "$W/da/out" && [ "$(tail -1 "$W/da/out")" = "ST done" ] && [ ! -s "$W/da/sdis.conf" ] \
+  && ok "dnsmasq authoritative: no dnsmasq runs -> none started, include untouched, looked for DA_WAIT rounds (one line), then given up" || bad "absent: $(cat "$W/da/out")"
+# a dnsmasq that appears after the guard started (the factory start later) is taken
+da_case none "" - - up - - - - - - -
+[ "$(da_starts)" = 1 ] && grep -q "now authoritative" "$W/da/out" && [ "$(da_live)" = 1 ] && ok "dnsmasq authoritative: a dnsmasq that starts after the guard is taken when it appears" || bad "late: $(cat "$W/da/out")"
+# the ULP start (with arguments) and two of them: untouched
+da_case "-C /etc/dnsmasq_ulp.conf" "" - - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 1 ] && [ ! -s "$W/da/sdis.conf" ] && grep -q "runs with arguments (-C /etc/dnsmasq_ulp.conf), not the factory hotspot start: left untouched" "$W/da/out" \
+  && ok "dnsmasq authoritative: a dnsmasq with arguments (ULP mode) is left untouched (include too)" || bad "args: $(cat "$W/da/out")"
+da_case "" "" up - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 2 ] && grep -q "2 processes run: left untouched" "$W/da/out" && ok "dnsmasq authoritative: two dnsmasq processes -> untouched" || bad "two: $(cat "$W/da/out")"
+# the first start fails -> the include put back, started once more, WARNING; both fail -> WARNING, marker failed
+DA_FAIL=1 da_case "" "$D0" - - - - - - - - - - -
+[ "$(da_starts)" = 2 ] && [ "$(grep '^conf' "$W/da/starts")" = "conf 2 plain" ] && grep -q "WARNING dnsmasq did not come back within 3 s after the restart (.*start exit status 2): .* put back as it was, started once more" "$W/da/out" \
+  && grep -q "runs again (second start, the include as it was: not authoritative)" "$W/da/out" && [ "$(da_live)" = 1 ] && [ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" ] \
+  && ok "dnsmasq authoritative: the restarted dnsmasq does not come back -> the include as it was, started once more, WARNING line" || bad "restart failure: $(cat "$W/da/out" "$W/da/starts")"
+DA_FAIL="1 2" da_case "" "$D0" - - - - - - - - - - - - -
+[ "$(da_starts)" = 2 ] && grep -q "WARNING dnsmasq still not seen 3 s after the second start" "$W/da/out" && grep -qx "state=failed" "$W/da/r/dnsmasq-auth" && [ "$(tail -1 "$W/da/out")" = "ST done" ] \
+  && ok "  ... both starts fail: one more WARNING (DNS and DHCP may be down), marker failed, no third start" || bad "double failure: $(cat "$W/da/out" "$W/da/starts")"
+DA_KEEP=1 da_case x x - - -
+[ "$(da_starts)" = 2 ] && grep -q "could not restart it .*: not tried again" "$W/da/out" && ok "  ... a later guard of the same unit start does not try again" || bad "failed marker: $(cat "$W/da/out")"
+# a dnsmasq that ignores SIGTERM: SIGKILL after DA_TERMW rounds (only that pid), then started
+DA_STUB=1 da_case "" "" - - - - - - - - -
+grep -q "SIGKILL (it did not end within 2 s after SIGTERM)" "$W/da/out" && [ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "now authoritative" "$W/da/out" \
+  && ok "dnsmasq authoritative: a dnsmasq that ignores SIGTERM gets SIGKILL, then the new one starts" || bad "stubborn: $(cat "$W/da/out")"
+# an include whose last line has no LF; the guard stops between SIGTERM and the new start -> dnsmasq started before it ends
+da_case "" "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" - - stop
+[ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100
+dhcp-authoritative" ] && ok "dnsmasq authoritative: an include whose last line has no LF gets the line on a line of its own" || bad "no LF: $(cat "$W/da/sdis.conf")"
+sleep 0.3
+grep -q "the guard stops during its restart of dnsmasq: started before it ends, then checked" "$W/da/out" && [ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] \
+  && grep -q "dnsmasq pid $(da_pids) runs (checked as the guard stops)" "$W/da/out" && grep -qx "state=ok" "$W/da/r/dnsmasq-auth" && grep -qx "pid=$(da_pids)" "$W/da/r/dnsmasq-auth" \
+  && ok "dnsmasq authoritative: the guard stops in the middle of the restart -> dnsmasq started before it ends (never left down), checked, its pid in the marker" || bad "stop mid-restart: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# M1: the append is in place: the include keeps its inode and mode; the restore after a failed start too
+da_case "" "$D0" ; chmod 640 "$W/da/sdis.conf"; I0=$(ls -i "$W/da/sdis.conf" | awk '{ print $1 }')
+DA_KEEP=1 da_case x x - - - - - -
+[ "$(ls -i "$W/da/sdis.conf" | awk '{ print $1 }')" = "$I0" ] && [ "$(ls -l "$W/da/sdis.conf" | cut -c1-10)" = "-rw-r-----" ] && grep -qx dhcp-authoritative "$W/da/sdis.conf" \
+  && grep -q "line appended in place" "$W/da/out" && [ "$(ls "$W/da" | grep -c 'sdis.conf.')" = 0 ] \
+  && ok "dnsmasq authoritative: the line is appended in place (same inode, mode 640 kept, no .new file)" || bad "in place: $(cat "$W/da/out"; ls -li "$W/da")"
+da_case "" "$D0" ; chmod 640 "$W/da/sdis.conf"; I0=$(ls -i "$W/da/sdis.conf" | awk '{ print $1 }')
+DA_FAIL=1 DA_KEEP=1 da_case x x - - - - - - - - - - -
+[ "$(ls -i "$W/da/sdis.conf" | awk '{ print $1 }')" = "$I0" ] && [ "$(ls -l "$W/da/sdis.conf" | cut -c1-10)" = "-rw-r-----" ] && [ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" ] \
+  && grep -q "put back as it was, started once more" "$W/da/out" && ok "  ... the include put back in place after a failed start (same inode, mode kept)" || bad "restore in place: $(cat "$W/da/out"; ls -li "$W/da")"
+# the orphan watch: the guard dies between SIGTERM and the check -> started by the orphan watch; the next guard only adopts it
+da_case "" "$D0" - - orphan
+sleep 0.3
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "orphan watch: the guard died during the dnsmasq restart: .* started" "$W/da/out" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] \
+  && grep -qx "conf 1 auth" "$W/da/starts" && ok "dnsmasq authoritative: the guard dies during the restart -> its orphan watch starts dnsmasq (marker .restarting gone)" || bad "orphan: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+DA_KEEP=1 da_case x x - - - -
+[ "$(da_starts)" = 1 ] && grep -q "is already in .*: nothing to restart" "$W/da/out" && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "  ... the next guard finds the line and the running dnsmasq: only watched" || bad "after orphan: $(cat "$W/da/out")"
+# M2: a .restarting left by a dead earlier guard (its orphan watch did not run) and no dnsmasq: started once, checked; also with the switch
+DA1="${D0}dhcp-authoritative
+"
+da_case none "$DA1" rst - - - - - -
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "dnsmasq-auth.restarting exists: an earlier guard of this unit start died" "$W/da/out" \
+  && grep -q "died during its restart of dnsmasq (dnsmasq-auth.restarting, old pid 99998) and none runs: started once (clean environment), then checked" "$W/da/out" \
+  && grep -qx "start 1 preload=\[\] hook=\[\] args=\[\]" "$W/da/starts" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && grep -qx "pid=$(da_pids)" "$W/da/r/dnsmasq-auth" && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: a .restarting of a dead earlier guard and no dnsmasq -> started once (clean environment), checked, marker ok with its pid (M2)" || bad "M2: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+da_case none "$DA1" sw rst - - - - - -
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && ok "  ... also with DNSMASQ_AUTH_OFF (it only undoes the half-done restart)" || bad "M2 switch: $(cat "$W/da/out")"
+da_case "" "$DA1" rst - - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 1 ] && grep -q "1 running now: none started" "$W/da/out" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] \
+  && ok "  ... a dnsmasq runs: none started, the marker removed, then the normal way" || bad "M2 running: $(cat "$W/da/out")"
+# R1 (review of 74bfe94): the list shows only the old pid of the dead guard's restart, but it is gone when looked at -> none runs: started
+da_case none "$DA1" ghost - - - - - -
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "old pid 99998) and only its old pid was listed, gone now: none runs: started once (clean environment), then checked" "$W/da/out" \
+  && ! grep -q "running now: none started" "$W/da/out" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && grep -qx "pid=$(da_pids)" "$W/da/r/dnsmasq-auth" && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: a .restarting whose old pid is listed alone but already gone -> none runs: started once, checked (R1)" || bad "R1 ghost: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# R2: the old pid of the dead guard's restart still runs (it may never have had its SIGTERM) -> SIGTERM now, then started and checked
+da_case "" "$DA1" rstlive - - - - - - -
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "still runs (the earlier guard may have died before or after its SIGTERM): taken over (SIGTERM now, SIGKILL after 2 s" "$W/da/out" \
+  && ! grep -q "SIGKILL (it did not end" "$W/da/out" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: the old pid of a dead guard's restart still runs -> SIGTERM now (it ends, no SIGKILL), started once, checked (R2)" || bad "R2 term: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+DA_STUB=1 da_case "" "$DA1" rstlive - - - - - - - - -
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "SIGTERM now, SIGKILL after 2 s" "$W/da/out" && grep -q "SIGKILL (it did not end within 2 s after SIGTERM)" "$W/da/out" && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "  ... one that ignores SIGTERM: SIGKILL after DA_TERMW, then started and checked" || bad "R2 kill: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# L1: the pid ended between the list and the SIGTERM -> no second dnsmasq, the list read again
+da_case "" "$D0" - die - - up - - - -
+[ ! -e "$W/da/starts" ] && [ "$(da_live)" = 1 ] && grep -q "but SIGTERM to pid .* failed (it ended meanwhile): no dnsmasq started, the list is read again" "$W/da/out" \
+  && grep -q "is already in .*: nothing to restart" "$W/da/out" && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: SIGTERM to a pid that ended meanwhile fails -> nothing started, the list read again; the next dnsmasq has the line (L1)" || bad "stale pid: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# L1: the connection manager rewrites the include and restarts dnsmasq during our check -> the line gone: logged so, redone
+da_case "" "$D0" - - - sdis - - - - - - - - - -
+[ "$(da_starts)" = 2 ] && [ "$(grep -c '^conf . auth' "$W/da/starts")" = 2 ] && grep -q "but dhcp-authoritative is gone from .* NOT authoritative; handled like a restart by the unit" "$W/da/out" \
+  && grep -q "redo 1 of 2" "$W/da/out" && [ "$(da_live)" = 1 ] && grep -qx dhcp-authoritative "$W/da/sdis.conf" \
+  && [ "$(grep -c "runs again, now authoritative" "$W/da/out")" = 1 ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: the connection manager restarts dnsmasq without the line during our check -> logged as not authoritative, redone (L1)" || bad "verify race: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# the include rewritten right after our append (before the read-back): not restarted, the writer's content kept; next look appends again
+da_case "" "$D0" - race - - - - - - - -
+grep -q "appended but gone when read back (.* rewritten meanwhile, the connection manager?): not restarted" "$W/da/out" && [ "$(da_starts)" = 1 ] && grep -qx "conf 1 auth" "$W/da/starts" \
+  && [ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:88,SDIS2,10.173.189.101
+dhcp-authoritative" ] && [ "$(da_live)" = 1 ] && [ "$(tail -1 "$W/da/out")" = "ST watch" ] \
+  && ok "dnsmasq authoritative: the include rewritten during our append -> no restart on it, the writer's content kept (no restore over it), appended again on the next look" || bad "write race: $(cat "$W/da/out" "$W/da/starts" "$W/da/sdis.conf" 2>&1)"
+# the include rewritten (no restart) while we wait for the old dnsmasq to end: the new one starts without the line -> redo
+da_case "" "$D0" - - sdisq - - - - - - - - - -
+[ "$(da_starts)" = 2 ] && grep -qx "conf 1 plain" "$W/da/starts" && grep -qx "conf 2 auth" "$W/da/starts" && grep -q "NOT authoritative; handled like a restart" "$W/da/out" && [ "$(da_live)" = 1 ] \
+  && ok "  ... the include rewritten between our append and the restart: the check sees it and redoes it" || bad "rewrite before start: $(cat "$W/da/out" "$W/da/starts" 2>&1)"
+# L3: the guard stops while its start is being checked -> checked before it ends, the pid in the marker; a start that fails -> failed
+da_case "" "$D0" - - - stop
+sleep 0.3
+[ "$(da_starts)" = 1 ] && [ "$(da_live)" = 1 ] && grep -q "dnsmasq pid $(da_pids) runs (checked as the guard stops)" "$W/da/out" && grep -qx "state=ok" "$W/da/r/dnsmasq-auth" && grep -qx "pid=$(da_pids)" "$W/da/r/dnsmasq-auth" \
+  && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] && ok "dnsmasq authoritative: the guard stops during the check -> checked, state=ok only with the pid (L3)" || bad "stop in verify: $(cat "$W/da/out" "$W/da/r/dnsmasq-auth" 2>&1)"
+DA_FAIL=1 da_case "" "$D0" - - - stop
+sleep 0.3
+grep -qx "state=failed" "$W/da/r/dnsmasq-auth" && grep -qx "pid=" "$W/da/r/dnsmasq-auth" && grep -q "WARNING dnsmasq not seen 3 s after its start (guard stopping; .*put back as it was, started once more (not checked: the guard ends)" "$W/da/out" \
+  && [ "$(da_live)" = 1 ] && [ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" ] && [ ! -e "$W/da/r/dnsmasq-auth.restarting" ] \
+  && ok "  ... its start failed: include put back, started once more, marker failed (never ok with an empty pid)" || bad "stop in verify, failed: $(cat "$W/da/out" "$W/da/r/dnsmasq-auth" 2>&1)"
+# L2: the first restart only early in the unit start
+da_case "" "$D0" late - - - -
+[ ! -e "$W/da/starts" ] && [ "$(grep -c "too late in this unit start (guard round 10.., restarts only before round 120): left factory" "$W/da/out")" = 1 ] && [ "$(cat "$W/da/sdis.conf")" = "dhcp-host=02:00:00:00:00:66,SDIS1,10.173.189.100" ] \
+  && [ ! -e "$W/da/r/dnsmasq-auth" ] && [ "$(tail -1 "$W/da/out")" = "ST done" ] && ok "dnsmasq authoritative: guard round >= 120 -> one line too late in this unit start, left factory (L2)" || bad "late: $(cat "$W/da/out")"
+da_case "" "$D0" later - - - -
+[ ! -e "$W/da/starts" ] && grep -q "too late in this unit start (an earlier guard ran in this unit start): left factory" "$W/da/out" && ok "  ... also for a guard after an earlier one of this unit start" || bad "later: $(cat "$W/da/out")"
+da_reap
 # ---- the settings app (hmi/APP-DESIGN.md 3.3): G1 wireless=off, G2 the guard's status file, G3 hotspot_start, G4 BT_CLIENT_ON,
 # the peers backup with an empty peers file; DEFAULT OFF first: without /mnt/persist/wlcp/settings nothing of it acts
 setf() { echo "$1" > "$P/settings.new" && mv -f "$P/settings.new" "$P/settings"; }
@@ -2066,8 +2293,9 @@ svc2 logs; [ -s "$W/med/WLCP_LOGS/logs-airplayd.log.txt" ] && [ -s "$W/med/WLCP_
 run logs-clear; rc_is 0
 [ ! -e "$LG/airplayd.log" ] && [ ! -e "$LG/airplayd.log.old" ] && [ ! -e "$GLOG" ] && [ -e "$RD/wlcp-guard.pid" ] && [ -e "$RD/log-space-ok" ] && [ -e "$RD/wlcp-guard.state" ] && [ -e "$RD/airplayd.started" ] && alive "$GP" \
     && ok "logs-clear: receiver and guard logs gone; pid, state, .started files, log-space-ok and the running guard stay" || bad "logs-clear: $(ls "$RD" "$LG" | tr '\n' ' ')"
-# a later start of this boot (factory): the stop file ends the guard and all three daemons, btstack is not held up
-APP=$(pidof_d airplayd); WDP=$(pidof_d wlcpd); o=$(rwrun); case "$o" in "args=btstack 1 preload= hook= wd="*) ok "second start of the boot: factory btstack at once" ;; *) bad "second start: $o" ;; esac
+# a later start of this boot after the hooked-start limit (factory): the stop file ends the guard and all three daemons, btstack is not held up
+echo 3 > "$RD/bt-count"
+APP=$(pidof_d airplayd); WDP=$(pidof_d wlcpd); o=$(rwrun); case "$o" in "args=btstack 1 preload= hook= wd="*) ok "start after the limit of the boot: factory btstack at once" ;; *) bad "start after the limit: $o" ;; esac
 i=0; while alive "$GP" && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 ! alive "$GP" && ! alive "$APP" && ! alive "$WDP" && ok "  ... the guard stopped airplayd, wlcp-bonjour and wlcpd and ended" || bad "guard after the factory start"
 # WL install over a RUNNING install: ENABLED first, the guard ends with its daemons before any file changes

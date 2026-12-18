@@ -162,15 +162,28 @@ link_start = auto
 # hotspot follows the radio's Wi-Fi uplink and can move ~15 s after the unit start, whenever the phone connected. Both rules
 # must hold, still bounded by wifi_chan_max_wait_ms (one log line says why it waits). 0 = off. wifi_source=uaputl only.
 #wifi_chan_min_uptime_ms = 25000
+# the uptime rule is skipped while this file exists and the settle rule is on: the guard writes /ramdisk/wlcp/client-paused once it
+# has switched the radio's Wi-Fi client off (no uplink left to move the channel), so the settle rule alone decides. Empty = never
+# skipped, the DEFAULT: the marker does not prove the client is off at boot (it may still be joining and moving the channel);
+# check a boot log (client off before the phone joins, channel unchanged) before setting it
+#wifi_chan_uptime_skip_file =
 # wifi_source=uaputl: after the Wi-Fi reply the hotspot station count (sta_list, no address logged) is read every
 # wifi_chan_poll_ms for up to wifi_join_watch_ms (0 = off); no new station: a warning to check that the hotspot is on
 #wifi_join_watch_ms = 30000
 #handover_close_ms = 0
 # visit 5: no new hotspot station this long after CarPlayStartSession (Bluetooth link; wifi_source = uaputl with the join
 # watch on) -> it is sent again, the Bluetooth link kept, through the same gates (receiver listening, wired iPhone, channel);
-# at most start_join_retries times per link (0 = off)
+# at most start_join_retries times per link (0 = off); not while airplayd's session file (airplay_session_path) shows a session
+# offered or up (a phone that joined before the Wi-Fi reply is no new station; its live session gets no second 0x4301)
+# and never after a session that reached RECORD (the link then counts as joined)
 #start_join_retry_ms = 20000
 #start_join_retries = 3
+# car 2026-12-17: an AirPlay session that ends without RECORD while the Bluetooth link waits in HANDOVER (the phone was on the
+# hotspot before the Bluetooth handshake) -> CarPlayStartSession sent again this long after the end, unless a new session
+# shows first; counted with the re-sends above (start_join_retries per link); 0 = off. airplayd's session file
+# (its hmi_session_path) is read every 500 ms in HANDOVER; empty path = off
+#start_resend_on_session_end_ms = 1500
+#airplay_session_path = /ramdisk/wlcp/hmi/session
 #retrans_ms = 4000
 #cumack_ms = 500
 #max_retrans = 4

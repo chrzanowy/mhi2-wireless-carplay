@@ -57,6 +57,8 @@ static const key_def KEYS[] = {
     {"gone_silence_s", U(gone_silence_s, 2, 3600)},
     {"gone_timing_miss", U(gone_timing_miss, 0, 100)},
     {"gone_after_events_s", U(gone_after_events_s, 0, 60)},
+    {"setup_gone_s", U(setup_gone_s, 2, 60)},
+    {"setup_gone_miss", U(setup_gone_miss, 0, 20)},
     {"events_lost_end_s", U(events_lost_end_s, 0, 60)},
     {"events_stall_s", U(events_stall_s, 0, 120)},
     {"udp_rcvbuf", U(udp_rcvbuf, 0, 4194304)},
@@ -106,6 +108,7 @@ static const key_def KEYS[] = {
     {"pair_window_s", U(pair_window_s, 10, 3600)},
     {"preverify_timeout_s", U(preverify_timeout_s, 0, 600)},
     {"auth_setup_gap_s", U(auth_setup_gap_s, 0, 600)},
+    {"mfi_cert_prefetch", B(mfi_cert_prefetch)},
     {"feature_iap_channel", B(feature_iap_channel)},
     {"iap2_session", B(iap2_session)},
     {"iap2_session_port", U(iap2_session_port, 1, 65535)},
@@ -257,6 +260,8 @@ void ap_conf_defaults(ap_conf *c)
     c->gone_silence_s = 15;   /* review 2026-11-28: above the ~10 s keep-alive period of keepAliveLowPower */
     c->gone_timing_miss = 3;
     c->gone_after_events_s = 3; /* visit 6 live drive (2026-12-04): the phone closed the event channel at 53.8 s, we noticed at 68.9 s */
+    c->setup_gone_s = 4;        /* car 2026-12-17: the phone gave up a first session after SETUP, we noticed ~9 s later */
+    c->setup_gone_miss = 0;     /* off by default (review 2026-12-17): the dnsmasq fix of wlcp-guard removes the main trigger */
     c->events_lost_end_s = 3;   /* issue #11 tester 2026-12-16: touch and the AID map froze while the picture and audio went on */
     c->events_stall_s = 10;
     /* the phone-facing ports, IPC.md "Ports": the hotspot firewall opens exactly these */
@@ -307,6 +312,7 @@ void ap_conf_defaults(ap_conf *c)
     c->pair_window_s = 120;
     c->preverify_timeout_s = 10;
     c->auth_setup_gap_s = 5;
+    c->mfi_cert_prefetch = 1;
     strcpy(c->name, "airplayd");
     strcpy(c->model, "MHI2-WCP");
     strcpy(c->manufacturer, "airplayd");

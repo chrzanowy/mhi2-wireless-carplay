@@ -673,11 +673,15 @@ static void join_restart(wlcp_session *s)
 /* Re-send of 0x4301 when no new station joined the hotspot within start_join_retry_ms after it (visit 5: the phone still on the
  * cable when it came, then unplugged; it never joined and the Bluetooth link stayed in HANDOVER for 74 s). The Bluetooth link is
  * kept (forcing a new Bluetooth handshake makes the iPhone refuse the car for minutes); the re-send goes through the same gates
- * as the first one (receiver listening, wired iPhone, channel). Returns ms until it is due, -1 when nothing to watch. */
+ * as the first one (receiver listening, wired iPhone, channel). Not while airplayd's session file shows a session offered or up
+ * (aps_id, see aps_watch): a phone that joined the hotspot before the Wi-Fi reply is no new station, but its live session must not
+ * get 0x4301 again (review of 2c72e71); a session that ends without RECORD is aps_watch's case. A session that reached RECORD
+ * sets joined (aps_watch), so its end brings no re-send from here either. Returns ms until it is due, -1 when nothing to watch. */
 static int32_t join_retry(wlcp_session *s, uint32_t now)
 {
     uint32_t at;
     if (s->transport != WLCP_TR_BT || s->phase != WP_HANDOVER || s->start_sent != 1 || s->joined || s->start_resend_pending ||
+        s->aps_id[0] ||
         !s->conf->start_join_retry_ms || s->join_retries >= s->conf->start_join_retries || !s->conf->wifi_from_uaputl ||
         !s->conf->wifi_join_watch_ms || s->join_errs >= WLCP_POLL_MAX_ERRS || s->close_reason)
         return -1;   /* (an unreadable station list cannot tell a joined phone from a missing one: no re-send then) */
@@ -691,6 +695,90 @@ static int32_t join_retry(wlcp_session *s, uint32_t now)
     wlcp_log(WL_INFO, "no new hotspot station %u ms after CarPlayStartSession: it is sent once more (the Bluetooth link is kept)",
              (unsigned)(now - s->start_sent_at));
     return 0;
+}
+
+/* Re-send of 0x4301 when an AirPlay session of airplayd ends without RECORD while this Bluetooth link waits in HANDOVER (car
+ * 2026-12-17, 3 of 4 boots: the iPhone joined the hotspot before the Bluetooth handshake, opened the AirPlay session after 0x4301,
+ * pair-verify, SETUP, /info, then stayed silent and closed it ~10 s later without RECORD; the Bluetooth link stayed in HANDOVER and
+ * only the no-new-station rule above brought it back, 20 s after 0x4301). The signal is airplayd's session file (IPC.md "Session
+ * file": offered after SETUP, up after RECORD, removed when the session ends), read every WLCP_APS_POLL_MS through env.ap_session.
+ * A session seen without RECORD that is gone again -> 0x4301 once more start_resend_on_session_end_ms later, unless a new session
+ * shows first; a session that had RECORD ends the normal way. Counted with the join re-sends (start_join_retries per link), the
+ * Bluetooth link kept, through the same gates. Returns ms until it wants the next call, -1 = nothing to watch, 0 = a re-send is
+ * now pending. */
+static int32_t aps_watch(wlcp_session *s, uint32_t now)
+{
+    char id[WLCP_APS_ID];
+    int st, next;
+    if (s->transport != WLCP_TR_BT || s->phase != WP_HANDOVER || s->start_sent != 1 || s->close_reason || !s->env.ap_session ||
+        !s->conf->start_resend_on_session_end_ms) {
+        s->aps_due = 0;
+        return -1;
+    }
+    if (due(now, s->aps_poll_at)) {
+        s->aps_poll_at = now + WLCP_APS_POLL_MS;
+        st = s->env.ap_session(s->env.ctx, id, sizeof id);
+        if (st < 0) { /* keep what was known; a damaged file says nothing about the end of a session */
+            if (++s->aps_errs == 3)
+                wlcp_log(WL_WARN, "%s", "AirPlay session file unreadable 3 times in a row (the re-send at a session without RECORD "
+                                        "waits for a readable one)");
+        } else {
+            s->aps_errs = 0;
+            if (st > 0) {
+                if (strcmp(id, s->aps_id)) {
+                    if (s->aps_due) {
+                        s->aps_due = 0;
+                        wlcp_log(WL_INFO, "%s", "a new AirPlay session came before the re-send: CarPlayStartSession is not sent again");
+                    }
+                    snprintf(s->aps_id, sizeof s->aps_id, "%s", id);
+                    s->aps_up = 0;
+                    wlcp_log(WL_DEBUG, "AirPlay session %s seen in HANDOVER (%s)", s->aps_id, st == 2 ? "up" : "offered");
+                }
+                if (st == 2 && !s->aps_up) {
+                    s->aps_up = 1;
+                    /* a session that reached RECORD means the phone is on the hotspot: the link counts as joined, so the
+                       no-new-station rule (join_retry) never sends 0x4301 again after that session ends */
+                    s->joined = 1;
+                    wlcp_log(WL_DEBUG, "AirPlay session %s up (RECORD): the link counts as joined", s->aps_id);
+                }
+            } else if (s->aps_id[0]) {
+                if (!s->aps_up) {
+                    s->aps_due = 1;
+                    s->aps_end_at = now;
+                    s->aps_due_at = now + s->conf->start_resend_on_session_end_ms;
+                    wlcp_log(WL_INFO, "AirPlay session %s ended without RECORD while the Bluetooth link waits in HANDOVER: "
+                                      "CarPlayStartSession is sent again in %u ms unless a new session comes first",
+                             s->aps_id, s->conf->start_resend_on_session_end_ms);
+                } else
+                    wlcp_log(WL_DEBUG, "AirPlay session %s ended after RECORD: no re-send", s->aps_id);
+                s->aps_id[0] = 0;
+                s->aps_up = 0;
+            }
+        }
+    }
+    next = until(now, s->aps_poll_at);
+    if (!s->aps_due)
+        return next;
+    if (!due(now, s->aps_due_at)) {
+        int d = until(now, s->aps_due_at);
+        return d < next ? d : next;
+    }
+    s->aps_due = 0;
+    if (s->start_resend_pending)
+        wlcp_log(WL_INFO, "%s", "AirPlay session without RECORD: a re-send of CarPlayStartSession is already pending");
+    else if (s->join_retries >= s->conf->start_join_retries)
+        wlcp_log(WL_INFO, "AirPlay session without RECORD: CarPlayStartSession not sent again, the %u re-sends of this link "
+                          "(start_join_retries) are used up", s->conf->start_join_retries);
+    else {
+        s->join_retries++;
+        s->start_resend_pending = 1;
+        s->start_resend_why = "session";
+        s->start_hold = 0;
+        wlcp_log(WL_INFO, "AirPlay session ended without RECORD %u ms ago and no new one came: CarPlayStartSession is sent once "
+                          "more (the Bluetooth link is kept)", (unsigned)(now - s->aps_end_at));
+        return 0;
+    }
+    return next;
 }
 
 /* an unreadable station list during the join watch: back off, give up after WLCP_POLL_MAX_ERRS; 1 = the watch ended */
@@ -786,9 +874,23 @@ static int gate_on(const wlcp_session *s)
     return s->transport == WLCP_TR_BT && s->conf->wifi_from_uaputl &&
            (s->conf->wifi_chan_settle_ms || s->conf->wifi_chan_min_uptime_ms);
 }
-static int uptime_ok(const wlcp_session *s)
+static int uptime_reached(const wlcp_session *s)
 {
     return !s->conf->wifi_chan_min_uptime_ms || uptime_ms(s) >= s->conf->wifi_chan_min_uptime_ms;
+}
+/* The uptime rule only stands for "the uplink may still join a network and move the channel". The guard switches the radio's Wi-Fi
+ * client off while WL runs (unit/wlcp-guard.sh, client Wi-Fi) and leaves wifi_chan_uptime_skip_file behind once it has: with no
+ * uplink nothing is left that moves the hotspot channel, so the uptime rule is skipped and the settle rule alone decides (the
+ * channel unchanged for wifi_chan_settle_ms). Only with the settle rule on: it still catches a channel that moves anyway, and a move
+ * after the reply re-sends 0x4301 (start_resend_on_chan) as before. */
+static int client_off(const wlcp_session *s)
+{
+    return s->conf->wifi_chan_settle_ms && s->conf->wifi_chan_uptime_skip_file[0] &&
+           access(s->conf->wifi_chan_uptime_skip_file, F_OK) == 0;
+}
+static int uptime_ok(const wlcp_session *s)
+{
+    return uptime_reached(s) || client_off(s);
 }
 /* open = the system uptime rule holds AND (no settle rule OR the channel was unchanged for wifi_chan_settle_ms) */
 static int chan_settled(const wlcp_session *s)
@@ -906,6 +1008,11 @@ static void request_wifi_cfg(wlcp_session *s, const char *what)
         return;
     }
     s->wifi_pending = 0;
+    if (gate_on(s) && !uptime_reached(s))
+        wlcp_log(WL_INFO, "wifi reply at system uptime %u ms, before wifi_chan_min_uptime_ms %u: the radio's Wi-Fi client is off "
+                          "(%s) and the hotspot channel was stable for %u ms",
+                 (unsigned)uptime_ms(s), s->conf->wifi_chan_min_uptime_ms, s->conf->wifi_chan_uptime_skip_file,
+                 (unsigned)(s->now - s->chan_since));
     send_wifi_cfg(s, what);
 }
 
@@ -1136,16 +1243,20 @@ static void try_start(wlcp_session *s)
     s->start_sent_at = s->now;
     {
         int join = resend && s->start_resend_why && !strcmp(s->start_resend_why, "join");
+        int sess = resend && s->start_resend_why && !strcmp(s->start_resend_why, "session");
         if (resend) {
             s->start_resend_pending = 0;
-            if (!join)
+            if (!join && !sess)
                 s->start_resent = 1; /* the channel re-send stays once per link */
         }
         send_msg(s, out, (size_t)n,
-                 !resend ? "CarPlayStartSession" : join ? "CarPlayStartSession (again, no join)" : "CarPlayStartSession (again, new channel)");
-        if (join && !s->close_reason) {
-            wlcp_log(WL_INFO, "CarPlayStartSession sent again (%u of %u): the phone had not joined the hotspot", s->join_retries,
-                     s->conf->start_join_retries);
+                 !resend ? "CarPlayStartSession"
+                 : join  ? "CarPlayStartSession (again, no join)"
+                 : sess  ? "CarPlayStartSession (again, AirPlay session without RECORD)"
+                         : "CarPlayStartSession (again, new channel)");
+        if ((join || sess) && !s->close_reason) {
+            wlcp_log(WL_INFO, "CarPlayStartSession sent again (%u of %u): %s", s->join_retries, s->conf->start_join_retries,
+                     join ? "the phone had not joined the hotspot" : "the AirPlay session had ended without RECORD");
             join_restart(s);
         }
     }
@@ -1153,7 +1264,8 @@ static void try_start(wlcp_session *s)
     if (s->phase != WP_CLOSED && !resend) {
         enter(s, WP_START_SENT, "StartSession sent");
         enter(s, WP_HANDOVER, "waiting for the phone to leave Bluetooth");
-    } else if (resend && !s->close_reason && s->start_resent && (!s->start_resend_why || strcmp(s->start_resend_why, "join")))
+        s->aps_poll_at = s->now; /* the AirPlay session watch starts with the handover */
+    } else if (resend && !s->close_reason && s->start_resent && s->start_resend_why && !strcmp(s->start_resend_why, "channel"))
         wlcp_log(WL_INFO, "CarPlayStartSession sent again with the new hotspot channel");
 }
 
@@ -1425,6 +1537,10 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
     s->start_sent_at = 0;
     s->join_retries = 0;
     s->joined = 0;
+    s->aps_id[0] = 0;
+    s->aps_up = s->aps_due = 0;
+    s->aps_errs = 0;
+    s->aps_poll_at = s->aps_due_at = s->aps_end_at = 0;
     s->start_logged = s->start_chan = 0;
     s->policy_held = s->policy_unk = 0;
     s->policy_unk_at = 0;
@@ -1596,6 +1712,9 @@ int wlcp_session_poll(wlcp_session *s, uint32_t now)
                 next = d;
         }
     }
+    d = aps_watch(s, now); /* first: a session it sees in this round keeps join_retry from firing */
+    if (d > 0 && (next < 0 || d < next))
+        next = d;
     d = join_retry(s, now);
     if (d > 0 && (next < 0 || d < next))
         next = d;
@@ -1644,6 +1763,10 @@ void wlcp_session_close(wlcp_session *s, const char *why)
     s->btp_on = 0; /* the file stays as it is: its ts_ms stops, the reader judges the age */
     memset(s->phone_mac, 0, sizeof s->phone_mac); /* the file keeps it; memory forgets it */
     memset(s->join_macs, 0, sizeof s->join_macs);
+    if (s->aps_due)
+        wlcp_log(WL_INFO, "%s", "the re-send after the AirPlay session without RECORD is dropped: the Bluetooth link closed");
+    s->aps_due = 0;
+    s->aps_id[0] = 0;
     if (s->phase != WP_CLOSED) {
         wlcp_log(WL_INFO, "phase %s -> CLOSED (%s)", PN[s->phase], why);
         s->phase = WP_CLOSED;

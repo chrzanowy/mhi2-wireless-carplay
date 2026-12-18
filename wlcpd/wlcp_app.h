@@ -337,5 +337,9 @@ void wlcp_app_stop(wlcp_app *a);
 int wlcp_app_write_file(const char *path, const char *data, size_t n, unsigned mode, int do_fsync);
 /* 1 read (n bytes, NUL-terminated, cap-1 at most; *over = the file is larger), 0 missing, -1 error */
 int wlcp_app_read_file(const char *path, char *buf, size_t cap, size_t *n, int *over);
+/* airplayd's session file (airplayd/IPC.md "Session file"): 2 a session with RECORD (state=up), 1 a session without (offered), id
+   (at most cap-1 characters) set for both; 0 no session (file missing, or the hint-only file without id/state); -1 unreadable or
+   malformed (the caller keeps what it knew) */
+int wlcp_ap_session_read(const char *path, char *id, size_t cap);
 
 #endif

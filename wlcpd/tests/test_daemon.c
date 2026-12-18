@@ -23,6 +23,7 @@
 #include "../iap2_link.h"
 #include "../iap2_msg.h"
 #include "../mfi_signer.h"
+#include "../wlcp_app.h"
 #include "../wlcp_btphone.h"
 #include "../wlcp_conf.h"
 #include "../wlcp_log.h"
@@ -1491,6 +1492,21 @@ static void note_cb(void *c, const char *code)
 static uint64_t mem_uptime(void *c) { return ((mrig *)c)->up_base + g_now; }
 static int g_mem_n;
 
+/* airplayd's session file as the next mem_open sees it (env.ap_session), NULL = no watch */
+static int (*g_mem_aps)(void *, char *, size_t);
+static int g_aps_st; /* 0 none, 1 offered, 2 up, -1 unreadable */
+static char g_aps_id[40];
+static int aps_cb(void *c, char *id, size_t cap)
+{
+    (void)c;
+    snprintf(id, cap, "%s", g_aps_st > 0 ? g_aps_id : "");
+    return g_aps_st;
+}
+static void aps_set(int st, const char *id)
+{
+    g_aps_st = st;
+    snprintf(g_aps_id, sizeof g_aps_id, "%s", id ? id : "");
+}
 static int g_mem_transport; /* WLCP_TR_* of the next mem_open */
 static void mem_open(mrig *r, const char *mod_k, const char *mod_v, int phone_start)
 {
@@ -1515,6 +1531,7 @@ static void mem_open(mrig *r, const char *mod_k, const char *mod_v, int phone_st
     env.uptime_ms = mem_uptime;
     env.policy = g_mem_policy;
     env.note = g_mem_note;
+    env.ap_session = g_mem_aps;
     r->up_base = 1000000000ull; /* long up: the uptime rule is satisfied unless a test sets it */
     wlcp_session_init(&r->s, &r->c, &sg, &env);
     wlcp_session_set_transport(&r->s, g_mem_transport);
@@ -2593,6 +2610,222 @@ static void test_start_observed(void)
     CHECK(file_has(r->logp, "phone joined the hotspot") && ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "no new hotspot station"));
     mem_close(r);
     fk_good();
+
+    /* 5c. car 2026-12-17 (3 of 4 boots): the phone, on the hotspot before the Bluetooth handshake, opens an AirPlay session after
+     * 0x4301 and closes it without RECORD while the Bluetooth link waits in HANDOVER -> 0x4301 again start_resend_on_session_end_ms
+     * after the end, counted with the join re-sends (start_join_retries), the Bluetooth link kept */
+    g_mem_aps = aps_cb;
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "1000");
+    SETC(&r->c, "start_join_retries", "2");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000) && wlcp_session_phase(&r->s) == WP_HANDOVER);
+    aps_set(1, "ap761a-1");
+    ph_run(&g_ph, 1500, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 700, NULL, NULL); /* seen ended (poll 500 ms), the re-send waits 1000 ms */
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && file_has(r->logp, "AirPlay session ap761a-1 ended without RECORD while the Bluetooth link "
+                                                              "waits in HANDOVER: CarPlayStartSession is sent again in 1000 ms"));
+    CHECK(ph_wait_n(&g_ph, 0x4301, 2, 1500) &&
+          file_has(r->logp, "CarPlayStartSession sent again (1 of 2): the AirPlay session had ended without RECORD") &&
+          file_has(r->logp, "no new one came: CarPlayStartSession is sent once more (the Bluetooth link is kept)"));
+    /* a second one: 2 of 2; a third: the limit is used up */
+    aps_set(1, "ap761a-2");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    CHECK(ph_wait_n(&g_ph, 0x4301, 3, 2500) && file_has(r->logp, "CarPlayStartSession sent again (2 of 2)"));
+    aps_set(1, "ap761a-3");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 3 && file_has(r->logp, "CarPlayStartSession not sent again, the 2 re-sends of this link"));
+    CHECK(!g_ph.eof && wlcp_session_want_close(&r->s) == NULL && wlcp_session_phase(&r->s) == WP_HANDOVER);
+    CHECK(!file_has(r->logp, "sent again with the new hotspot channel") && no_secret(r->logp));
+    mem_close(r);
+    /* the session reached RECORD (offered, then up) and ended: the normal path, no re-send */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "1000");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap1-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(2, "ap1-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "ended without RECORD") && file_has(r->logp, "ended after RECORD: no re-send"));
+    mem_close(r);
+    /* a session already up when it is first seen counts as RECORD too; an unreadable file in between changes nothing */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "1000");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(2, "ap2-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(-1, NULL);
+    ph_run(&g_ph, 2000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "ended without RECORD") &&
+          file_has(r->logp, "AirPlay session file unreadable 3 times in a row"));
+    mem_close(r);
+    /* a new session before the delay is over: no re-send (the phone came back by itself) */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "2000");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap3-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 700, NULL, NULL);
+    aps_set(1, "ap3-2");
+    ph_run(&g_ph, 4000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && file_has(r->logp, "AirPlay session ap3-1 ended without RECORD") &&
+          file_has(r->logp, "a new AirPlay session came before the re-send: CarPlayStartSession is not sent again"));
+    mem_close(r);
+    /* the bridge connection closes before the delay is over: nothing is sent, the pending re-send is dropped */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "2000");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap4-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 700, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1);
+    mem_close(r);
+    CHECK(file_has(r->logp, "the re-send after the AirPlay session without RECORD is dropped: the Bluetooth link closed"));
+    /* with the join rule: both count against start_join_retries together; the session re-send restarts the 20 s rule's clock */
+    fk_good();
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_join_watch_ms", "30000");
+    SETC(&r->c, "start_join_retry_ms", "3000");
+    SETC(&r->c, "start_join_retries", "1");
+    SETC(&r->c, "start_resend_on_session_end_ms", "500");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap5-1");
+    ph_run(&g_ph, 600, NULL, NULL);
+    aps_set(0, NULL);
+    CHECK(ph_wait_n(&g_ph, 0x4301, 2, 1500) && file_has(r->logp, "CarPlayStartSession sent again (1 of 1): the AirPlay session"));
+    ph_run(&g_ph, 6000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 2 && !file_has(r->logp, "no new hotspot station"));
+    mem_close(r);
+    fk_good();
+    /* review of 2c72e71: the phone joined the hotspot before the Wi-Fi reply (no new station) and its AirPlay session is offered,
+       then up: the no-new-station rule does not send 0x4301 again during that live session */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_join_watch_ms", "30000");
+    SETC(&r->c, "start_join_retry_ms", "3000");
+    SETC(&r->c, "start_join_retries", "2");
+    SETC(&r->c, "start_resend_on_session_end_ms", "500");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap8-1");
+    ph_run(&g_ph, 3500, NULL, NULL); /* past start_join_retry_ms while offered */
+    aps_set(2, "ap8-1");
+    ph_run(&g_ph, 3000, NULL, NULL); /* and while up (RECORD) */
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "no new hotspot station") && wlcp_session_phase(&r->s) == WP_HANDOVER);
+    mem_close(r);
+    fk_good();
+    /* a session that reached RECORD and then ended, the link still in HANDOVER: the link counts as joined, so neither the
+       no-new-station rule nor the session-end re-send sends 0x4301 again, even past start_join_retry_ms */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_join_watch_ms", "30000");
+    SETC(&r->c, "start_join_retry_ms", "3000");
+    SETC(&r->c, "start_join_retries", "2");
+    SETC(&r->c, "start_resend_on_session_end_ms", "500");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(2, "ap8-2");
+    ph_run(&g_ph, 1200, NULL, NULL); /* up (RECORD) */
+    aps_set(0, NULL);
+    ph_run(&g_ph, 4500, NULL, NULL); /* ended; past start_join_retry_ms after 0x4301 */
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "no new hotspot station") &&
+          !file_has(r->logp, "ended without RECORD") && wlcp_session_phase(&r->s) == WP_HANDOVER);
+    mem_close(r);
+    fk_good();
+    /* the same without any session: the no-new-station rule sends it again after start_join_retry_ms (the fallback stays) */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_join_watch_ms", "30000");
+    SETC(&r->c, "start_join_retry_ms", "3000");
+    SETC(&r->c, "start_join_retries", "2");
+    SETC(&r->c, "start_resend_on_session_end_ms", "500");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    CHECK(ph_wait_n(&g_ph, 0x4301, 2, 5000) && file_has(r->logp, "no new hotspot station"));
+    mem_close(r);
+    fk_good();
+    /* switch off (start_resend_on_session_end_ms = 0): the old behaviour, only the no-new-station rule */
+    aps_set(0, NULL);
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "0");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap6-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 4000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "without RECORD"));
+    mem_close(r);
+    /* no watch at all without the hook (the daemon with airplay_session_path empty) */
+    g_mem_aps = NULL;
+    obs_open(r, 1);
+    SETC(&r->c, "start_resend_on_session_end_ms", "500");
+    CHECK(obs_to_wifi());
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000));
+    aps_set(1, "ap7-1");
+    ph_run(&g_ph, 1000, NULL, NULL);
+    aps_set(0, NULL);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, 0x4301) == 1 && !file_has(r->logp, "without RECORD"));
+    mem_close(r);
+    /* the reader of airplayd's session file */
+    {
+        char id[WLCP_APS_ID];
+        const char *f = P("aps-session");
+        put_file(f, NULL);
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == 0 && !id[0]);
+        put_file(f, "v=1\nid=ap761a-1\nstate=offered\nname=Phone\nbt=AA:BB:CC:DD:EE:FF\nmodereq=prio\nroute=b\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == 1 && !strcmp(id, "ap761a-1"));
+        put_file(f, "v=1\nid=ap761a-1\nstate=up\nname=Phone\nbt=\nmodereq=prio\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == 2 && !strcmp(id, "ap761a-1"));
+        put_file(f, "v=1\nhotspot=want\n"); /* the hint-only file: no session */
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == 0);
+        put_file(f, "v=1\nid=x-1\nstate=weird\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == -1);
+        put_file(f, "v=2\nid=x-1\nstate=up\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == -1);
+        put_file(f, "v=1\nstate=up\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == -1);
+        put_file(f, "v=1\nid=0123456789012345678901234567890123456789012\nstate=up\n");
+        CHECK(wlcp_ap_session_read(f, id, sizeof id) == -1);
+        put_file(f, NULL);
+    }
     /* resend off: a move after 0x4301 is only logged */
     obs_open(r, 1);
     SETC(&r->c, "wifi_chan_settle_ms", "1000");
@@ -3313,6 +3546,11 @@ static void test_loopback_and_overlay(const char *bin)
     CHECK(c.wifi_chan_min_uptime_ms == 25000);
     CHECK(wlcp_conf_set(&c, "wifi_chan_min_uptime_ms", "0", err, sizeof err) == 0 && c.wifi_chan_min_uptime_ms == 0);
     CHECK(wlcp_conf_set(&c, "wifi_chan_min_uptime_ms", "600001", err, sizeof err) != 0);
+    CHECK(!c.wifi_chan_uptime_skip_file[0]); /* default off (review 2026-12-17) */
+    CHECK(wlcp_conf_set(&c, "wifi_chan_uptime_skip_file", "/ramdisk/wlcp/client-paused", err, sizeof err) == 0 &&
+          !strcmp(c.wifi_chan_uptime_skip_file, "/ramdisk/wlcp/client-paused"));
+    CHECK(wlcp_conf_set(&c, "wifi_chan_uptime_skip_file", "", err, sizeof err) == 0 && !c.wifi_chan_uptime_skip_file[0]);
+    CHECK(wlcp_conf_set(&c, "wifi_chan_uptime_skip_file", "relative/path", err, sizeof err) != 0);
     CHECK(!strcmp(c.bt_phone_path, "/ramdisk/wlcp/bt-phone"));
     CHECK(wlcp_conf_set(&c, "bt_phone_path", "", err, sizeof err) == 0 && !c.bt_phone_path[0]);
     CHECK(wlcp_conf_set(&c, "bt_phone_path", "relative/x", err, sizeof err) != 0);
@@ -3491,6 +3729,70 @@ static void test_uptime_gate(void)
     CHECK(ph_count(&g_ph, IAP2_ID_ACC_WIFI_CONFIG) == 0);
     CHECK(ph_wait(&g_ph, IAP2_ID_ACC_WIFI_CONFIG, 8000));
     CHECK(r->up_base + g_now >= 8000);
+    mem_close(r);
+
+    /* the guard's marker "client Wi-Fi off" skips the uptime rule: the settle rule alone decides (uptime 1 s, settled after ~1 s) */
+    put_file(P("client-paused"), "v=1\nt=3\nfirst=INACTIVE\n");
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_min_uptime_ms", "25000");
+    SETC(&r->c, "wifi_chan_uptime_skip_file", P("client-paused"));
+    SETC(&r->c, "wifi_chan_settle_ms", "1000");
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_chan_max_wait_ms", "30000");
+    r->up_base = 0 - g_now + 1000;
+    CHECK(ph_wait_up(&g_ph, 500) && ph_to_auth_ok(&g_ph, 500));
+    ph_send_id(&g_ph, IAP2_ID_REQUEST_ACC_WIFI_CONFIG);
+    CHECK(ph_wait(&g_ph, IAP2_ID_ACC_WIFI_CONFIG, 4000));
+    CHECK(r->up_base + g_now < 8000 && count_log(r->logp, "wifi request held: system uptime") == 0);
+    CHECK(count_log(r->logp, "before wifi_chan_min_uptime_ms 25000: the radio's Wi-Fi client is off") == 1 && no_secret(r->logp));
+    /* 0x4301 is not held by the uptime rule either */
+    ph_send_id(&g_ph, 0x4300);
+    CHECK(ph_wait(&g_ph, 0x4301, 2000) && count_log(r->logp, "CarPlayStartSession held: system uptime") == 0);
+    mem_close(r);
+
+    /* the marker without the settle rule: nothing would watch the channel, so the uptime rule stays */
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_min_uptime_ms", "8000");
+    SETC(&r->c, "wifi_chan_uptime_skip_file", P("client-paused"));
+    SETC(&r->c, "wifi_chan_settle_ms", "0");
+    SETC(&r->c, "wifi_chan_max_wait_ms", "30000");
+    r->up_base = 0 - g_now + 1000;
+    CHECK(ph_wait_up(&g_ph, 500) && ph_to_auth_ok(&g_ph, 500));
+    ph_send_id(&g_ph, IAP2_ID_REQUEST_ACC_WIFI_CONFIG);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, IAP2_ID_ACC_WIFI_CONFIG) == 0 && count_log(r->logp, "wifi request held: system uptime") == 1);
+    CHECK(ph_wait(&g_ph, IAP2_ID_ACC_WIFI_CONFIG, 8000) && r->up_base + g_now >= 8000);
+    mem_close(r);
+
+    /* the marker exists but the key is left at its default (empty = off): the uptime rule holds */
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_min_uptime_ms", "8000");
+    SETC(&r->c, "wifi_chan_settle_ms", "1000");
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_chan_max_wait_ms", "30000");
+    CHECK(!r->c.wifi_chan_uptime_skip_file[0]);
+    r->up_base = 0 - g_now + 1000;
+    CHECK(ph_wait_up(&g_ph, 500) && ph_to_auth_ok(&g_ph, 500));
+    ph_send_id(&g_ph, IAP2_ID_REQUEST_ACC_WIFI_CONFIG);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, IAP2_ID_ACC_WIFI_CONFIG) == 0 && count_log(r->logp, "wifi request held: system uptime") == 1);
+    CHECK(ph_wait(&g_ph, IAP2_ID_ACC_WIFI_CONFIG, 8000) && r->up_base + g_now >= 8000);
+    mem_close(r);
+    unlink(P("client-paused"));
+
+    /* the skip file configured but absent (the guard has not switched the client off): the uptime rule holds as before */
+    obs_open(r, 1);
+    SETC(&r->c, "wifi_chan_min_uptime_ms", "8000");
+    SETC(&r->c, "wifi_chan_uptime_skip_file", P("client-paused"));
+    SETC(&r->c, "wifi_chan_settle_ms", "1000");
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    SETC(&r->c, "wifi_chan_max_wait_ms", "30000");
+    r->up_base = 0 - g_now + 1000;
+    CHECK(ph_wait_up(&g_ph, 500) && ph_to_auth_ok(&g_ph, 500));
+    ph_send_id(&g_ph, IAP2_ID_REQUEST_ACC_WIFI_CONFIG);
+    ph_run(&g_ph, 3000, NULL, NULL);
+    CHECK(ph_count(&g_ph, IAP2_ID_ACC_WIFI_CONFIG) == 0);
+    CHECK(ph_wait(&g_ph, IAP2_ID_ACC_WIFI_CONFIG, 8000) && r->up_base + g_now >= 8000);
     mem_close(r);
 
     /* 0x4301 is held by the same rule (the uptime is lowered by hand after the Wi-Fi reply to isolate this gate) */

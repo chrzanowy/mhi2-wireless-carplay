@@ -693,7 +693,9 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
                 c->evclose_ns = c->sess.ev.closed_by_phone_ns;
                 c->evclose_sent = c->sess.tc.sent;
             }
-            if (cf->gone_after_events_s && c->sess.recorded && c->evclose_ns && now - last > (uint64_t)cf->gone_after_events_s * 1000000000ull) {
+            /* also before RECORD (car 2026-12-17): a phone that closed the event channel of a set-up session has given it up */
+            if (cf->gone_after_events_s && (c->sess.recorded || c->sess.active) && c->evclose_ns &&
+                now - last > (uint64_t)cf->gone_after_events_s * 1000000000ull) {
                 unsigned from = c->sess.tc.sent_at_rx > c->evclose_sent ? c->sess.tc.sent_at_rx : c->evclose_sent;
                 unsigned since = c->sess.tc.sent - from;
                 if (since >= 1) {
@@ -710,6 +712,23 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
                 now - last > (uint64_t)cf->gone_silence_s * 1000000000ull && miss >= cf->gone_timing_miss) {
                 wlcp_log(WL_INFO, "control %s: the phone is gone: nothing for %llu ms and %u timing requests unanswered in a row",
                          c->mask, (unsigned long long)((now - last) / 1000000u), miss);
+                c->dead = 1;
+                return;
+            }
+            /* car 2026-12-17: the phone gave up a first session between SETUP and RECORD (its Wi-Fi address went away) and closed
+               its sockets without anything reaching us; the connection ended only ~9 s later. A phone still starting the session
+               answers every timing request (also while the /info answer is on its way), so silence plus unanswered timing before
+               RECORD means it left: end it early, the session file disappears and wlcpd sends CarPlayStartSession again. Armed only
+               after at least one timing response in this session (a phone that never answered may simply be slow to start its
+               timing port); off by default (setup_gone_miss = 0): the dnsmasq fix of wlcp-guard removes the main trigger. */
+            if (cf->setup_gone_miss && c->sess.active && !c->sess.recorded && c->sess.timing_on && c->sess.tc.received > 0 &&
+                cf->setup_gone_s < idle &&
+                now - last > (uint64_t)cf->setup_gone_s * 1000000000ull && miss >= cf->setup_gone_miss) {
+                wlcp_log(WL_INFO,
+                         "control %s: the phone is gone before RECORD: nothing for %llu ms and %u timing requests unanswered in a row "
+                         "(setup_gone_s)",
+                         c->mask, (unsigned long long)((now - last) / 1000000u), miss);
+                appf_err_set(c->env->conf->err_path, "E_SESSION_TIMEOUT", "setup", now / 1000000u);
                 c->dead = 1;
                 return;
             }

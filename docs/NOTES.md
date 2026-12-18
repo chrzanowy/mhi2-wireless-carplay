@@ -45,6 +45,8 @@ longer need any other project's install state; no log folder and nothing else is
 | `/mnt/app/wlcp/.bt-new` | staging, only while bt-on runs |
 | `/mnt/persist/wlcp/` | `ENABLED`, `BT_DISABLED`, `bt-trial.<set>`, `bt-ok.<set>`, `wifi-test.log(.1)`, `wifi-test.count`, `gem.log(.1)` |
 | `/ramdisk/wlcp/` | `wlcpd.log`, `wlcpd.pid`, `wlcpd.started`, `bt-wrapper.log`, `bthook.log`, `bt-pending`, `bt-off`, `bt-registering`, `bt-trial.<set>`, `bt-last`, `bt-count`, `bt-probe-ok`, `telnet-wifi.*`, `tel-timer.*`, `wt-run.log`, `wt.tmp`, `wt-running`, `bt-op.pid` |
+| `/ramdisk/wlcp/dnsmasq-auth`, `.pidin`, `.orig`, `.restarting` | wlcp-guard: marker of the dnsmasq change of this unit start (state, dnsmasq pid, redo count), its process list, the include as it was, the old pid during a restart (RAM, gone at the next unit start) |
+| `/tmp/dnsmasq.sdis.conf` | factory include of `/etc/dnsmasq.conf` (touched by startup.sh, written by the connection manager's SDIS feature): wlcp-guard appends the one line `dhcp-authoritative` in place (inode, owner, mode kept) and restarts the factory dnsmasq, only in its first 120 rounds of the first guard of a unit start (RAM, factory state at the next unit start; default on, kill switch `/mnt/persist/wlcp/DNSMASQ_AUTH_OFF`, card `switch dnsmasq-auth`, acts from the next unit start) |
 | `/mnt/persist/pmcp/DISABLED` | other project's kill switch, read only (the only path of that project that is read) |
 | `/dev/shmem/iap2.log` (MMX) | factory iAP2 driver log, read for the wl-diag excerpt |
 | `/proc/<btstack pid>/as` | RFCOMM slot table read by wl-diag (dd/xxd from the M.I.B. tree on the card; read only) |

@@ -47,10 +47,15 @@ typedef struct {
        for the status file (E_AUTH, E_MFI, E_PHONE_GONE) */
     int (*policy)(void *ctx, const char *bt);
     void (*note)(void *ctx, const char *code);
+    /* airplayd's session file (wlcp_ap_session_read: 2 up = RECORD, 1 offered, 0 none, -1 unreadable; id filled for 1 and 2),
+       read every WLCP_APS_POLL_MS while a Bluetooth link waits in HANDOVER (start_resend_on_session_end_ms); NULL = no watch */
+    int (*ap_session)(void *ctx, char *id, size_t cap);
 } wlcp_env;
 
 #define WLCP_POLICY_UNKNOWN_MS 10000u /* a phone without a known Bluetooth address is held this long by the policy at most */
 #define WLCP_SENDQ 16
+#define WLCP_APS_POLL_MS 500u /* the AirPlay session watch in HANDOVER */
+#define WLCP_APS_ID 40
 
 /* Transport of a session. WLCP_TR_BT: the Bluetooth RFCOMM link through the bridge library (everything above). WLCP_TR_SESSION:
  * the second, complete iAP2 link the iPhone expects inside the running AirPlay session (research report "iAP2 inside the AirPlay
@@ -126,10 +131,20 @@ typedef struct {
     int policy_unk;           /* the policy did not know the phone's address: 1 holding since policy_unk_at, 2 let through */
     uint32_t policy_unk_at;
     int start_resend_pending, start_resent;
-    const char *start_resend_why; /* "channel" or "join": why the pending re-send */
+    const char *start_resend_why; /* "channel", "join" or "session": why the pending re-send */
     uint32_t start_sent_at;   /* the last 0x4301 sent */
-    unsigned join_retries;    /* re-sends because no station joined (start_join_retries per link) */
-    int joined;               /* a new hotspot station was seen after the Wi-Fi reply on this link */
+    unsigned join_retries;    /* re-sends because no station joined or an AirPlay session ended without RECORD (start_join_retries
+                                 per link, both together) */
+    int joined;               /* a new hotspot station was seen after the Wi-Fi reply on this link, or an AirPlay session reached
+                                 RECORD (aps_watch) */
+    /* AirPlay session watch (car 2026-12-17: the phone on the hotspot before the Bluetooth handshake opened a session after 0x4301,
+       never sent RECORD and closed it ~10 s later, the Bluetooth link still in HANDOVER): the session seen last and whether it had
+       RECORD; an end without RECORD sends 0x4301 again start_resend_on_session_end_ms later (unless a new session came first) */
+    char aps_id[WLCP_APS_ID]; /* "" = no session seen (or it ended) */
+    int aps_up;               /* that session reached RECORD */
+    int aps_due;              /* a re-send is due at aps_due_at */
+    unsigned aps_errs;        /* unreadable session files in a row (logged once) */
+    uint32_t aps_poll_at, aps_due_at, aps_end_at;
     unsigned start_chan;      /* channel in the last 0x4301 sent (0 = none / no wireless group) */
     int wired_seen;           /* kept across links: the quiet period outlives a Bluetooth reconnect */
     uint32_t wired_seen_at;

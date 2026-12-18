@@ -79,6 +79,14 @@
 # faster: when the PHONE closed the event channel of a recorded session, it is gone after gone_after_events_s of silence and one
 # timing request unanswered since the close (visit 6: 15 s earlier than the rule above); 0..60, 0 = off (needs idle_timeout_s > 0)
 #gone_after_events_s = 3
+# a session set up (SETUP session done) but not recorded yet: the phone is gone when nothing came for setup_gone_s (2..60) AND at
+# least setup_gone_miss timing requests in a row went unanswered (0 = rule off, the DEFAULT); armed only once the phone answered at
+# least one timing request in this session. The event-channel rule above applies to such a session too.
+# A live phone answers timing all through the start (also while the /info answer is on its way), so only a phone that left is ended;
+# the session file disappears early and wlcpd sends CarPlayStartSession again (start_resend_on_session_end_ms). On the observed
+# 2026-12-17 trace it would have gained ~1.5 s; off by default since the dnsmasq fix (wlcp-guard) removes the main trigger
+#setup_gone_s = 4
+#setup_gone_miss = 0
 # the event channel carries touch, knob, keyframe requests (AID map) and night mode; the phone cannot reopen it on the same
 # pair-verify. Lost for good (closed by the phone, a bad frame, a send error, or stalled: nothing taken for events_stall_s) -> a
 # recorded session ends after events_lost_end_s and the phone starts a new one (0 = off; stall 0..120, end 0..60)
@@ -163,6 +171,9 @@
 #preverify_timeout_s = 10
 # /auth-setup asks the MFi chip (about 1.5 s, the loop waits) at most this often per phone address; only after pair-verify, once per connection
 #auth_setup_gap_s = 5
+# the signer's certificate (static, 908 bytes on this unit's chip) is read once while the receiver listens and no phone is connected,
+# so the first /auth-setup only signs; a failed read is left to /auth-setup as before
+#mfi_cert_prefetch = yes
 
 # ---- session ----
 # enabledFeatures of the session SETUP reply: "altScreen" is added when alt_enable = yes [LIVI]; iAPChannel only once iAP2 over

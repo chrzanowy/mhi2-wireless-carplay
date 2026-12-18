@@ -1316,6 +1316,73 @@ static void idle_tests(void)
           "events_lost_end_s 0..60, events_stall_s 0..120");
     c.events_lost_end_s = 3;
     c.events_stall_s = 10;
+    /* car 2026-12-17: the phone gave up a first session between SETUP and RECORD and nothing reached us; before RECORD a session ends
+       after setup_gone_s (4) of silence with setup_gone_miss timing requests unanswered in a row, once the phone answered one;
+       review 2026-12-17: off by default (setup_gone_miss 0), the dnsmasq fix of wlcp-guard removes the main trigger */
+    CHECK(c.setup_gone_s == 4 && c.setup_gone_miss == 0, "setup_gone_s default 4, setup_gone_miss default 0 (rule off)");
+    CHECK(ctrl_conn_open(&cc, &env, -1, 0x7f000001u, t0) == 0, "setup gone: open");
+    cc.verified = 1;
+    cc.sess.active = 1;
+    cc.sess.timing_on = 1;
+    cc.last_rx_ns = t0 + 10 * S;          /* the /info request */
+    cc.sess.last_activity_ns = t0 + 11 * S; /* the last timing answer */
+    cc.sess.tc.sent = 10;
+    cc.sess.tc.sent_at_rx = 8;
+    cc.sess.tc.received = 3;
+    ctrl_conn_tick(&cc, t0 + 17 * S);
+    CHECK(!cc.dead, "setup gone: default (off): 6 s of silence and 2 timing requests unanswered before RECORD: no end");
+    c.setup_gone_miss = 2;
+    cc.sess.tc.received = 0;
+    cc.sess.tc.sent_at_rx = 0;
+    ctrl_conn_tick(&cc, t0 + 17 * S);
+    CHECK(!cc.dead, "setup gone: on, but the phone never answered a timing request in this session: not armed, no end");
+    cc.sess.tc.received = 3;
+    cc.sess.tc.sent = 9;
+    cc.sess.tc.sent_at_rx = 8;
+    ctrl_conn_tick(&cc, t0 + 16 * S);
+    CHECK(!cc.dead, "setup gone: 5 s of silence but only 1 timing request unanswered: still waiting");
+    cc.sess.tc.sent = 10;
+    ctrl_conn_tick(&cc, t0 + 14 * S + 900000000ull);
+    CHECK(!cc.dead, "setup gone: 2 unanswered but only 3.9 s of silence: still waiting");
+    c.setup_gone_miss = 0;
+    ctrl_conn_tick(&cc, t0 + 16 * S);
+    CHECK(!cc.dead, "setup gone: setup_gone_miss = 0 switches the rule off");
+    c.setup_gone_miss = 2;
+    cc.sess.recorded = 1;
+    ctrl_conn_tick(&cc, t0 + 16 * S);
+    CHECK(!cc.dead, "setup gone: a recorded session is left to gone_silence_s / gone_timing_miss");
+    cc.sess.recorded = 0;
+    cc.sess.active = 0;
+    ctrl_conn_tick(&cc, t0 + 16 * S);
+    CHECK(!cc.dead, "setup gone: no SETUP session yet: not this rule");
+    cc.sess.active = 1;
+    cc.sess.ev.last_rx_ns = t0 + 13 * S;  /* the event channel still brings bytes: the phone is there */
+    ctrl_conn_tick(&cc, t0 + 16 * S);
+    CHECK(!cc.dead, "setup gone: event-channel bytes 3 s ago count as the phone");
+    ctrl_conn_tick(&cc, t0 + 17 * S + 100);
+    CHECK(cc.dead, "setup gone: nothing for 4 s and 2 timing requests unanswered before RECORD: the session ends");
+    ctrl_conn_close(&cc, "test");
+    /* the phone closed the event channel of a session that is set up but not recorded: the event-channel rule applies there too */
+    CHECK(ctrl_conn_open(&cc, &env, -1, 0x7f000001u, t0) == 0, "setup gone: open 2");
+    cc.verified = 1;
+    cc.sess.active = 1;
+    cc.sess.timing_on = 1;
+    cc.sess.last_activity_ns = t0 + 20 * S;
+    cc.sess.tc.sent = cc.sess.tc.sent_at_rx = 9;
+    ctrl_conn_tick(&cc, t0 + 21 * S);
+    cc.sess.ev.closed_by_phone_ns = t0 + 21 * S;
+    cc.sess.ev.last_rx_ns = t0 + 21 * S;
+    ctrl_conn_tick(&cc, t0 + 22 * S);
+    CHECK(!cc.dead, "setup gone: 1 s after the phone closed the event channel: still waiting");
+    cc.sess.tc.sent = 10;                 /* one request after the close, no answer */
+    ctrl_conn_tick(&cc, t0 + 24 * S + 100);
+    CHECK(cc.dead, "setup gone: event channel closed by the phone before RECORD, 3 s of silence, 1 request unanswered: ended");
+    ctrl_conn_close(&cc, "test");
+    CHECK(ap_conf_set(&c, "setup_gone_s", "60", err, sizeof err) == 0 && ap_conf_set(&c, "setup_gone_s", "1", err, sizeof err) != 0 &&
+              ap_conf_set(&c, "setup_gone_miss", "20", err, sizeof err) == 0 && ap_conf_set(&c, "setup_gone_miss", "21", err, sizeof err) != 0,
+          "setup_gone_s 2..60, setup_gone_miss 0..20");
+    c.setup_gone_s = 4;
+    c.setup_gone_miss = 0;
     fd = net_udp_bind("127.0.0.1", 0, &port);
     got = fd >= 0 ? net_set_rcvbuf(fd, 65536) : -1;
     CHECK(got >= 65536, "net_set_rcvbuf: 64 KB granted on the host (got %d)", got);

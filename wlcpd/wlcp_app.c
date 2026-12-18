@@ -1858,6 +1858,37 @@ static int rxstate_read(wlcp_app *a)
     return st;
 }
 
+int wlcp_ap_session_read(const char *path, char *id, size_t cap)
+{
+    char buf[1100], k[16], v[256];
+    size_t n, off = 0;
+    int over, r, st = 0;
+    id[0] = 0;
+    r = wlcp_app_read_file(path, buf, sizeof buf, &n, &over);
+    if (r == 0)
+        return 0;
+    if (r < 0 || over || n < 4 || strncmp(buf, "v=1\n", 4))
+        return -1;
+    while ((r = kv_next(buf, n, &off, k, sizeof k, v, sizeof v)) == 1) {
+        if (!strcmp(k, "state"))
+            st = !strcmp(v, "up") ? 2 : !strcmp(v, "offered") ? 1 : -1;
+        else if (!strcmp(k, "id")) {
+            if (!v[0] || strlen(v) >= cap)
+                return -1;
+            strcpy(id, v);
+        }
+    }
+    if (r < 0 && (!st || !id[0])) /* a damaged line before id and state */
+        return -1;
+    if (!st && !id[0])
+        return 0; /* hotspot=want only: no session */
+    if (st <= 0 || !id[0]) {
+        id[0] = 0;
+        return -1;
+    }
+    return st;
+}
+
 /* hmi/session: 0 none, 1 offered, 2 up; name (pct-encoded) */
 static int session_read(wlcp_app *a, char *name, size_t cap)
 {

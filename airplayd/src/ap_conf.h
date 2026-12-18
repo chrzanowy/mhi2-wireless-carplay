@@ -42,8 +42,12 @@ typedef struct {
     unsigned listen_port, max_conns, body_max, idle_timeout_s, ctl_port;
     unsigned gone_silence_s;    /* V5-8: a recorded session ends after this long with nothing from the phone when at least */
     unsigned gone_timing_miss;  /*       this many timing requests in a row went unanswered (0 = rule off; idle_timeout_s stays) */
-    unsigned gone_after_events_s; /* a recorded session whose event channel the PHONE closed ends after this long with nothing from the phone
-                                     and one unanswered timing request since the close (0 = rule off; the two above stay) */
+    unsigned gone_after_events_s; /* a set-up session (recorded or not) whose event channel the PHONE closed ends after this long with
+                                     nothing from the phone and one unanswered timing request since the close (0 = rule off; the two
+                                     above stay) */
+    unsigned setup_gone_s;      /* a session set up but not recorded ends after this long with nothing from the phone when at least */
+    unsigned setup_gone_miss;   /*       this many timing requests in a row went unanswered, once the phone answered at least one in
+                                         this session (0 = rule off, the default; idle_timeout_s stays) */
     unsigned events_lost_end_s; /* a recorded session whose event channel is lost for good (closed or failed: the phone cannot reopen it)
                                    ends after this long, so the phone starts a new one with touch and keyframes (0 = rule off) */
     unsigned events_stall_s;    /* the event channel is dropped (lost) when the socket took nothing of our queued bytes this long (0 = off) */
@@ -78,6 +82,7 @@ typedef struct {
     unsigned pair_window_s;          /* pair-setup accepted this long after the record's time */
     unsigned preverify_timeout_s;    /* a control connection not verified within this time is closed (0 = never) */
     unsigned auth_setup_gap_s;       /* at least this long between two /auth-setup chip calls (all connections) */
+    int mfi_cert_prefetch;           /* read the signer's certificate once while listening with no phone, before the first /auth-setup */
     /* session */
     int feature_iap_channel, feature_view_areas, request_ui_on_record;
     /* in-session iAP2 link (iaps.h): connect to wlcpd on 127.0.0.1:iap2_session_port and carry its iAP2 bytes as iAPSendMessage */

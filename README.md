@@ -109,7 +109,7 @@ bash wlcpd/build.sh OUT                      # QNX 6.5 ARMv7 cross build (docker
                                              # builds; OUT must not exist; prints sha256, size and NEEDED
 ```
 
-The prebuilt daemon: `prebuilt/wlcpd`, sha256 `f41c7acb662f44f1bb10e6479e5713b71e33d2cd2ff1c1d04b4374c9e3d9fb8f`, 162647 bytes,
+The prebuilt daemon: `prebuilt/wlcpd`, sha256 `4955fc58e640e426776a3e9719126b2cb680da7152c70c8a5a4b30591a01139c`, 166681 bytes,
 NEEDED `libsocket.so.3` and `libc.so.3` (output of `bash wlcpd/build.sh OUT`). A new build is copied to `prebuilt/`,
 added to `SHA256SUMS` and to `PINNED_WLCPD` in `card/wlcp_card.py` on purpose: a card is built only from the pinned file.
 
@@ -174,10 +174,30 @@ added to `SHA256SUMS` and to `PINNED_WLCPD` in `card/wlcp_card.py` on purpose: a
   `wifi_join_watch_ms` (default 30000, 0 = off): a count above the one at the reply is logged once as "phone joined the hotspot
   (N stations)", none gives one warning to check that "WLAN hotspot" is switched on in the car's menu (uap0 can look up and keep its
   address while the hotspot is off). Nothing else is done; the watch ends with the Bluetooth link.
+* **CarPlayStartSession sent again (Bluetooth link kept).** In `HANDOVER`, 0x4301 goes out once more, through the same gates
+  as the first one, when (a) no new hotspot station appeared `start_join_retry_ms` (default 20000) after it (join watch on; not
+  while airplayd's session file shows a session `offered` or `up`: a phone that joined before the Wi-Fi reply is no new station,
+  and its live session must not get 0x4301 again; a session that reached `up` (RECORD) counts the link as joined, so its end
+  brings no re-send from this rule either), or
+  (b) an AirPlay session of airplayd ended without RECORD: wlcpd reads airplayd's session file `airplay_session_path` (default
+  `/ramdisk/wlcp/hmi/session`, airplayd/IPC.md "Session file") every 500 ms while the link waits in `HANDOVER`; a session seen as
+  `offered` that is gone without having been `up` sends 0x4301 again `start_resend_on_session_end_ms` (default 1500, 0 = off)
+  after the end, unless a new session shows first (car 2026-12-17, 3 of 4 boots: the iPhone joined the hotspot before the
+  Bluetooth handshake, its first AirPlay session stayed silent after `/info` and ended ~10 s later without RECORD, and only rule
+  (a) brought it back, 20 s after 0x4301). Both count together, at most `start_join_retries` (default 3) per link; a re-send
+  restarts the clock of rule (a). Log: `AirPlay session <id> ended without RECORD while the Bluetooth link waits in HANDOVER:
+  CarPlayStartSession is sent again in <ms> ms ...`, then `CarPlayStartSession sent again (<n> of <max>): the AirPlay session had
+  ended without RECORD` (or `... not sent again, the <max> re-sends of this link (start_join_retries) are used up`).
 * **Channel gate and uptime (review A S4).** Besides the stability of the hotspot channel (`wifi_chan_settle_ms`, counted from the
   first read in the session), the Wi-Fi reply 0x5703 and CarPlayStartSession are held until the unit has run
   `wifi_chan_min_uptime_ms` (default 25000, 0 = off; CLOCK_MONOTONIC counts from boot), because the hotspot channel follows the
   uplink and can move about 15 s after the start; still bounded by `wifi_chan_max_wait_ms`, one log line says why it waits.
+  The uptime rule is skipped while `wifi_chan_uptime_skip_file` exists (default empty = never; meant for `/ramdisk/wlcp/client-paused`,
+  the guard's marker that it switched the radio's Wi-Fi client off; off by default since that marker does not prove the client is
+  off at boot, where it may still be joining: check a boot log first) and the settle rule is on: without an uplink nothing is left that
+  moves the channel, so the settle rule alone decides (car 2026-12-17: the reply waited for uptime 25 s although the channel had
+  long been stable). Log: `wifi reply at system uptime <ms> ms, before wifi_chan_min_uptime_ms <ms>: the radio's Wi-Fi client is
+  off (<file>) and the hotspot channel was stable for <ms> ms`. A move after the reply still re-sends 0x4301 (`start_resend_on_chan`).
 * **Log scrubbing.** 24 entries, deduplicated; the current SSID, passphrase and the phone's address and id have their own slots
   (replaced when they change), the other 20 are recycled oldest first with one warning line (never a value).
 * **Settings app, daemon side** (`wlcp_app.c`, `hmi/APP-DESIGN.md` sections 2 and 3, phase A). At most once a second from the main
@@ -235,7 +255,7 @@ update. ONE button installs or updates everything in place; what protects the ca
   `wlcp-bonjour.conf` (picture, sound and mic always on in `airplayd.conf`), by default `wlcp-fw.sh` (the automatic firewall;
   `--no-auto-fw` leaves it out) and, with `--start-target IP:PORT`, `wlcpd-mac.conf` (the Mac test). The templates are checked
   without ever printing a value; a template that sets an identity key (`card/wlcp_card.py` `IDENTITY_KEYS`) or a Wi-Fi secret is
-  refused. wlcpd's like wlcpd reads it (at most 16384 bytes with the added line, lines below 298 characters,
+  refused. wlcpd's like wlcpd reads it (the card keeps it at most 16384 bytes with the added line, wlcpd itself reads up to 32768; lines below 298 characters,
   `key = value`; `log_path`, `pid_path`, `bridge_addr`, `bridge_port`, `receiver_gate`, `bt_phone_path` may only repeat their
   defaults); airplayd's and wlcp-bonjour's get the card's lines appended (logs in `/mnt/ota/wlcp/logs`, pid files in `/ramdisk/wlcp`, the pairing identity
   in `/mnt/persist/wlcp/pairing/`, the HMI paths, media off in the base config; for wlcp-bonjour port, `txt.features`, `txt.srcvers`
@@ -327,7 +347,8 @@ update. ONE button installs or updates everything in place; what protects the ca
   blocked in a hung resource manager) gets one log line and `stuck=<pid>` in the state file, and is not started again until that pid is
   gone. A reset request file that cannot be removed is handled once. A failing `sleep` is retried and the guard then waits longer.
 * **Kill switches** read by the guard: `RECEIVER_DISABLED` (airplayd and wlcp-bonjour off, wlcpd keeps running), `MDNSD_DISABLED` (no
-  mdnsd for the hotspot), `AUTO_FW_DISABLED` and `FW_WATCH_DISABLED` (firewall), `CLIENT_PAUSE_DISABLED` (client Wi-Fi, below).
+  mdnsd for the hotspot), `AUTO_FW_DISABLED` and `FW_WATCH_DISABLED` (firewall), `CLIENT_PAUSE_DISABLED` (client Wi-Fi, below),
+  `DNSMASQ_AUTH_OFF` (dnsmasq left as the factory started it, from the next unit start; below).
   The guard gives wlcpd no `-m` and airplayd no overlay.
 * **Client Wi-Fi off while WL runs** (2026-12-17). The radio's Wi-Fi client (wpa_supplicant 0.6.4 on `mlan0`) shares the chip with
   the hotspot and its scans go off the hotspot channel (picture gaps, lost audio). While the receiver may run, the guard reads
@@ -343,6 +364,38 @@ update. ONE button installs or updates everything in place; what protects the ca
   again during WL it is given back when WL stops. (2) wpa_supplicant 0.6.4 cannot tell a client switched off in the car's menu
   during the pause from the pause itself: WL may then switch it on again when it stops (until the next restart or menu change).
   (3) While WL runs the radio uses no Wi-Fi network as a client (online services through another hotspot).
+* **dnsmasq authoritative on the hotspot** (2026-12-17; default ON, switch `dnsmasq-auth`). After a unit start the iPhone joins
+  the remembered hotspot by itself and asks for its old address (DHCP INIT-REBOOT); the factory dnsmasq has lost its leases
+  (`/ramdisk/dnsmasq.leases`) and is not authoritative, so it stays silent, and ~9 s later the phone drops its address and with it
+  the AirPlay session being set up (`work/reviews/first-session-10s-20261217.md`). Once per unit start, in the guard's first rounds
+  (the guard starts at ~10-15 s of uptime, phones join at ~20 s) and only while the receiver may run: when `pidin -p dnsmasq arg`
+  shows exactly one dnsmasq started without arguments (the factory start; the ULP start `-C /etc/dnsmasq_ulp.conf` or several of
+  them are left untouched) and its include `/tmp/dnsmasq.sdis.conf` (written by the factory startup and the connection manager's
+  SDIS feature) has no `dhcp-authoritative` line, that one line is appended in place (`>>`: the include keeps its inode, owner and
+  mode; a copy of the old content in `/ramdisk/wlcp/dnsmasq-auth.orig`), read back, and that dnsmasq is restarted: SIGTERM to its
+  pid (SIGKILL after 3 s), `/eso/bin/apps/dnsmasq` started again without arguments and with no preload; unlike the factory
+  `restart_dnsmasq.sh` no station is deauthenticated and the lease file is kept. The new dnsmasq must show in the process list
+  within 6 s; otherwise the include is put back as it was (in place), dnsmasq is started once more and a `WARNING` line says so
+  (dnsmasq is also the radio's DNS: never left down). The restart marker `dnsmasq-auth.restarting` (the old pid) exists until the
+  new dnsmasq was seen: a guard that stops then starts dnsmasq and checks it before it ends (the marker gets `state=ok` only with the
+  pid of a dnsmasq seen running, else `state=failed`); the orphan watch of a guard that died starts it; a guard that finds the file
+  at its start (an earlier guard died) starts dnsmasq once and checks it if none runs (also when the list shows only the old pid
+  and it is gone when looked at); when the old pid still runs it gets SIGTERM (that guard may have died before sending it), SIGKILL
+  after 3 s, then dnsmasq is started and checked. A dnsmasq that does not run is otherwise
+  never started by the guard (looked for every 2 s during 60 s). Races with the connection manager, which may rewrite the include
+  and restart dnsmasq at any time: an append whose line is gone when read back is not followed by a restart (the writer's content
+  is kept, looked at again, at most 3 times); a SIGTERM to a pid that ended meanwhile starts nothing (the list is read again); a new
+  dnsmasq whose include lost the line again is logged as not authoritative and handled like an SDIS restart. When the connection
+  manager restarts dnsmasq after an SDIS change without our line, it is added and dnsmasq restarted again, at most 3 times per unit
+  start. **Only early:** the first restart is done only within the guard's first 120 rounds (~2 minutes) and only by the first
+  guard of the unit start (no `wlcp-guard.state` of an earlier one); later the guard logs one line "too late in this unit start:
+  left factory" and does nothing (a restart in the middle of a drive would cut DHCP/DNS for a second). RAM marker
+  `/ramdisk/wlcp/dnsmasq-auth` (a restarted guard does not do it twice; shown by WL status). Kill switch `DNSMASQ_AUTH_OFF`
+  (card: "WL switch dnsmasq-auth", `wlcp.sh switch dnsmasq-auth` toggles; `wlcp.sh switch dnsmasq-auth off` / `on` sets it without
+  toggling, `RESULT=SWITCH_dnsmasq-auth_OFF` / `_ON`: **the RC rescue button should call `switch dnsmasq-auth off`**, so pressing it
+  twice never switches it back on): it acts from the next restart of the unit; nothing is undone
+  when it is set or when WL stops: an authoritative server is right for the radio's own hotspot, where it is the only DHCP server,
+  and the next unit start is the factory state (`/tmp` and `/ramdisk` are RAM).
 * **mdnsd for the hotspot.** Without a wired iPhone the factory never starts mdnsd; the guard starts one like the factory does (uap0,
   probe count 0) only while airplayd listens and no mdnsd and no dio_manager run. After a yield to the cable it starts none while
   dio_manager runs, and starts it 3 rounds after the process list first shows no dio_manager and no mdnsd of any kind again (until
@@ -390,10 +443,11 @@ update. ONE button installs or updates everything in place; what protects the ca
 | where | what |
 |---|---|
 | `/mnt/app/wlcp/` | installed files: `bt/real/btstack` (kept factory copy), `bt/libwlcp_bthook_bridge.so`, `bt/wlcpd`, `bt/wlcpd.conf`, `bt/wlcp-guard.sh`, `bt/airplayd`, `bt/airplayd.conf`, `bt/wlcp-bonjour`, `bt/wlcp-bonjour.conf`, `bt/wlcp-fw.sh` (automatic firewall), `bt/wlcpd-mac.conf` (Mac test card only), `bt/INSTALLED` (install record); `logs/` (at most 5 saved WL logs); `.bt-new` / `.bt-old` only while installing |
-| `/mnt/persist/wlcp/` | switches and markers (no logs: those are in `/mnt/ota/wlcp/logs`): `ENABLED`, `BT_DISABLED` (rescue card), the switch files `RECEIVER_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`, `MDNSD_DISABLED`, `HMI_DISABLED`, `BT_DELETE_WATCH_OFF`, `BT_PRIO_OFF`, `CLIENT_PAUSE_DISABLED`, `BT_TRACE_OFF`, `SI_SEED_OFF` (exists = off) and `BT_CLIENT_ON`, `BT_RELEASE_ON` (exists = on); `gem.log` (+ `.1`); `pairing/` (`pi`, `pk.hex`, `ltsk`, `peers` and the guard's `.bak` copies: the receiver's identity, written by airplayd; never deleted by a button); `bt-last-phone` (the last iAP2 phone of the bridge library, 0600); `telnet-minutes` (optional, read only). Left by earlier cards and deleted by WL install: `stage-ok.*`, `bt-ok.*`, `bt-trial.*`, `BT_ACCEPT_NO_DAEMON`, and the files of the removed switches `VIDEO_ON`, `AUDIO_ON`, `MIC_ON`, `DISPLAY_ON`, `METADATA_TRIAL`, `MEDIA_DEFAULTS_2`; logs of earlier cards (`wifi-test.log`, `probe.log`) are deleted by "Delete all WL logs" |
+| `/mnt/persist/wlcp/` | switches and markers (no logs: those are in `/mnt/ota/wlcp/logs`): `ENABLED`, `BT_DISABLED` (rescue card), the switch files `RECEIVER_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`, `MDNSD_DISABLED`, `HMI_DISABLED`, `BT_DELETE_WATCH_OFF`, `BT_PRIO_OFF`, `CLIENT_PAUSE_DISABLED`, `BT_TRACE_OFF`, `SI_SEED_OFF`, `DNSMASQ_AUTH_OFF` (exists = off) and `BT_CLIENT_ON`, `BT_RELEASE_ON` (exists = on); `gem.log` (+ `.1`); `pairing/` (`pi`, `pk.hex`, `ltsk`, `peers` and the guard's `.bak` copies: the receiver's identity, written by airplayd; never deleted by a button); `bt-last-phone` (the last iAP2 phone of the bridge library, 0600); `telnet-minutes` (optional, read only). Left by earlier cards and deleted by WL install: `stage-ok.*`, `bt-ok.*`, `bt-trial.*`, `BT_ACCEPT_NO_DAEMON`, and the files of the removed switches `VIDEO_ON`, `AUDIO_ON`, `MIC_ON`, `DISPLAY_ON`, `METADATA_TRIAL`, `MEDIA_DEFAULTS_2`; logs of earlier cards (`wifi-test.log`, `probe.log`) are deleted by "Delete all WL logs" |
 | `/mnt/ota/wlcp/logs/` | every WL log (design decision 2026-11-28: no logs in `/ramdisk`): `wlcpd.log`, `airplayd.log`, `airplayd-stats.log`, `wlcp-bonjour.log` (+ `.old`), `bthook.log` (bridge library), `wlcp-guard.log`, `hmi.log`, `bt-wrapper.log`, `fw-watch.log`, each with its `.1`; made by the guard |
-| `/ramdisk/wlcp/` | volatile files only, no logs: `log-space-ok` (the guard's marker: `/mnt/ota` has 1024 KB free, the scripts and the HMI package log only while it exists); the wrapper's `bt-pending`, `bt-off`, `bt-last`, `bt-count`; the library's markers (`bt-registering`, `bt-release`, `bt-release-trying`, `bt-client-trying`, `bt-reopen`); `wlcpd.pid`, `bt-phone`, `phone-gone`; the guard's `wlcp-guard.pid`, `.state`, `.stop`, `.pidin` (+ `.r`), `<name>.started`; `wlcpd.hb`; `airplayd.pid`, `receiver-state`, `airplayd.hb`; `wlcp-bonjour.pid`, `wlcp-bonjour.hb`; `receiver-ready`, `mac-test`, `hmi-hint`, `hmi/session`, `hmi/request`, `reset.request`, `reset.result`; the watcher's `fw-watch.pid`, `.count`, `.stop`, `.rules`, `fw-watch.tmp.*`; telnet's `inetd-wifi.conf`, `telnet-wifi.pid`, `telnet-wifi.on`, `telnet-wifi.last`; `bt-op.pid` while installing; `client-paused` (the guard switched the Wi-Fi client off) |
-| `/mnt/app/eso/bin/apps/btstack` | replaced by the wrapper script (factory file kept verified); the one factory file touched |
+| `/ramdisk/wlcp/` | volatile files only, no logs: `log-space-ok` (the guard's marker: `/mnt/ota` has 1024 KB free, the scripts and the HMI package log only while it exists); the wrapper's `bt-pending`, `bt-off`, `bt-last`, `bt-count`; the library's markers (`bt-registering`, `bt-release`, `bt-release-trying`, `bt-client-trying`, `bt-reopen`); `wlcpd.pid`, `bt-phone`, `phone-gone`; the guard's `wlcp-guard.pid`, `.state`, `.stop`, `.pidin` (+ `.r`), `<name>.started`; `wlcpd.hb`; `airplayd.pid`, `receiver-state`, `airplayd.hb`; `wlcp-bonjour.pid`, `wlcp-bonjour.hb`; `receiver-ready`, `mac-test`, `hmi-hint`, `hmi/session`, `hmi/request`, `reset.request`, `reset.result`; the watcher's `fw-watch.pid`, `.count`, `.stop`, `.rules`, `fw-watch.tmp.*`; telnet's `inetd-wifi.conf`, `telnet-wifi.pid`, `telnet-wifi.on`, `telnet-wifi.last`; `bt-op.pid` while installing; `client-paused` (the guard switched the Wi-Fi client off); `dnsmasq-auth` (+ `.pidin`, `.orig`, `.restarting`: the guard's dnsmasq change of this unit start) |
+| `/mnt/app/eso/bin/apps/btstack` | replaced by the wrapper script (factory file kept verified); the one factory file touched on flash |
+| `/tmp/dnsmasq.sdis.conf` | factory dnsmasq include (RAM): the guard appends the one line `dhcp-authoritative` and restarts the factory dnsmasq `/eso/bin/apps/dnsmasq` once per unit start (kill switch `DNSMASQ_AUTH_OFF`) |
 | `127.0.0.1:57342` | localhost bridge port between the library and `wlcpd` |
 | TCP 5000 5001 6030 6031 7001, UDP 6020 7010 7070-7075, `127.0.0.1:57343..57345` | airplayd (route B): fixed ports the phone reaches on the hotspot (the firewall opens exactly these), loopback HMI ports (`airplayd/IPC.md`) |
 | `/mnt/persist/pmcp/DISABLED` | the ONLY path of another project that is looked at: read only, an extra kill switch |
@@ -757,7 +811,10 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
 11. "WL switch NAME on/off (toggles /mnt/persist/wlcp/FILE; shows every switch)" for NAME / FILE: receiver / RECEIVER_DISABLED,
     auto-fw / AUTO_FW_DISABLED (not on a `--no-auto-fw` card), fw-watch / FW_WATCH_DISABLED, mdnsd / MDNSD_DISABLED, hmi /
     HMI_DISABLED, bt-delete / BT_DELETE_WATCH_OFF, bt-prio / BT_PRIO_OFF, client-wifi / CLIENT_PAUSE_DISABLED, bt-client /
-    BT_CLIENT_ON (BT_RELEASE_ON has no button: always on, created by every install)
+    BT_CLIENT_ON, dnsmasq-auth / DNSMASQ_AUTH_OFF (default on: absent = dnsmasq made authoritative; from the next restart)
+    (BT_RELEASE_ON has no button: always on, created by every install). Without a button: `wlcp.sh switch NAME on` / `off` sets
+    that state without toggling (idempotent, nothing written when it is already so; any other third argument is refused with
+    `WLCP_FAIL=SWITCH_ARGUMENT_UNKNOWN_...`), for scripts and other cards such as the RC rescue button (`switch dnsmasq-auth off`)
 
 Gone since the later simplification: the Wi-Fi tests, CarPlay cable diagnostics, the BT level buttons and BT confirm / try
 again, the firewall buttons (the automatic firewall stays), WL wifi shape, the video and code probes and display back.

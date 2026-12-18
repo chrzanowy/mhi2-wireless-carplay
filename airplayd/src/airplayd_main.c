@@ -137,6 +137,26 @@ static int cert_cached(void *ctx, uint8_t *cert, size_t cap, size_t *len)
     *len = g_cert_len;
     return 0;
 }
+/* The certificate does not change, so it is read ahead once while listening with no phone (mfi_cert_prefetch): the first
+   /auth-setup then only signs. The chip blocks the loop meanwhile (bounded by the signer's budget), which is why it happens only
+   with no connection open. Only the read is moved; what /auth-setup sends and signs is unchanged. */
+static int g_cert_tried;
+static void cert_prefetch(void)
+{
+    uint8_t tmp[sizeof g_cert];
+    size_t n = 0;
+    uint64_t t0;
+    if (g_cert_tried || g_cert_len || !g_conf.mfi_cert_prefetch || !g_env.signer || !g_chip.certificate)
+        return;
+    g_cert_tried = 1;
+    t0 = ap_now_ns();
+    if (cert_cached(NULL, tmp, sizeof tmp, &n) == 0)
+        wlcp_log(WL_INFO, "auth signer: certificate read ahead (%u bytes, %llu ms)", (unsigned)n,
+                 (unsigned long long)((ap_now_ns() - t0) / 1000000u));
+    else
+        wlcp_log(WL_WARN, "auth signer: certificate not read ahead (%llu ms): /auth-setup reads it",
+                 (unsigned long long)((ap_now_ns() - t0) / 1000000u));
+}
 static int sign_through(void *ctx, const uint8_t *d, size_t dl, uint8_t *sig, size_t cap, size_t *sl)
 {
     (void)ctx;
@@ -916,6 +936,8 @@ int main(int argc, char **argv)
             if (before && !conns_used() && !hmi && g_rx == RX_LISTENING)
                 reopen_schedule(now, "the wireless session ended");
             reopen_tick(now);
+            if (g_rx == RX_LISTENING && !conns_used())
+                cert_prefetch();
         }
         iaps_tick(&g_iaps, iaps_ready_session(), now);
         if (now >= g_next_check) {

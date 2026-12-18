@@ -142,6 +142,7 @@ reopen_first_listen() {
           echo "tune_path = "; echo "stats_log_path = "; echo "hmi_session_path = $D/hmi/session"; echo "hmi_request_path = $D/hmi/request"
           echo "hmi_hint_path = "; echo "video_backend = file"; echo "video_file = $D/video.h264"; echo "audio_sink = none"
           echo "bt_reopen_after_session_s = $v"
+          [ $v = 0 ] && echo "mfi_cert_prefetch = no"
         } > "$D/airplayd.conf"
         "$B/airplayd" -c "$D/airplayd.conf" > "$D/out.txt" 2>&1 & pid=$!
         for i in $(seq 1 30); do [ -e "$D/btro" ] && break; sleep 0.1; done
@@ -152,11 +153,15 @@ reopen_first_listen() {
               grep -q "first listen of this run: Bluetooth reopen request in 1 s" "$D/airplayd.log" &&
               grep -q "no wireless session: Bluetooth reopen request written" "$D/airplayd.log" ||
               { echo "no reopen request after the first listen"; tail -20 "$D/airplayd.log"; return 1; }
+            # the signer's certificate is read ahead once while listening with no phone (mfi_cert_prefetch, default yes)
+            [ "$(grep -c "auth signer: certificate read ahead (47 bytes" "$D/airplayd.log")" = 1 ] ||
+              { echo "certificate not read ahead exactly once"; tail -20 "$D/airplayd.log"; return 1; }
         else
             [ ! -e "$D/btro" ] && ! grep -q "reopen request" "$D/airplayd.log" || { echo "reopen request with bt_reopen_after_session_s = 0"; return 1; }
+            ! grep -q "certificate read ahead" "$D/airplayd.log" || { echo "certificate read ahead with mfi_cert_prefetch = no"; return 1; }
         fi
     done
-    echo "airplayd: reopen request after the first listen (1 s), none when off"
+    echo "airplayd: reopen request after the first listen (1 s), none when off; certificate read ahead once, not when off"
 }
 step "bt reopen after first listen" reopen_first_listen
 # V5-7: after a yield the quiet counts from the first check that saw no wired iPhone: back about wired_quiet_s after unplug

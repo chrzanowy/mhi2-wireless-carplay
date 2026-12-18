@@ -71,6 +71,7 @@ WLCPD_UAP='
 
 ACTION="$1"
 ARG="$2"
+ARG2="$3"
 
 SD="${0%/*}"
 [ "$SD" = "$0" ] && SD="."
@@ -198,7 +199,7 @@ if [ -d "${GEMLOG%/*}" ] && have_free /mnt/persist $FLOOR_PERSIST; then
     _g_l=`ls -ln "$GEMLOG" 2>/dev/null` && set -- $_g_l
     case "${5:-0}" in *[!0-9]*) ;; *) if [ "${5:-0}" -gt 8192 ]; then   # bounded even when the move fails
         mv -f "$GEMLOG" "$GEMLOG.1" 2>/dev/null || rm -f "$GEMLOG" 2>/dev/null; fi ;; esac
-    { echo "=== $WLCP_VERSION $ACTION $ARG `date 2>/dev/null`" >> "$GEMLOG"; } 2>/dev/null || GEMLOG=""
+    { echo "=== $WLCP_VERSION $ACTION $ARG${ARG2:+ $ARG2} `date 2>/dev/null`" >> "$GEMLOG"; } 2>/dev/null || GEMLOG=""
 else
     GEMLOG=""
 fi
@@ -965,6 +966,14 @@ rx_status() {
     else
         say "  wlcp-guard: not started in this unit start (no state file)"
     fi
+    if [ -s "$WRD/dnsmasq-auth" ]; then
+        _rx_d=""
+        while read _rx_l; do case "$_rx_l" in state=*|pid=*|redo=*) _rx_d="$_rx_d $_rx_l" ;; esac; done < "$WRD/dnsmasq-auth"
+        say "  dnsmasq authoritative in this unit start (/ramdisk/wlcp/dnsmasq-auth):$_rx_d"
+    else
+        say "  dnsmasq authoritative in this unit start: not set by wlcp-guard (no marker; the reason is in wlcp-guard.log)"
+    fi
+    [ -e "$WRD/dnsmasq-auth.restarting" ] && say "  dnsmasq: wlcp-guard is restarting it now (dnsmasq-auth.restarting)"
     if [ -s "$WLD/wlcp-guard.log" ]; then
         _rx_last=""
         while read _rx_l; do _rx_last=$_rx_l; done < "$WLD/wlcp-guard.log"
@@ -1201,7 +1210,7 @@ do_wl_logs_save() {
       echo "--- logs:" $_m3
       for _f in bt-last bt-pending bt-count wlcpd.pid wlcpd.started wlcp-guard.pid airplayd.pid airplayd.started wlcp-bonjour.pid wlcp-bonjour.started fw-watch.pid fw-watch.count; do _l_v=`cat "$WRD/$_f" 2>/dev/null`; echo "--- $_f: $_l_v"; done
       if [ -s "$INSTALLED" ]; then echo "=== INSTALLED"; cat "$INSTALLED"; fi
-      for _f in wlcp-guard.state reset.result; do [ -s "$WRD/$_f" ] && { echo "=== $_f"; cat "$WRD/$_f"; }; done
+      for _f in wlcp-guard.state reset.result dnsmasq-auth; do [ -s "$WRD/$_f" ] && { echo "=== $_f"; cat "$WRD/$_f"; }; done
       for _f in "$WLD"/*.log.1 "$WLD"/*.log.old "$WLD"/*.log "$WRD"/*.log.1 "$WRD"/*.log.old "$WRD"/*.log; do
           [ -f "$_f" ] || continue
           echo "=== ${_f##*/}"
@@ -1618,7 +1627,9 @@ do_wl_reset() {
 }
 
 # ---------------------------------------------------------------- switches
-# The switch files of /mnt/persist/wlcp, each toggled by its own button. Never deleted by logs-clear, WL install or the uninstall
+# The switch files of /mnt/persist/wlcp, each toggled by its own button ("switch NAME"); "switch NAME on|off" sets that state
+# without toggling (idempotent: nothing written when it is already so; for a script or another card, e.g. the rescue button
+# "switch dnsmasq-auth off"). Never deleted by logs-clear, WL install or the uninstall
 # (WL install only creates the defaults and deletes the files of removed switches, see "WL install"). SWITCHES (generated from card/wlcp_card.py SWITCHES): "name FILE MEANS",
 # MEANS = what an existing file means: off (a kill switch: the part is OFF while the file exists) or on (the part is ON while it
 # exists). Who reads each one and when: sw_text.
@@ -1645,6 +1656,7 @@ sw_text() {
         bt-prio) echo "priorised Bluetooth device: 5 s after a wireless session went live, wl names its phone to the Bluetooth stack as the device to reconnect first (requestSetPriorizedDeviceReconnect; at the next ignition and after the phone comes back). When OFF: not named, and a device the stack reports as named is cleared once. Read every half second" ;;
         client-wifi) echo "the radio's Wi-Fi client off while WL runs (wpa_cli disconnect, the same as WLAN client off in the menu; its scans disturb the hotspot): wlcp-guard checks every 5 s, switches it off again when it comes back (at most once a minute) and on again when WL stops, only when WL saw it active (searching or connected); a client WL never saw active stays off until the next restart of the unit. When OFF: left alone, a client WL saw active is switched on again at once" ;;
         bt-client) echo "the car opens the iAP2 channel to the phone itself when the phone does not (bridge library): read at the next start of btstack" ;;
+        dnsmasq-auth) echo "the factory hotspot dnsmasq answers at once (dhcp-authoritative), so a phone that rejoins the hotspot after a restart of the unit gets its address without the ~9 s wait: wlcp-guard appends that one line to /tmp/dnsmasq.sdis.conf and restarts dnsmasq once, only in the first 2 minutes of a unit start (no station disconnected, leases kept). When OFF: from the next restart of the unit dnsmasq stays as the factory starts it (a dnsmasq already changed in this start stays so until then: /tmp is RAM)" ;;
         *) echo "(no description)" ;;
     esac
 }
@@ -1667,16 +1679,31 @@ $SWITCHES
 SEOF
         fail "SWITCH_NAME_UNKNOWN (one of:$_w_l)"
     fi
+    case "$ARG2" in
+        "")
+            if [ -e "$PERSIST/$SW_F" ]; then _w_want=no; else _w_want=yes; fi ;;
+        on|off)
+            if [ "$ARG2" = "$SW_M" ]; then _w_want=yes; else _w_want=no; fi ;;
+        *) fail "SWITCH_ARGUMENT_UNKNOWN_$ARG2 (on, off or none: none toggles)" ;;
+    esac
     tools_present
-    if [ -e "$PERSIST/$SW_F" ]; then
-        rm -f "$PERSIST/$SW_F" 2>/dev/null
-        [ ! -e "$PERSIST/$SW_F" ] || fail "SWITCH_FILE_NOT_REMOVED_$SW_F"
+    if [ $_w_want = no ]; then
+        if [ -e "$PERSIST/$SW_F" ]; then
+            rm -f "$PERSIST/$SW_F" 2>/dev/null
+            [ ! -e "$PERSIST/$SW_F" ] || fail "SWITCH_FILE_NOT_REMOVED_$SW_F"
+        else
+            say "  $SW_F is already absent: nothing changed"
+        fi
         _w_ex=no
     else
-        need_free /mnt/persist $FLOOR_PERSIST PERSIST
-        mkdir -p "$PERSIST" 2>/dev/null
-        { echo set > "$PERSIST/$SW_F"; } 2>/dev/null
-        [ -e "$PERSIST/$SW_F" ] || fail "SWITCH_FILE_NOT_WRITTEN_$SW_F"
+        if [ -e "$PERSIST/$SW_F" ]; then
+            say "  $SW_F already exists: nothing changed"
+        else
+            need_free /mnt/persist $FLOOR_PERSIST PERSIST
+            mkdir -p "$PERSIST" 2>/dev/null
+            { echo set > "$PERSIST/$SW_F"; } 2>/dev/null
+            [ -e "$PERSIST/$SW_F" ] || fail "SWITCH_FILE_NOT_WRITTEN_$SW_F"
+        fi
         _w_ex=yes
     fi
     if [ "$SW_M" = on ]; then
@@ -1792,7 +1819,7 @@ do_verify() {
     say "WLCP_VERIFY_OK wl=$WLSYS"
 }
 
-say "wlcp $WLCP_VERSION (build $WLCP_BUILD): $ACTION $ARG"
+say "wlcp $WLCP_VERSION (build $WLCP_BUILD): $ACTION $ARG${ARG2:+ $ARG2}"
 case "$ACTION" in
     verify)          do_verify ;;
     wl-install)      do_wl_install ;;

@@ -14,7 +14,7 @@
 
 #include "wlcp_log.h"
 
-#define CONF_MAX_BYTES 16384
+#define CONF_MAX_BYTES 32768 /* the commented example is above 16 KB; the card keeps its composed config at 16384 (card/wlcp_card.py) */
 
 static void seterr(char *err, size_t cap, const char *fmt, const char *a)
 {
@@ -63,9 +63,13 @@ void wlcp_conf_defaults(wlcp_conf *c)
     c->phone_gone_misses = 3;
     c->wifi_chan_max_wait_ms = 20000;
     c->wifi_chan_min_uptime_ms = 25000; /* the hotspot channel can move ~15 s after the unit start (it follows the mlan0 uplink) */
+    /* wifi_chan_uptime_skip_file: empty = never (review 2026-12-17: the guard's client-paused marker does not prove the client is
+       off at boot, it may still be joining; check a boot log before setting it to WLCP_DEFAULT_CLIENT_OFF) */
     c->wifi_join_watch_ms = 30000;
     c->start_join_retry_ms = 20000;
     c->start_join_retries = 3;
+    c->start_resend_on_session_end_ms = 1500;
+    strcpy(c->airplay_session_path, WLCP_DEFAULT_AP_SESSION);
     c->link_detect = 1;
     c->ident_wifi_iap2 = 1;
     c->ident_dup_params = 1;
@@ -328,6 +332,7 @@ int wlcp_conf_set(wlcp_conf *c, const char *k, const char *v, char *err, size_t 
     U("handover_close_ms", handover_close_ms, 0, 600000)
     U("start_join_retry_ms", start_join_retry_ms, 0, 600000)
     U("start_join_retries", start_join_retries, 0, 20)
+    U("start_resend_on_session_end_ms", start_resend_on_session_end_ms, 0, 60000)
     S("mfi_device", mfi_device)
     U("mfi_addr", mfi_addr, 1, 0x7F)
     U("mfi_retries", mfi_retries, 1, 10)
@@ -371,6 +376,8 @@ int wlcp_conf_set(wlcp_conf *c, const char *k, const char *v, char *err, size_t 
             c->session_link_profile_bt = 1;
         else
             ok = -1;
+    } else if (!strcmp(k, "wifi_chan_uptime_skip_file")) {
+        ok = !*v || path_ok(v) ? parse_str(c->wifi_chan_uptime_skip_file, sizeof c->wifi_chan_uptime_skip_file, v) : -1; /* empty = never */
     } else if (!strcmp(k, "bt_release_path")) {
         ok = !*v || path_ok(v) ? parse_str(c->bt_release_path, sizeof c->bt_release_path, v) : -1; /* empty = off */
     } else if (!strcmp(k, "heartbeat_path")) {
@@ -447,6 +454,8 @@ int wlcp_conf_set(wlcp_conf *c, const char *k, const char *v, char *err, size_t 
         ok = !*v || path_ok(v) ? parse_str(c->app_ram_dir, sizeof c->app_ram_dir, v) : -1; /* empty = app layer off */
     } else if (!strcmp(k, "app_ctl_port")) {
         ok = parse_uint(v, 0, 65535, &c->app_ctl_port);
+    } else if (!strcmp(k, "airplay_session_path")) {
+        ok = !*v || path_ok(v) ? parse_str(c->airplay_session_path, sizeof c->airplay_session_path, v) : -1; /* empty = off */
     } else if (!strcmp(k, "phone_gone_path")) {
         ok = !*v || path_ok(v) ? parse_str(c->phone_gone_path, sizeof c->phone_gone_path, v) : -1; /* empty = off */
     } else if (!strcmp(k, "wired_ipod_dev")) {
@@ -751,8 +760,11 @@ void wlcp_conf_log_summary(const wlcp_conf *c)
                  c->bridge_port, ls[c->link_start], c->have_bt_addr ? "set" : "missing", c->wifi_ssid[0] ? "set" : "missing",
                  c->wifi_pass[0] ? "set" : "missing", c->wifi_security, c->wifi_channel);
     if (c->wifi_from_uaputl)
-        wlcp_log(WL_INFO, "config: hotspot channel gate: settle %u ms, min system uptime %u ms (0 = off), max wait %u ms",
-                 c->wifi_chan_settle_ms, c->wifi_chan_min_uptime_ms, c->wifi_chan_max_wait_ms);
+        wlcp_log(WL_INFO, "config: hotspot channel gate: settle %u ms, min system uptime %u ms (0 = off; skipped while %s exists), "
+                          "max wait %u ms",
+                 c->wifi_chan_settle_ms, c->wifi_chan_min_uptime_ms,
+                 c->wifi_chan_uptime_skip_file[0] && c->wifi_chan_settle_ms ? c->wifi_chan_uptime_skip_file : "(never)",
+                 c->wifi_chan_max_wait_ms);
     wlcp_log(WL_INFO, "config: bt-phone identity file %s", c->bt_phone_path[0] ? "on" : "off");
     if (c->session_port)
         wlcp_log(WL_INFO, "config: session link port %u (link profile %s, 0x4301 on 0x4300 there %s, state file %s), route guidance "
@@ -778,6 +790,17 @@ void wlcp_conf_log_summary(const wlcp_conf *c)
                  c->start_public_key_file[0] ? "from file" : c->start_public_key[0] ? "set" : "none",
                  c->start_security_always ? "always" : "auto", c->start_resend_on_chan ? "yes" : "no",
                  c->start_block_wired ? "auto" : "no", c->start_wired_quiet_ms, c->wifi_comp_name_ssid ? "@ssid" : "literal");
+    if (c->start_enabled) {
+        if (c->start_resend_on_session_end_ms && c->airplay_session_path[0])
+            wlcp_log(WL_INFO, "config: CarPlayStartSession sent again %u ms after an AirPlay session ended without RECORD in "
+                              "HANDOVER (session file watched), no new hotspot station after %u ms, at most %u re-sends per link",
+                     c->start_resend_on_session_end_ms, c->start_join_retry_ms, c->start_join_retries);
+        else
+            wlcp_log(WL_INFO, "config: CarPlayStartSession not sent again at an AirPlay session without RECORD (%s), no new hotspot "
+                              "station after %u ms, at most %u re-sends per link",
+                     c->airplay_session_path[0] ? "start_resend_on_session_end_ms = 0" : "airplay_session_path empty",
+                     c->start_join_retry_ms, c->start_join_retries);
+    }
 }
 
 static void fill_comp(iap2_transport_comp *t, unsigned id, const char *name)

@@ -115,7 +115,8 @@ safety ceiling stays (pair-setup 12, pair-verify 40 per 10 s); a known peer (an 
 kept in the 16-entry table, new addresses push out unknown ones first) is never held by the pair-verify ceiling. A connection
 not verified within `preverify_timeout_s` (10 s) is closed. `/auth-setup` is answered only after pair-verify, once per
 connection, at most once per `auth_setup_gap_s` (5 s) per peer address (review B N-R7; else 503); the certificate is read from
-the chip once. A stored phone identifier never gets a new key and a full peer table (16) refuses new phones; nobody is
+the chip once, ahead of the first phone while the receiver listens with no connection (`mfi_cert_prefetch`, default yes; the
+signature itself depends on the phone's key and is always asked for at `/auth-setup`). A stored phone identifier never gets a new key and a full peer table (16) refuses new phones; nobody is
 pushed out.
 
 ## Audio packets: sequence number and nonce counter
@@ -157,7 +158,7 @@ with audio): if that line never appears in a long session, `yes` can be consider
 | UDP `127.0.0.1:57344` (`ctl_port`) | `wl`, tests → airplayd | command port, this document; every datagram is answered |
 | UDP `127.0.0.1:57345` (`hmi_audio_port`) | airplayd → `wl` | audio source wants, section "Audio source"; `wl` binds it, airplayd sends from an unbound loopback socket |
 | TCP `127.0.0.1:57343` (`iap2_session_port`) | airplayd → wlcpd | in-session iAP2 link, section "In-session iAP2 link"; wlcpd listens, airplayd connects (only with `iap2_session = yes`). TCP, so it does not clash with the UDP `hmi_nudge_port` of the same number |
-| `/ramdisk/wlcp/hmi/session` (`hmi_session_path`) | airplayd → `wl` | session file, `hmi/DESIGN.md` |
+| `/ramdisk/wlcp/hmi/session` (`hmi_session_path`) | airplayd → `wl`, wlcpd | session file, `hmi/DESIGN.md`; wlcpd reads it while a Bluetooth link waits in HANDOVER (below) |
 | `/ramdisk/wlcp/hmi/request` (`hmi_request_path`) | `wl` → airplayd | connect / disconnect request, `hmi/DESIGN.md` |
 | `/ramdisk/wlcp/hmi-hint` (`hmi_hint_path`) | supervisor → airplayd | hint file, section "Hint file"; airplayd carries `hotspot=want` into the session file |
 | `/ramdisk/wlcp/peer-seen` (`peer_seen_path`) | airplayd → wlcpd | which pairing a phone uses, section "Settings app files" |
@@ -179,6 +180,15 @@ The keys of `hmi/DESIGN.md` (`v=1`, `id`, `state=offered|up`, `name`, `bt`), one
   HMI then ignores the file). [unverified: which address a real iPhone sends there]
 - Rewritten every `hmi_refresh_ms` (default 2000, at most 5000); removed at the session TEARDOWN, when the control connection ends
   and when airplayd exits.
+- wlcpd reads it too (its `airplay_session_path`, every 500 ms while a Bluetooth link waits in HANDOVER after 0x4301): a session
+  seen `offered` that is gone without having been `up` (no RECORD) makes wlcpd send CarPlayStartSession again
+  `start_resend_on_session_end_ms` later (README, wlcpd). So the file must keep being removed when a session ends, and `up` must
+  stay tied to RECORD; the hint-only file (no `id`, no `state`) counts as no session. A phone that leaves between SETUP and RECORD
+  often closes nothing we can see (car 2026-12-17: its Wi-Fi address went away); such a session ends `gone_after_events_s` (3)
+  after the phone closed the event channel, and, only when `setup_gone_miss` is set (default 0 = off), after `setup_gone_s` (4)
+  with nothing from the phone and `setup_gone_miss` timing requests unanswered in a row once it answered at least one, instead of
+  at the TCP level, so the file goes early. On the observed 2026-12-17 trace the setup rule would have gained ~1.5 s; it is off by
+  default since the dnsmasq fix of wlcp-guard (dhcp-authoritative) removes the main trigger.
 - Extra keys: `route=b` (always: airplayd is route B's receiver; the HMI package registers its stand-in `DSICarplay` only then),
   and the phone's modes from `modesChanged`, `screen=`, `audio=`, `call=`, `turns=` with `phone`, `car`, `none` or `?` (not reported
   yet), and `speech=none|speaking|recognizing|?`. The HMI package turns them into `updateMode` (hmi/DESIGN.md, "Phase 2").

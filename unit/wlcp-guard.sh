@@ -99,13 +99,20 @@
 #             mlan0 - 1 instead (ifconfig mlan0, read only), with its own log line.
 #             Recovery from a wrong identity: delete /mnt/persist/wlcp/identity/ (the whole folder) and restart the unit: the guard
 #             makes it again from bt-local-addr (the phones then pair again).
+#   dnsmasq   default on, once per unit start (RAM marker dnsmasq-auth), only in the first DA_LATE rounds of the first guard of
+#             the unit start and while the receiver may run: the factory hotspot dnsmasq (exactly one, started without arguments) is
+#             made authoritative: one line dhcp-authoritative appended in place to its include /tmp/dnsmasq.sdis.conf, then that
+#             dnsmasq restarted (SIGTERM, start without arguments; no deauthentication, the leases kept), checked, never left down;
+#             again (at most DA_REDO times) when the connection manager's SDIS restart drops the line. Kill switch
+#             /mnt/persist/wlcp/DNSMASQ_AUTH_OFF (card: switch dnsmasq-auth; acts from the next unit start). Details above g_dnsauth.
 #   descriptors 3..9 inherited from the launcher are closed at the start (the daemons close their own above 2).
 #   pidin     the process list (mdnsd rules below) comes from pidin -f an, run in the background with its output in
 #             wlcp-guard.pidin and ended after PIDIN_MAX rounds; a list that cannot be read (no pidin, a failure, no answer, or a
 #             list without this guard's own pid) is UNKNOWN: nothing is started on it, one log line.
 # Files (all in /ramdisk/wlcp): wlcp-guard.pid (one instance), wlcp-guard.state (one line per daemon: pid, starts, latched),
 # wlcp-guard.stop, <name>.started, reset.request,
-# reset.result, hmi-hint, wlcp-guard.pidin, app-state. Unit shell: no printf, tr, cut, rmdir; time is counted in rounds of one "sleep 1" (a
+# reset.result, hmi-hint, wlcp-guard.pidin, app-state, dnsmasq-auth (+ .pidin, .orig, .restarting); outside it only the one line
+# in /tmp/dnsmasq.sdis.conf. Unit shell: no printf, tr, cut, rmdir; time is counted in rounds of one "sleep 1" (a
 # round is at least one second, so the 10-minute window of the latch is at least 10 minutes; a sleep that fails is retried and the
 # guard then waits longer, so a failing fork cannot make it spin).
 BT=/mnt/app/wlcp/bt
@@ -1139,6 +1146,435 @@ g_fw_end() {
     wait $FW_PID 2>/dev/null
 }
 
+# dnsmasq authoritative on the hotspot (2026-12-17; work/reviews/first-session-10s-20261217.md; default ON, kill switch
+# DNSMASQ_AUTH_OFF, the card's "switch dnsmasq-auth"). After a unit start the iPhone joins the
+# remembered hotspot by itself and asks for its old address (DHCP INIT-REBOOT). The factory dnsmasq keeps its leases in
+# /ramdisk/dnsmasq.leases (lost at every start) and is not authoritative, so it stays silent (RFC 2131); after ~9 s the phone drops
+# its address with every TCP connection (the AirPlay session being set up), then asks again (DISCOVER). "dhcp-authoritative" makes
+# dnsmasq answer at once (ACK for a free address of its range, NAK for a wrong one). The factory /etc/dnsmasq.conf ends with
+# "conf-file=/tmp/dnsmasq.sdis.conf" (startup.sh touches it, the SDIS feature of the connection manager writes dhcp-host lines into
+# it), and dnsmasq reads its config only when it starts (SIGHUP does not re-read it). So, once per unit start (RAM marker
+# dnsmasq-auth), as early as possible in the guard's run (the guard starts with btstack at ~10-15 s of uptime, the phone joins at
+# ~20 s): while the receiver may run (mode rx or mac) and DNSMASQ_AUTH_OFF is absent, "pidin -p dnsmasq arg" (the factory
+# restart_dnsmasq.sh's own query; in the background, ended after PIDIN_MAX rounds) must show exactly ONE dnsmasq, started without
+# arguments (the factory start of startup.sh; the ULP start "-C /etc/dnsmasq_ulp.conf", several of them or an unreadable list: left
+# untouched, one line). When the include has no "dhcp-authoritative" line, that one line is appended IN PLACE (">>": the include keeps
+# its inode, owner and mode; a copy of the old content in dnsmasq-auth.orig) and read back, and dnsmasq is restarted the factory way
+# minus its destructive parts: no deauthentication of stations, the lease file kept (dnsmasq reads it at its start): SIGTERM to that
+# one pid, SIGKILL after DA_TERMW rounds, then /eso/bin/apps/dnsmasq without arguments (it puts itself in the background), with the
+# guard's start environment (no preload) and stdin/stdout/stderr on /dev/null. The new one must show in the list within DA_VERW
+# rounds; else the include is put back as it was (in place: cp of .orig onto it), dnsmasq is started once more and a WARNING line
+# says so (dnsmasq is the radio's DNS too: never left down; a second dnsmasq next to a running one cannot bind its ports and ends).
+# Races with the connection manager (it may rewrite the include and restart dnsmasq at any time): an append whose line is gone when
+# read back is not followed by a restart (the include left as that writer made it; looked at again, at most DA_RACEMAX times); a
+# SIGTERM that fails (the pid ended meanwhile) starts nothing: the list is read again; a new dnsmasq seen in the check whose include
+# lost the line again is handled like a restart by the unit (redo, below), with a log line that says so.
+# Only early in the unit start (L2 of the review): the first restart is done only while this guard is within its first DA_LATE rounds
+# and no earlier guard ran in this unit start (wlcp-guard.state existed when this guard started: DA_LATER); later one line "too late
+# in this unit start: left factory" and nothing else (a restart then could cut a running session's DHCP/DNS for a second; the next
+# unit start is early again). A dnsmasq that is not running (yet) is looked for every DA_INT rounds for DA_WAIT rounds, never started
+# by the guard. Then every DA_WATCH rounds one kill -0 on the pid left running: when it is gone (the connection manager's
+# restart_dnsmasq.sh after an SDIS change, which may have rewritten the include without our line) the list is read again; a new
+# factory dnsmasq without the line gets it again and is restarted (at most DA_REDO times per unit start, at any time: the unit has
+# just restarted it anyway), one with the line is only adopted. The marker (v=1, state=ok|failed, pid, redo; state=ok always with the
+# pid of a dnsmasq seen running) carries this over a guard restart. dnsmasq-auth.restarting (the old pid) exists from the SIGTERM
+# until the new dnsmasq was seen: a guard that stops during the restart starts dnsmasq and checks it before it ends; the orphan watch
+# (the guard died) starts it blindly; a guard that finds the file at its start (an earlier guard died and its orphan watch did not
+# run) starts dnsmasq once and checks it, if none runs (this also with DNSMASQ_AUTH_OFF or the receiver off: it only undoes our own
+# half-done restart; the old pid alone in the list but gone when looked at counts as none; the old pid still running gets SIGTERM,
+# SIGKILL after DA_TERMW rounds, then the start and the check). No restore when WL stops or the switch is set: an authoritative server is the right setting for the radio's
+# own hotspot, where dnsmasq is the only DHCP server and all addresses are its own; the next unit start is the factory state anyway
+# (/tmp and /ramdisk are RAM), so DNSMASQ_AUTH_OFF acts from the next unit start.
+DNSMASQ_BIN=/eso/bin/apps/dnsmasq
+SDISF=/tmp/dnsmasq.sdis.conf
+DA_OFF=$P/DNSMASQ_AUTH_OFF
+DAM=$R/dnsmasq-auth
+DAQ=$R/dnsmasq-auth.pidin
+DAO=$R/dnsmasq-auth.orig
+DAR=$R/dnsmasq-auth.restarting
+DA_LINE=dhcp-authoritative
+DA_WAIT=60
+DA_INT=2
+DA_TERMW=3
+DA_VERW=6
+DA_WATCH=10
+DA_REDO=3
+DA_LATE=120
+DA_RACEMAX=3
+DA_ST=new
+DA_FOR=first
+DA_RF=
+DA_T0=0
+DA_T=0
+DA_NEXT=0
+DA_QPID=
+DA_QT=0
+DA_R=
+DA_N=0
+DA_P=
+DA_A=
+DA_OLD=
+DA_PID=
+DA_SP=
+DA_TRY=0
+DA_REDOS=0
+DA_RACES=0
+DA_SAY=
+DA_HAS=
+DA_NOLF=
+DA_SX=
+DA_LATER=
+# the program of the list: "unknown" without the header line of pidin, else "ok <count> <pid or -> <arguments of the last one>"
+DA_AWK='$1 == "pid" { h = 1; next }
+    $1 ~ /^[0-9]+$/ { k = split($2, a, "/"); if (a[k] != "dnsmasq") next; n++; p = $1; s = ""; for (i = 3; i <= NF; i++) s = s (i > 3 ? " " : "") $i; A = s }
+    END { if (!h) { print "unknown"; exit } print "ok", n + 0, (n == 1 ? p : "-"), A }'
+da_say() { test "$1" = "$DA_SAY" && return 0; DA_SAY=$1; glog "dnsmasq: $2"; }
+da_mark() {   # STATE: the RAM marker
+    { echo "v=1"; echo "state=$1"; echo "pid=$DA_PID"; echo "redo=$DA_REDOS"; } > $DAM.new 2>/dev/null && mv -f $DAM.new $DAM 2>/dev/null \
+        || glog "dnsmasq: the marker $DAM could not be written (a restarted guard would do it once more)"
+}
+da_qcancel() { test -n "$DA_QPID" && kill -9 $DA_QPID 2>/dev/null; DA_QPID=; rm -f $DAQ 2>/dev/null; }
+# da_query: true when a list was read in this call (DA_R = ok|unknown, DA_N, DA_P, DA_A); otherwise starts one when due
+da_query() {
+    if test -z "$DA_QPID"; then
+        test $T -ge $DA_NEXT || return 1
+        if test -z "$PI_BIN" && ! g_pi_find; then DA_R=unknown; DA_N=0; DA_P=; DA_A=; return 0; fi
+        rm -f $DAQ 2>/dev/null
+        ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $PI_BIN -p dnsmasq arg ) </dev/null >$DAQ 2>/dev/null &
+        DA_QPID=$!
+        DA_QT=$T
+        return 1
+    fi
+    if kill -0 $DA_QPID 2>/dev/null; then
+        test $((T - DA_QT)) -lt $PIDIN_MAX && return 1
+        da_qcancel
+        DA_R=unknown; DA_N=0; DA_P=; DA_A=
+        return 0
+    fi
+    wait $DA_QPID 2>/dev/null
+    DA_QPID=
+    _q_r=`awk "$DA_AWK" $DAQ 2>/dev/null`
+    rm -f $DAQ 2>/dev/null
+    set -f
+    set -- $_q_r
+    set +f
+    DA_R=unknown; DA_N=0; DA_P=; DA_A=
+    test "$1" = ok || return 0
+    DA_R=ok; DA_N=$2; DA_P=$3; shift 3; DA_A="$*"
+    test "$DA_P" = - && DA_P=
+    return 0
+}
+# da_qsync: one list, waited for here (only as the guard stops; at most PIDIN_MAX rounds)
+da_qsync() {
+    da_qcancel
+    DA_NEXT=0
+    while ! da_query; do sleep $TICK 2>/dev/null; T=$((T + 1)); done
+}
+# da_scan: DA_HAS = 1 when the include has the line, DA_NOLF = 1 when its last line has no LF; false when it exists but cannot be read
+# or is longer than 4096 lines (builtins only)
+da_scan() {
+    DA_HAS=; DA_NOLF=
+    test -e $SDISF || return 0
+    test -r $SDISF || return 1
+    _a_n=0
+    _a_l=
+    while :; do
+        if IFS= read -r _a_l; then :; else test -n "$_a_l" || break; DA_NOLF=1; fi
+        _a_n=$((_a_n + 1))
+        test $_a_n -gt 4096 && return 1
+        case "$_a_l" in "$DA_LINE"|"$DA_LINE "*|"$DA_LINE"[$CTL]*) DA_HAS=1 ;; esac
+        _a_l=
+        test -n "$DA_NOLF" && break
+    done < $SDISF
+    return 0
+}
+# da_write: the old content copied to DAO, the line appended in place (the include keeps its inode, owner and mode), read back.
+# 0: the line is there; 1: not written (when the append itself failed the include is put back from DAO); 2: appended, but the line
+# is gone when read back (the include rewritten meanwhile, e.g. by the connection manager: left as that writer made it)
+da_write() {
+    rm -f $DAO 2>/dev/null
+    if test -e $SDISF; then cp $SDISF $DAO 2>/dev/null || return 1; else { : > $DAO; } 2>/dev/null || return 1; fi
+    if ! { { test -z "$DA_NOLF" || echo; echo "$DA_LINE"; } >> $SDISF; } 2>/dev/null; then da_restore; return 1; fi
+    da_scan && test -n "$DA_HAS" && return 0
+    return 2
+}
+# da_restore: the include as it was, in place (cp of DAO onto it: same inode, owner and mode)
+da_restore() {
+    test -r $DAO && cp $DAO $SDISF 2>/dev/null
+}
+da_start() {
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $DNSMASQ_BIN ) </dev/null >/dev/null 2>&1 &
+    DA_SP=$!
+    DA_SX=
+    DA_TRY=$((DA_TRY + 1))
+    DA_ST=verify
+    DA_T=$T
+    DA_NEXT=$((T + 1))
+    glog "dnsmasq: $DNSMASQ_BIN started (no arguments, start $DA_TRY)"
+}
+# da_seen: the list shows the one new factory dnsmasq (not the old pid)
+da_seen() { test "$DA_R" = ok && test "$DA_N" = 1 && test -z "$DA_A" && test "$DA_P" != "$DA_OLD"; }
+da_vtext() {
+    if test -n "$DA_SP" && ! kill -0 $DA_SP 2>/dev/null; then wait $DA_SP 2>/dev/null; DA_SX=$?; DA_SP=; fi
+    _v_l="list: $DA_R, $DA_N running${DA_P:+, pid $DA_P}${DA_A:+, arguments $DA_A}; start exit status ${DA_SX:-unknown}"
+}
+# da_orph: a list while dnsmasq-auth.restarting of an earlier guard exists (DA_FOR = orphan; DA_RF: what follows)
+da_orph() {
+    # the old pid listed alone: still running -> taken over (the earlier guard may have died between writing the marker and its
+    # SIGTERM, so SIGTERM first); listed but gone now (it ended after the list was read) -> "none runs" (the start below)
+    _o_dead=
+    if test "$DA_R" = ok && test "$DA_N" = 1 && test "$DA_P" = "$DA_OLD"; then
+        if kill -0 $DA_OLD 2>/dev/null; then
+            kill $DA_OLD 2>/dev/null
+            glog "dnsmasq: the old pid $DA_OLD of that restart still runs (the earlier guard may have died before or after its SIGTERM): taken over (SIGTERM now, SIGKILL after $DA_TERMW s, then started and checked)"
+            test "$DA_RF" = done && DA_REDOS=$DA_REDO
+            DA_SAY=; DA_FOR=watch; DA_ST=term; DA_T=$T; DA_TRY=0
+            return 0
+        fi
+        _o_dead=1
+    fi
+    if test "$DA_R" = ok && test "$DA_N" != 0 && test -z "$_o_dead"; then
+        rm -f $DAR 2>/dev/null
+        glog "dnsmasq: an earlier guard of this unit start died during its restart of dnsmasq (dnsmasq-auth.restarting, old pid $DA_OLD); $DA_N running now: none started"
+        DA_SAY=
+        if test "$DA_RF" = done; then DA_ST=done; else DA_FOR=$DA_RF; DA_ST=look; DA_NEXT=$((T + 1)); fi
+        return 0
+    fi
+    if test "$DA_R" != ok && test $((T - DA_T0)) -lt $DA_VERW; then
+        da_say unknown "pidin -p dnsmasq arg gave no usable list (an earlier guard died during its restart of dnsmasq): asked again in $DA_INT s"
+        DA_NEXT=$((T + DA_INT))
+        return 0
+    fi
+    if test -n "$_o_dead"; then _o_w="only its old pid was listed, gone now: none runs"; elif test "$DA_R" = ok; then _o_w="none runs"; else _o_w="the process list stays unusable"; fi
+    glog "dnsmasq: an earlier guard of this unit start died during its restart of dnsmasq (dnsmasq-auth.restarting, old pid $DA_OLD) and $_o_w: started once (clean environment), then checked"
+    test "$DA_RF" = done && DA_REDOS=$DA_REDO
+    DA_SAY=
+    DA_FOR=watch
+    DA_TRY=0
+    da_start
+}
+# da_found: a list in look (DA_FOR = first: the start of the run; watch: the pid left running is gone; orphan: see da_orph)
+da_found() {
+    if test "$DA_FOR" = orphan; then da_orph; return 0; fi
+    if test "$DA_R" != ok; then
+        da_say unknown "pidin -p dnsmasq arg gave no usable list: asked again in $DA_INT s (dnsmasq left as it is)"
+        DA_NEXT=$((T + DA_INT))
+        return 0
+    fi
+    if test "$DA_N" = 0; then
+        if test "$DA_FOR" = watch; then
+            da_say gone "dnsmasq pid ${DA_PID:-?} is gone and none runs: looked for again every $DA_WATCH s (WL never starts one)"
+            DA_NEXT=$((T + DA_WATCH))
+        elif test $((T - DA_T0)) -ge $DA_WAIT; then
+            glog "dnsmasq: none runs $DA_WAIT s after the guard started: not started by WL, dhcp-authoritative not set"
+            DA_ST=done
+        else
+            da_say none "none runs (yet): looked for every $DA_INT s for $DA_WAIT s (WL never starts one)"
+            DA_NEXT=$((T + DA_INT))
+        fi
+        return 0
+    fi
+    if test "$DA_N" != 1; then glog "dnsmasq: $DA_N processes run: left untouched, dhcp-authoritative not set"; DA_ST=done; return 0; fi
+    if test -n "$DA_A"; then glog "dnsmasq pid $DA_P runs with arguments ($DA_A), not the factory hotspot start: left untouched"; DA_ST=done; return 0; fi
+    DA_SAY=
+    if ! da_scan; then glog "dnsmasq: $SDISF cannot be read: dnsmasq left untouched"; DA_ST=done; return 0; fi
+    if test -n "$DA_HAS"; then
+        if test "$DA_FOR" = watch; then glog "dnsmasq: pid $DA_P runs now (restarted by the unit), $DA_LINE still in $SDISF: watched"
+        else glog "dnsmasq pid $DA_P: $DA_LINE is already in $SDISF: nothing to restart"; fi
+        DA_PID=$DA_P; DA_ST=watch; DA_NEXT=$((T + DA_WATCH)); da_mark ok
+        return 0
+    fi
+    if test "$DA_FOR" = watch; then
+        if test $DA_REDOS -ge $DA_REDO; then
+            glog "dnsmasq: pid $DA_P runs now (restarted by the unit) and $DA_LINE is gone from $SDISF again: already redone $DA_REDOS times in this unit start, left as it is"
+            DA_PID=$DA_P; da_mark ok; DA_ST=done
+            return 0
+        fi
+        DA_REDOS=$((DA_REDOS + 1))
+        _f_w="pid $DA_P runs now (restarted by the unit, e.g. SDIS) and $DA_LINE is gone from $SDISF: redo $DA_REDOS of $DA_REDO"
+    else
+        if test -n "$DA_LATER" || test $T -ge $DA_LATE; then
+            if test -n "$DA_LATER"; then _f_l="an earlier guard ran in this unit start"; else _f_l="guard round $T, restarts only before round $DA_LATE"; fi
+            glog "dnsmasq pid $DA_P: too late in this unit start ($_f_l): left factory (no $DA_LINE, no restart)"
+            DA_ST=done
+            return 0
+        fi
+        _f_w="pid $DA_P (factory start, no arguments), $SDISF without $DA_LINE"
+    fi
+    da_write
+    _f_r=$?
+    if test $_f_r = 1; then glog "dnsmasq: $_f_w; $SDISF cannot be written: dnsmasq left untouched"; DA_ST=done; return 0; fi
+    if test $_f_r = 2; then
+        DA_RACES=$((DA_RACES + 1))
+        if test $DA_RACES -ge $DA_RACEMAX; then
+            glog "dnsmasq: $_f_w; $DA_LINE appended but gone when read back ($DA_RACES times in this guard: $SDISF is rewritten meanwhile): left as it is, not restarted"
+            DA_ST=done
+        else
+            glog "dnsmasq: $_f_w; $DA_LINE appended but gone when read back ($SDISF rewritten meanwhile, the connection manager?): not restarted, looked at again in $DA_INT s"
+            DA_ST=look; DA_NEXT=$((T + DA_INT))
+        fi
+        return 0
+    fi
+    DA_OLD=$DA_P
+    { echo "$DA_OLD" > $DAR; } 2>/dev/null
+    if ! kill $DA_OLD 2>/dev/null; then
+        rm -f $DAR 2>/dev/null
+        glog "dnsmasq: $_f_w: line appended in place (old content in $DAO), but SIGTERM to pid $DA_OLD failed (it ended meanwhile): no dnsmasq started, the list is read again in $DA_INT s"
+        DA_ST=look; DA_NEXT=$((T + DA_INT))
+        return 0
+    fi
+    DA_ST=term
+    DA_T=$T
+    DA_TRY=0
+    glog "dnsmasq: $_f_w: line appended in place (old content in $DAO), SIGTERM to pid $DA_OLD to restart it (leases kept, no station deauthenticated)"
+}
+g_dnsauth() {
+    case $DA_ST in
+        done) return 0 ;;
+        new|look|watch)
+            # an earlier guard's half-done restart (dnsmasq-auth.restarting) is undone whatever the mode and the switch say
+            if test "$DA_FOR" != orphan && { test $DA_ST != new || test ! -r $DAR; }; then
+                if test "$M" = off; then da_qcancel; return 0; fi
+                if test -e $DA_OFF; then da_qcancel; da_say off "DNSMASQ_AUTH_OFF: dnsmasq left as it is (no dhcp-authoritative)"; return 0; fi
+                test "$DA_SAY" = off && DA_SAY=
+            fi ;;
+    esac
+    case $DA_ST in
+        new)
+            if test ! -x $DNSMASQ_BIN; then glog "dnsmasq: $DNSMASQ_BIN not found: dhcp-authoritative not set"; DA_ST=done; return 0; fi
+            DA_T0=$T; DA_NEXT=$T; DA_FOR=first; DA_ST=look; DA_RF=first
+            if test -r $DAM; then
+                _d_s=
+                while read _d_l; do case "$_d_l" in state=*) _d_s=${_d_l#state=} ;; pid=*) DA_PID=${_d_l#pid=} ;; redo=*) DA_REDOS=${_d_l#redo=} ;; esac; done < $DAM
+                case "$DA_PID" in *[!0-9]*) DA_PID= ;; esac
+                case "$DA_REDOS" in ""|*[!0-9]*) DA_REDOS=$DA_REDO ;; esac
+                if test "$_d_s" != ok; then
+                    DA_RF=done
+                    test -r $DAR || { glog "dnsmasq: an earlier guard of this unit start could not restart it ($DAM): not tried again"; DA_ST=done; return 0; }
+                else
+                    DA_RF=watch
+                    glog "dnsmasq: already made authoritative in this unit start ($DAM, pid ${DA_PID:-unknown}): only watched"
+                    DA_FOR=watch
+                    if test -n "$DA_PID"; then DA_ST=watch; fi
+                fi
+            fi
+            if test -r $DAR; then
+                DA_OLD=
+                read DA_OLD < $DAR
+                case "$DA_OLD" in ""|*[!0-9]*) DA_OLD=none ;; esac
+                glog "dnsmasq: $DAR exists: an earlier guard of this unit start died during its restart of dnsmasq (old pid $DA_OLD): the list is read first"
+                DA_FOR=orphan; DA_ST=look
+            fi
+            test $DA_ST = look && da_query && da_found ;;
+        look) da_query && da_found ;;
+        watch)
+            test $T -ge $DA_NEXT || return 0
+            DA_NEXT=$((T + DA_WATCH))
+            kill -0 $DA_PID 2>/dev/null && return 0
+            DA_FOR=watch; DA_ST=look; DA_NEXT=$T
+            da_query && da_found ;;
+        term|kill)
+            if kill -0 $DA_OLD 2>/dev/null; then
+                if test $DA_ST = term && test $((T - DA_T)) -ge $DA_TERMW; then
+                    kill -9 $DA_OLD 2>/dev/null; DA_ST=kill; DA_T=$T
+                    glog "dnsmasq pid $DA_OLD: SIGKILL (it did not end within $DA_TERMW s after SIGTERM)"
+                elif test $DA_ST = kill && test $((T - DA_T)) -ge 2; then
+                    glog "WARNING dnsmasq pid $DA_OLD does not end, not even after SIGKILL: no second one started ($SDISF keeps $DA_LINE)"
+                    rm -f $DAR 2>/dev/null; DA_PID=$DA_OLD; da_mark failed; DA_ST=done
+                fi
+                return 0
+            fi
+            da_start ;;
+        verify)
+            da_query || return 0
+            if da_seen; then
+                rm -f $DAR 2>/dev/null
+                DA_PID=$DA_P; DA_ST=watch; DA_NEXT=$((T + DA_WATCH)); da_mark ok
+                if test $DA_TRY != 1; then glog "dnsmasq pid $DA_PID runs again (second start, the include as it was: not authoritative)"; return 0; fi
+                if ! da_scan; then glog "dnsmasq pid $DA_PID runs again; $SDISF cannot be read now (authoritative or not: unknown): watched"; return 0; fi
+                if test -n "$DA_HAS"; then glog "dnsmasq pid $DA_PID runs again, now authoritative ($DA_LINE in $SDISF)"; return 0; fi
+                # the connection manager rewrote the include and restarted dnsmasq in parallel: handled like its restart (redo)
+                glog "dnsmasq pid $DA_PID runs, but $DA_LINE is gone from $SDISF (rewritten meanwhile, the connection manager?): NOT authoritative; handled like a restart by the unit"
+                DA_FOR=watch; DA_ST=look; DA_NEXT=$T
+                return 0
+            fi
+            if test $((T - DA_T)) -lt $DA_VERW; then DA_NEXT=$((T + 1)); return 0; fi
+            da_vtext
+            if test $DA_TRY = 1; then
+                if da_restore; then _v_r="$SDISF put back as it was"; else _v_r="$SDISF could NOT be put back"; fi
+                glog "WARNING dnsmasq did not come back within $DA_VERW s after the restart ($_v_l): $_v_r, started once more"
+                da_start
+            else
+                glog "WARNING dnsmasq still not seen $DA_VERW s after the second start ($_v_l): the radio's DNS and DHCP may be down until the next unit start"
+                rm -f $DAR 2>/dev/null; DA_PID=; da_mark failed; DA_ST=done
+            fi ;;
+    esac
+}
+# da_fverify: the guard stops while its own start of dnsmasq is not checked yet: checked here (until DA_VERW rounds after that start);
+# state=ok only with the pid seen, else the include put back and one more start (first start) and state=failed
+da_fverify() {
+    while :; do
+        da_qsync
+        if da_seen; then
+            rm -f $DAR 2>/dev/null
+            DA_PID=$DA_P; da_mark ok
+            glog "dnsmasq pid $DA_PID runs (checked as the guard stops)"
+            return 0
+        fi
+        test $((T - DA_T)) -ge $DA_VERW && break
+        sleep $TICK 2>/dev/null
+        T=$((T + 1))
+    done
+    da_vtext
+    if test $DA_TRY = 1; then
+        if da_restore; then _v_r="$SDISF put back as it was"; else _v_r="$SDISF could NOT be put back"; fi
+        ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $DNSMASQ_BIN ) </dev/null >/dev/null 2>&1 &
+        glog "WARNING dnsmasq not seen $DA_VERW s after its start (guard stopping; $_v_l): $_v_r, started once more (not checked: the guard ends)"
+    else
+        glog "WARNING dnsmasq still not seen $DA_VERW s after the second start (guard stopping; $_v_l): the radio's DNS and DHCP may be down until the next unit start"
+    fi
+    rm -f $DAR 2>/dev/null; DA_PID=; da_mark failed
+}
+# da_finish: the guard stops (g_finish): never in the middle of the restart with dnsmasq down
+da_finish() {
+    da_qcancel
+    case $DA_ST in
+        look)
+            if test "$DA_FOR" = orphan; then
+                rm -f $DAR 2>/dev/null
+                ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $DNSMASQ_BIN ) </dev/null >/dev/null 2>&1 &
+                glog "dnsmasq: the guard stops before it checked the restart an earlier guard left half done: $DNSMASQ_BIN started (not checked; a second one next to a running one ends by itself)"
+            fi ;;
+        term|kill)
+            _d_i=0
+            while kill -0 $DA_OLD 2>/dev/null && test $_d_i -lt $DA_TERMW; do sleep $TICK 2>/dev/null; _d_i=$((_d_i + 1)); T=$((T + 1)); done
+            kill -0 $DA_OLD 2>/dev/null && { kill -9 $DA_OLD 2>/dev/null; sleep $TICK 2>/dev/null; T=$((T + 1)); }
+            if kill -0 $DA_OLD 2>/dev/null; then
+                glog "WARNING dnsmasq pid $DA_OLD does not end (guard stopping): no second one started"
+                rm -f $DAR 2>/dev/null; DA_PID=$DA_OLD; da_mark failed
+                return 0
+            fi
+            glog "dnsmasq: the guard stops during its restart of dnsmasq: started before it ends, then checked"
+            da_start
+            da_fverify ;;
+        verify) da_fverify ;;
+    esac
+}
+# da_orphan: the orphan watch, while the restart marker exists (the guard died between SIGTERM and the check of the new dnsmasq)
+da_orphan() {
+    test -r $DAR || return 0
+    _d_o=
+    read _d_o < $DAR
+    rm -f $DAR 2>/dev/null
+    case "$_d_o" in ""|*[!0-9]*) ;; *)
+        _d_i=0
+        while kill -0 $_d_o 2>/dev/null && test $_d_i -lt $DA_TERMW; do sleep $TICK 2>/dev/null; _d_i=$((_d_i + 1)); done
+        kill -0 $_d_o 2>/dev/null && { kill -9 $_d_o 2>/dev/null; sleep $TICK 2>/dev/null; } ;;
+    esac
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $DNSMASQ_BIN ) </dev/null >/dev/null 2>&1 &
+    glog "orphan watch: the guard died during the dnsmasq restart: $DNSMASQ_BIN started (a second one next to a running one ends by itself)"
+}
+
 # Client Wi-Fi off while WL runs (user decision 2026-12-17; replaces the V5-3 pause of a searching client during a session, which in
 # the car never acted: it looked only 3 s into a session, and the client searches every ~16 s with DISCONNECTED in between). The
 # radio's Wi-Fi client (wpa_supplicant 0.6.4 on mlan0) shares the chip with the hotspot; its scans go off the hotspot channel (visit
@@ -1296,6 +1732,7 @@ cp_orphan() {
 # g_finish REASON: stop everything and end
 g_finish() {
     glog "guard stopping: $1"
+    da_finish
     test -n "$OW_PID" && kill $OW_PID 2>/dev/null
     g_stop "$1" bj ap wd
     cp_cancel
@@ -1391,6 +1828,7 @@ g_orphan() {
     gate_off
     rm -f $STATUSF $STATUSF.new $GERR $GERR.new $APPF $APPF.new $POLICYF 2>/dev/null
     cp_orphan
+    da_orphan
     if test -n "$FW_PID"; then
         ( exec $FW_SH $FWS close ) </dev/null >/dev/null 2>&1
         glog "orphan watch: hotspot firewall closed by wlcp-fw.sh close (exit status $?)"
@@ -1445,6 +1883,8 @@ if test -s $GPID; then
         *) if test "$_x" != "$$" && kill -0 $_x 2>/dev/null; then glog "another guard runs (pid $_x): this start ($$) ends"; exit 0; fi ;;
     esac
 fi
+# an earlier guard of this unit start left its state file (RAM): no first dnsmasq restart by this one (DA_LATER, see g_dnsauth)
+test -e $GSTATE && DA_LATER=1
 { echo $$ > $GPID; } 2>/dev/null
 G_TERM=
 trap 'G_TERM=1' TERM
@@ -1528,6 +1968,7 @@ while :; do
         else test "$M" = rx && hint_on; glog "settings: hotspot_start=on: the HMI is asked to switch the hotspot on"; fi
         HS_WAS=$S_HS
     fi
+    g_dnsauth   # early: the phone may join the hotspot ~5-10 s after the guard starts
     test -e $RESETF && g_reset
     g_stuck
     g_pi_poll

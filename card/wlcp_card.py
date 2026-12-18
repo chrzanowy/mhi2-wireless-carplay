@@ -30,7 +30,7 @@ PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "672139f566078500182e9d000be2d4
 
 # The daemon wlcpd (wlcpd/build.sh output, two byte-identical builds; NEEDED libsocket.so.3 + libc.so.3); a card is built only from
 # exactly this file.
-PINNED_WLCPD = ("wlcpd", "f41c7acb662f44f1bb10e6479e5713b71e33d2cd2ff1c1d04b4374c9e3d9fb8f", 162647)
+PINNED_WLCPD = ("wlcpd", "4955fc58e640e426776a3e9719126b2cb680da7152c70c8a5a4b30591a01139c", 166681)
 
 # The daemons' configs on the card are neutral templates (card/templates/*.conf): every key the card needs, never the per-car
 # identity (IDENTITY_KEYS) and never a secret (NEVER_IN_TEMPLATE). The identity lives only on the unit, in IDENTITY_DIR (made by
@@ -54,7 +54,8 @@ IDENTITY_MANUFACTURER = "mhi2-wireless-carplay"
 IDENTITY_FIRMWARE = "1.0"
 IDENTITY_HARDWARE = "MHI2"
 UAPUTL_DIRS = ("/mnt/app/armle/sbin", "/sbin", "/usr/sbin", "/bin", "/usr/bin")
-WLCPD_CONF_MAX = 16384           # wlcpd refuses a larger config (CONF_MAX_BYTES in wlcpd/wlcp_conf.c)
+WLCPD_CONF_MAX = 16384           # the card's own cap for the config it composes; wlcpd reads up to 32768 (CONF_MAX_BYTES in
+                                 # wlcpd/wlcp_conf.c, raised for the commented example), so this keeps a wide margin
 WLCPD_CONF_LINE_MAX = 297        # its line buffer is 300 bytes with the newline
 # keys the wrapper and the card rely on: the config may only repeat their defaults
 WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk/wlcp/wlcpd.pid", "bridge_addr": "127.0.0.1",
@@ -67,7 +68,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "f99acd659d847d4d740b579c86a2a5adf2415767e17343c871529376635f74e6", 893769)
+PINNED_AIRPLAYD = ("airplayd", "17a1602858aaa0a13fda1c577a193d11fc18567032ff9120c724a5b0b22c9c0b", 894822)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
@@ -470,7 +471,8 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("bt-delete", "BT_DELETE_WATCH_OFF", "emergency stop of the immediate Bluetooth delete path: wl's delete watch, bt-trusted and its reads (read every poll, off until the next HMI start); wlcpd takes no bt-deleted and holds its deletion marks and forget all; airplayd holds a forget.pending all=1; the slow miss-count path is not stopped"),
             ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
             ("client-wifi", "CLIENT_PAUSE_DISABLED", "the radio's Wi-Fi client is switched off (wpa_cli disconnect) while WL runs, again when it comes back, and on again when WL stops if WL saw it active (else at the next restart); OFF: left alone (such a client gets wpa_cli reconnect); read every round by wlcp-guard"),
-            ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"))
+            ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
+            ("dnsmasq-auth", "DNSMASQ_AUTH_OFF", "the factory hotspot dnsmasq made authoritative (dhcp-authoritative) early in each unit start by wlcp-guard (default ON); OFF: dnsmasq left as the factory starts it, from the next restart of the unit"))
 INVERTED = ("bt-client",)
 # the switch files a NEW install creates, and the ones every install over an earlier one creates when absent (owner, visit 3).
 # BT_RELEASE_ON has no button since 2026-12-17 (always on: every install creates it; the bridge library still reads the file)

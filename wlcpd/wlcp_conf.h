@@ -16,9 +16,13 @@
 #define WLCP_DEFAULT_LOG "/mnt/ota/wlcp/logs/wlcpd.log"
 #define WLCP_DEFAULT_PID "/ramdisk/wlcp/wlcpd.pid"
 #define WLCP_DEFAULT_GATE "/ramdisk/wlcp/receiver-ready"
+/* the guard's RAM marker "the radio's Wi-Fi client is switched off while WL runs" (unit/wlcp-guard.sh, client Wi-Fi); NOT the
+   default of wifi_chan_uptime_skip_file (default empty = off): the marker does not prove the client is off at boot */
+#define WLCP_DEFAULT_CLIENT_OFF "/ramdisk/wlcp/client-paused"
 #define WLCP_DEFAULT_BT_PHONE "/ramdisk/wlcp/bt-phone"
 #define WLCP_DEFAULT_PHONE_GONE "/ramdisk/wlcp/phone-gone"
 #define WLCP_DEFAULT_SESSION_STATE "/ramdisk/wlcp/session-iap2"
+#define WLCP_DEFAULT_AP_SESSION "/ramdisk/wlcp/hmi/session"
 #define WLCP_DEFAULT_HEARTBEAT "/ramdisk/wlcp/wlcpd.hb"
 #define WLCP_DEFAULT_APP_PERSIST "/mnt/persist/wlcp"
 #define WLCP_DEFAULT_APP_RAM "/ramdisk/wlcp"
@@ -132,6 +136,9 @@ typedef struct {
     unsigned phone_gone_misses;    /* station lists in a row without the bound MAC before phone_gone_path is written */
     unsigned wifi_chan_max_wait_ms;/* answer anyway (with a warning) after this long */
     unsigned wifi_chan_min_uptime_ms; /* wifi_source=uaputl: 0x5702 and 0x4301 also wait until the system uptime reached this (0 = off) */
+    char wifi_chan_uptime_skip_file[200]; /* this file present (the guard switched the Wi-Fi client off) and the settle rule on: the
+                                              uptime rule is skipped, the settle rule alone decides (empty = never skip, the
+                                              default) */
     unsigned wifi_join_watch_ms;   /* wifi_source=uaputl: after the Wi-Fi reply, watch the hotspot's station count this long (0 = off) */
     unsigned keep_timeout_ms;      /* AVAIL_WAIT, START_SENT, HANDOVER: 0 = no limit, the link stays while the phone keeps it */
     unsigned retrans_ms, cumack_ms, max_retrans, max_outstanding, max_cumack; /* 0 = value of the profile */
@@ -141,6 +148,10 @@ typedef struct {
     unsigned handover_close_ms;    /* 0 = wait for the phone to close the link */
     unsigned start_join_retry_ms;  /* visit 5: no new hotspot station this long after 0x4301 (Bluetooth): sent again (0 = off) */
     unsigned start_join_retries;   /* at most this many such re-sends per Bluetooth link */
+    unsigned start_resend_on_session_end_ms; /* car 2026-12-17: an AirPlay session of airplayd that ends without RECORD while the
+                                       Bluetooth link waits in HANDOVER: 0x4301 sent again this long after the end (0 = off);
+                                       counted against start_join_retries */
+    char airplay_session_path[200];   /* airplayd's session file (hmi_session_path) read for that rule, empty = off */
     /* MFi (QNX only) */
     char mfi_device[64];
     unsigned mfi_addr, mfi_retries, mfi_budget_ms;
