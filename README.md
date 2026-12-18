@@ -20,9 +20,9 @@ tester with that unit; the receiver (airplayd) and the hotspot side are expected
 
 ## Status
 
-In daily use in the author's car since late November 2026 and released as part of the companion project's installer since
-v2.1.0 (2026-12-13). Last full car test: 2026-12-17 (v2.2.1). Other MU1161 users run it too and report issues in the companion
-project.
+Released as part of the companion project's installer since v2.1.0 (2026-12-13) and in daily use in more than one car: the
+author's Passat B8 since late November 2026 and other users' MU1161 units, who report in the companion project's issues. Last
+full car test by the author: 2026-12-17 (v2.2.1).
 
 Confirmed in the car:
 
@@ -55,8 +55,6 @@ Known limits:
 * MU1161 only;
 * after a cable unplug the screen stays black for about 11 s: the factory `dio_manager` is restarted by the system watchdog;
   this is not caused by this project;
-* the first wireless session after a short stop of the unit often fails and the second one works (fix in v2.2.2-rc.1,
-  see above);
 * a cold start is slower when the other paired phones are absent, because the radio pages the last-used phone first;
 * a second iPhone may take over the wireless session;
 * it needs the companion project (below): the HMI package is loaded through its boot list, and the cluster map and the
