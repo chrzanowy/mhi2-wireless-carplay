@@ -8,8 +8,7 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
 [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
-[v2.2.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.1) (WL `wl-202612172109`); current pre-release:
-[v2.2.2-rc.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2-rc.1) (WL `wl-202612172351`). One card installs the
+[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
@@ -22,7 +21,7 @@ tester with that unit; the receiver (airplayd) and the hotspot side are expected
 
 Released as part of the companion project's installer since v2.1.0 (2026-12-13) and in daily use in more than one car: the
 author's Passat B8 since late November 2026 and other users' MU1161 units, who report in the companion project's issues. Last
-full car test by the author: 2026-12-17 (v2.2.1).
+full car test by the author: 2026-12-20 (v2.2.2 content).
 
 Confirmed in the car:
 
@@ -39,20 +38,22 @@ Confirmed in the car:
 * since v2.2.1 (car test 2026-12-17): CarPlay follows the car's day/night (lights) also during a session; the phone's
   Bluetooth audio (A2DP) is dropped during a wireless session so all audio stays on CarPlay; the radio's Wi-Fi client is
   switched off while wireless CarPlay runs (it moved the hotspot channel); with two paired phones the iPhone still connects
-  automatically.
+  automatically;
+* since v2.2.2 (car test 2026-12-20): day/night also switches the Google map in the instrument cluster (AID) with the
+  lights, which wired CarPlay on this unit does not do (there it stays in night mode); navigation prompts while the car's
+  own radio plays: the radio is muted for the prompt and gets its sound back after it; with CarPlay music the music is
+  paused briefly for a prompt, the same as with wired CarPlay (the factory audio connection for prompts).
 
-In v2.2.2-rc.1, not yet confirmed in the car:
-
-* the first wireless session after a short stop of the unit survives: the factory hotspot DHCP server (dnsmasq) is made
-  authoritative once per unit start, so the phone's request for its old address is answered instead of timing out (the
-  cause of "the first session fails, the second works"). Rescue: switch `dnsmasq-auth off` (a button on the RC card), then
-  restart the unit;
-* CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts streaming;
-* the MFi certificate is read ahead while no phone is connected.
+Also in v2.2.2: CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts
+streaming, and the MFi certificate is read ahead while no phone is connected.
 
 Known limits:
 
 * MU1161 only;
+* the first wireless session after a short stop of the unit (the phone still holds its hotspot address) often fails and the
+  second one works: the phone's request for its old address gets no answer from the factory DHCP server. A fix (dnsmasq
+  `dhcp-authoritative`, switch `dnsmasq-auth`) is in the code but OFF in v2.2.2, because the unit runs two dnsmasq processes;
+  it comes back in a later release. After a longer stop (about 30 minutes) the first session works;
 * a second iPhone may take over the wireless session;
 * it needs the companion project (below): the HMI package is loaded through its boot list, and the cluster map and the
   settings page use its bridge and its extension API.
