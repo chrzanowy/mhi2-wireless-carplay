@@ -208,6 +208,7 @@ static const key_def KEYS[] = {
     {"hmi_disconnect_hold_s", U(hmi_disconnect_hold_s, 0, 3600)},
     {"bt_reopen_after_session_s", U(bt_reopen_after_session_s, 0, 600)},
     {"hmi_audio_port", U(hmi_audio_port, 0, 65535)},
+    {"duck_relay", B(duck_relay)},
     {"test_hooks", B(test_hooks)},
     {"test_stall_thread", S(test_stall_thread)},
     {"test_stall_ms", U(test_stall_ms, 0, 600000)},
@@ -387,6 +388,7 @@ void ap_conf_defaults(ap_conf *c)
     c->hmi_disconnect_hold_s = 30;
     c->bt_reopen_after_session_s = 5;
     c->hmi_audio_port = 57345;
+    c->duck_relay = 1;
 }
 
 static int parse_ull(const char *v, unsigned long long *out)

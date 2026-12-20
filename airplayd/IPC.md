@@ -156,7 +156,7 @@ with audio): if that line never appears in a long session, `yes` can be consider
 | TCP `listen_port` (5000) | phone → airplayd | AirPlay control channel (not local; table above) |
 | UDP `127.0.0.1:57343` (`hmi_nudge_port`) | `wl` → daemons | HMI wake-up `WLHMI 1 <seq> <req> <id>`, defined in `hmi/DESIGN.md`; airplayd reads the request file at once |
 | UDP `127.0.0.1:57344` (`ctl_port`) | `wl`, tests → airplayd | command port, this document; every datagram is answered |
-| UDP `127.0.0.1:57345` (`hmi_audio_port`) | airplayd → `wl` | audio source wants, section "Audio source"; `wl` binds it, airplayd sends from an unbound loopback socket |
+| UDP `127.0.0.1:57345` (`hmi_audio_port`) | airplayd → `wl` | audio source wants and ducking, sections "Audio source" and "Ducking"; `wl` binds it, airplayd sends from an unbound loopback socket |
 | TCP `127.0.0.1:57343` (`iap2_session_port`) | airplayd → wlcpd | in-session iAP2 link, section "In-session iAP2 link"; wlcpd listens, airplayd connects (only with `iap2_session = yes`). TCP, so it does not clash with the UDP `hmi_nudge_port` of the same number |
 | `/ramdisk/wlcp/hmi/session` (`hmi_session_path`) | airplayd → `wl`, wlcpd | session file, `hmi/DESIGN.md`; wlcpd reads it while a Bluetooth link waits in HANDOVER (below) |
 | `/ramdisk/wlcp/hmi/request` (`hmi_request_path`) | `wl` → airplayd | connect / disconnect request, `hmi/DESIGN.md` |
@@ -247,7 +247,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
 | `modes screen\|audio take\|untake\|borrow\|unborrow [user\|nice]` | `changeModes` for that resource; the optional word is the HMI's transfer priority (`user` → transferPriority 500 userInitiated, `nice` → 100 niceToHave); without it a take is 100 and a borrow 500 (as before). Constraints unchanged (take: take/borrow/unborrow 100; borrow: unborrow 500) |
 | `hid touch\|knob\|media\|telephony HEX` | `hidSendReport` with these report bytes (diagnostics) |
-| `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped` |
+| `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped duck=on\|off` |
 | `audio granted KIND [SEQ]` | nothing (from `wl`, accepted without a session): the HMI's audio grant, KIND `media`, `alert`, `phone`, `speech` or `none`; logged, in `status` |
 | `audio want KIND on\|off` | nothing (tests, diagnostics): a want added to those of the streams, sent to `wl` like them |
 | `hmi start W H` / `hmi stop` | nothing (from `wl`, accepted without a session): the HMI called `startService` on the stand-in (its canvas W × H) / the stand-in was withdrawn; logged, in `status` |
@@ -351,6 +351,27 @@ same through the HMI package (`src/hmi_audio.h`):
   request); while not granted, at once when main audio comes back to the phone, else 10 s after the last request, then 15, 25,
   45, 65 s (issue #11 tester 2026-12-16: music silent after a voice message; before, a kind once asked was never asked again
   while it stayed wanted).
+
+## Ducking (navigation prompts)
+
+When a navigation prompt starts (stream 101, alternate audio, played on the alert channel) the phone sends `POST /command`
+`duckAudio` with params `durationMs` and `volume`, and `unduckAudio` (`durationMs`) when it ends. The factory receiver passes
+them to the HMI (DSICarplayListener `duckAudio(int durationMs, double volume)` / `unduckAudio(int durationMs)`; the factory
+HMI then opens / releases its audio connection 155, which lowers the car's own audio; it does not use the two values). airplayd
+does the same through the HMI package, on the audio source port (`src/hmi_audio.h`), with `duck_relay = yes` (the default):
+
+- `WLAUDIO 1 <seq> duck <durationMs> <volume>`: the phone's `duckAudio` of the session the HMI follows. `durationMs` as an
+  integer (clamped to 0..60000, absent 0), `volume` with three decimals (clamped to 0..1) or `-` when the phone sent none.
+- `WLAUDIO 1 <seq> unduck <durationMs>`: the phone's `unduckAudio` (always relayed; `wl` ignores an unduck while not ducked),
+  and airplayd's own while a duck is outstanding: at the teardown of stream 101 of that session, at the session end and when
+  the media side shuts down or airplayd exits (then with the duck's `durationMs`).
+- `<seq>` is the same counter as the `want` datagrams. Nothing is answered and nothing is repeated: `wl` undoes a duck itself
+  when its stand-in goes away and 20 s after a duck without an unduck (hmi/DESIGN.md "Ducking").
+- airplayd logs `/command duckAudio durationMs=.. volume=..` (or `/command unduckAudio durationMs=..`) and
+  `hmi audio: duck|unduck ...`; `status` shows `duck=on|off`. With `duck_relay = no` the commands are only logged. A command
+  of a session the HMI does not follow is logged and not relayed. [unverified: whether connection 155 ducks or mutes the car's
+  audio; car test]
+- An older `wl` ignores the two datagrams (it refuses any verb but `want` and `wants`).
 
 ## Screen and event connections
 

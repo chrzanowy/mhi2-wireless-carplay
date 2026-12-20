@@ -128,6 +128,14 @@ final class FactoryCp extends DSIInterceptor implements CpPort {
         notifier(given).updateMainAudioType(type, 1);
     }
 
+    public void duckAudio(DSIListener given, int durationMs, double volume) throws Exception {
+        notifier(given).duckAudio(durationMs, volume);
+    }
+
+    public void unduckAudio(DSIListener given, int durationMs) throws Exception {
+        notifier(given).unduckAudio(durationMs);
+    }
+
     public void responseModeChange(Resource[] resources, AppState[] appStates) throws Exception {
         DSIListener l = getResponseListener(Class.forName(CPL), 0);
         if (!(l instanceof DSICarplayListener)) throw new IllegalStateException("no CarPlay response listener");

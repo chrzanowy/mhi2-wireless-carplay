@@ -63,6 +63,10 @@ final class CpRuntime implements Runnable {
     static final long WANT_EXPIRE_MS = 16000L;   // supervisor 2026-12-17: 3 x the longest hmi_refresh_ms (5 s)
     /** A failed bind of the audio port is tried again this often while the stand-in is registered (review L4). */
     static final long RX_RETRY_MS = 10000L;
+    /** A duck with no unduck for this long is undone by wl itself (DESIGN.md "Ducking"): the car's audio must never stay
+     *  lowered because a datagram was lost or airplayd went away. A repeated duck while ducked restarts the timer. */
+    static final long DUCK_SAFETY_MS = 20000L;
+    static final int DUCK_MAX_MS = 60000;
     /** Queue slots a release (touch up, knob up, siri up) may still use when the rest is full (review M5); the last
      *  MODE_RESERVE - RELEASE_RESERVE stay for mode requests. */
     static final int RELEASE_RESERVE = 6;
@@ -100,6 +104,10 @@ final class CpRuntime implements Runnable {
     private String faultReason;
     /** a switch-off asked from another thread (review L5), done by the poll thread */
     private String shutdownReason;
+    /** the last duck datagram not yet handled: 0 none, 1 duck, 2 unduck (the newest wins), its durationMs and volume */
+    private int duckReq;
+    private int duckReqMs;
+    private double duckReqVol;
 
     // ---- poll thread only ----
     private boolean off;
@@ -140,8 +148,12 @@ final class CpRuntime implements Runnable {
     private boolean rxFailLogged;
     private long dnPauseUntil = -1L;
     /** review L6: the last failure logged per factory call (logged again only when it changes): 0 updateMode,
-     *  1 updateMainAudioType */
-    private final String[] failLogged = new String[2];
+     *  1 updateMainAudioType, 2 duckAudio */
+    private final String[] failLogged = new String[3];
+    /** poll thread: duckAudio went to the HMI and no unduckAudio since; when (the safety timer) and its durationMs */
+    private boolean ducked;
+    private long duckAt;
+    private int duckMs;
     private int sentType;
     private int granted;
     private boolean audioPending;
@@ -356,6 +368,7 @@ final class CpRuntime implements Runnable {
                 modes(s, now);
                 oemUi(s, now);
                 audio(s, now);
+                duck(now);
             } else {
                 audioIdle();
             }
@@ -549,11 +562,16 @@ final class CpRuntime implements Runnable {
         }
         standIn = null;
         reg = null;
+        DSIListener l;
         synchronized (lock) {
             wasStarted = started;
             started = false;
+            l = listener;
             listener = null;
+            duckReq = 0;
         }
+        // the listener path still exists: the car's audio must not stay lowered after the session
+        if (ducked) unduck(l, duckMs, "stand-in withdrawn: ".concat(why));
         try {
             port.unregister(r, hide);
             log("stand-in DSICarplay withdrawn: ".concat(why).concat(hide ? " (hidden from the DSI skeleton)" : ""));
@@ -1011,6 +1029,65 @@ final class CpRuntime implements Runnable {
         if (event && !audioPending) sendGrant();
     }
 
+    /** Ducking (DESIGN.md "Ducking"): airplayd's duck / unduck (the phone's duckAudio / unduckAudio of a navigation
+     *  prompt) -> DSICarplayListener.duckAudio / unduckAudio. A duck while ducked only restarts the safety timer; an unduck
+     *  while not ducked does nothing; DUCK_SAFETY_MS after the last duck without an unduck wl undoes it itself. */
+    private void duck(long now) {
+        int req, ms;
+        double vol;
+        boolean st;
+        DSIListener l;
+        synchronized (lock) {
+            req = duckReq;
+            duckReq = 0;
+            ms = duckReqMs;
+            vol = duckReqVol;
+            st = started;
+            l = listener;
+        }
+        if (req == 1) {
+            if (!st) {
+                log(new StringBuffer("duckAudio(").append(ms).append(' ').append(vol)
+                        .append(") before the HMI started the CarPlay service: ignored").toString());
+            } else if (ducked) {
+                duckAt = now;
+                log(new StringBuffer("duckAudio(").append(ms).append(' ').append(vol)
+                        .append(") while ducked: safety timer restarted").toString());
+            } else {
+                // held before the call: a throw may come after the factory set connection 155, so the
+                // phone's unduck, the safety timer and the withdrawal must still release it
+                ducked = true;
+                duckAt = now;
+                duckMs = ms;
+                try {
+                    port.duckAudio(l, ms, vol);
+                    failLogged[2] = null;
+                    log(new StringBuffer("duckAudio(").append(ms).append(' ').append(vol).append(')').toString());
+                } catch (Throwable t) {
+                    logFail(2, "duckAudio failed: ".concat(String.valueOf(t)));
+                }
+            }
+        } else if (req == 2) {
+            if (ducked) unduck(l, ms, null);
+            else log("unduckAudio(".concat(String.valueOf(ms)).concat(") while not ducked: nothing to do"));
+        }
+        if (ducked && (now - duckAt >= DUCK_SAFETY_MS || now < duckAt)) {
+            unduck(l, duckMs, "no unduck within ".concat(String.valueOf(DUCK_SAFETY_MS / 1000L)).concat(" s"));
+        }
+    }
+
+    /** why null: airplayd's unduck; else wl's own (safety). Not ducked afterwards, also when the call failed (no retry loop). */
+    private void unduck(DSIListener l, int ms, String why) {
+        ducked = false;
+        if (why != null) log("unduck (safety: ".concat(why).concat(")"));
+        try {
+            port.unduckAudio(l, ms);
+            if (why == null) log("unduckAudio(".concat(String.valueOf(ms)).concat(")"));
+        } catch (Throwable t) {
+            log("unduckAudio(".concat(String.valueOf(ms)).concat(") failed: ").concat(String.valueOf(t)));
+        }
+    }
+
     private void audioIdle() {
         boolean event;
         synchronized (lock) {
@@ -1018,6 +1095,7 @@ final class CpRuntime implements Runnable {
             wantEvent = false;
             wantOnKind = 0;
             audioAnswer = -1;
+            duckReq = 0;
         }
         if (event) {
             log("audio want without a stand-in DSICarplay: not granted");
@@ -1280,7 +1358,8 @@ final class CpRuntime implements Runnable {
         log("audio port ".concat(String.valueOf(audioPort)).concat(" bound"));
     }
 
-    /** Audio receive thread: "WLAUDIO 1 <seq> want <kind> on|off" and "WLAUDIO 1 <seq> wants <kind,...|none>". */
+    /** Audio receive thread: "WLAUDIO 1 <seq> want <kind> on|off", "WLAUDIO 1 <seq> wants <kind,...|none>",
+     *  "WLAUDIO 1 <seq> duck <ms> <volume|->" and "WLAUDIO 1 <seq> unduck <ms>". */
     public void run() {
         byte[] buf = new byte[256];
         while (!closed) {
@@ -1304,6 +1383,7 @@ final class CpRuntime implements Runnable {
         String t = text.trim();
         String[] w = split(t);
         if (w.length < 4 || !w[0].equals("WLAUDIO") || !w[1].equals("1") || !digits(w[2])) return false;
+        if (w[3].equals("duck") || w[3].equals("unduck")) return onDuck(w);
         int mask;
         boolean event;
         synchronized (lock) {
@@ -1341,6 +1421,35 @@ final class CpRuntime implements Runnable {
             }
             wantEvent |= event;
             if (on != 0) wantOnKind = on;
+        }
+        return true;
+    }
+
+    /** "WLAUDIO 1 <seq> duck <ms> <volume|->" / "WLAUDIO 1 <seq> unduck <ms>"; true when well formed. */
+    private boolean onDuck(String[] w) {
+        boolean duck = w[3].equals("duck");
+        if (w.length != (duck ? 6 : 5) || !digits(w[4])) return false;
+        long msL = Long.parseLong(w[4]);
+        int ms = msL > DUCK_MAX_MS ? DUCK_MAX_MS : (int) msL;
+        double vol = 0.0;   // "-": the phone sent no volume (the factory HMI uses neither value)
+        if (duck && !w[5].equals("-")) {
+            String v = w[5];
+            if (v.length() > 12) return false;
+            int dots = 0;
+            for (int i = 0; i < v.length(); i++) {
+                char c = v.charAt(i);
+                if (c == '.') dots++;
+                else if (c < '0' || c > '9') return false;
+            }
+            if (dots > 1 || v.equals(".")) return false;
+            vol = Double.parseDouble(v);
+            if (vol > 1.0) vol = 1.0;
+        }
+        synchronized (lock) {
+            rxCount++;
+            duckReq = duck ? 1 : 2;
+            duckReqMs = ms;
+            duckReqVol = vol;
         }
         return true;
     }
@@ -1402,6 +1511,10 @@ final class CpRuntime implements Runnable {
 
     int granted() {
         return granted;
+    }
+
+    boolean ducked() {
+        return ducked;
     }
 
     int wants() {

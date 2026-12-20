@@ -313,8 +313,8 @@ update. ONE button installs or updates everything in place; what protects the ca
   A failure after step 3 leaves WL switched off (no ENABLED: every start is the factory btstack) and says so. Never touched: switches
   (except the defaults and the files of removed switches, below), `/mnt/persist/wlcp/pairing`, `/mnt/app/wlcp/logs`, any file of another project. Then: restart the unit.
 * **Default switches (MVP defaults).** A NEW install (no earlier WL install on the unit: btstack is the factory file and there is no
-  `/mnt/app/wlcp/bt`) creates `BT_CLIENT_ON` and `BT_RELEASE_ON`. An install over an earlier one keeps every switch as it is,
-  except that it creates `BT_CLIENT_ON` and `BT_RELEASE_ON` when absent: whoever wants `BT_CLIENT_ON` off switches it off after each
+  `/mnt/app/wlcp/bt`) creates `BT_CLIENT_ON`, `BT_RELEASE_ON` and `DNSMASQ_AUTH_OFF` (dnsmasq-auth OFF, stable default since 2026-12-20). An install over an earlier one keeps every switch as it is,
+  except that it creates those three when absent (so a hand-switched-on `dnsmasq-auth` is OFF again after the next install): whoever wants `BT_CLIENT_ON` off switches it off after each
   install. One line per created file. An uninstall followed by an install is a new install (BT_CLIENT_ON on again). `BT_RELEASE_ON`
   has no button since 2026-12-17: always on (whoever deletes it by hand gets it back with the next install).
   **No media switches** (user decision 2026-12-16): picture, sound and microphone are always on (`video_backend = nvss`,
@@ -357,7 +357,7 @@ update. ONE button installs or updates everything in place; what protects the ca
   gone. A reset request file that cannot be removed is handled once. A failing `sleep` is retried and the guard then waits longer.
 * **Kill switches** read by the guard: `RECEIVER_DISABLED` (airplayd and wlcp-bonjour off, wlcpd keeps running), `MDNSD_DISABLED` (no
   mdnsd for the hotspot), `AUTO_FW_DISABLED` and `FW_WATCH_DISABLED` (firewall), `CLIENT_PAUSE_DISABLED` (client Wi-Fi, below),
-  `DNSMASQ_AUTH_OFF` (dnsmasq left as the factory started it, from the next unit start; below).
+  `DNSMASQ_AUTH_OFF` (dnsmasq left as the factory started it, from the next unit start; created by every install, so OFF by default since 2026-12-20; below).
   The guard gives wlcpd no `-m` and airplayd no overlay.
 * **Client Wi-Fi off while WL runs** (2026-12-17). The radio's Wi-Fi client (wpa_supplicant 0.6.4 on `mlan0`) shares the chip with
   the hotspot and its scans go off the hotspot channel (picture gaps, lost audio). While the receiver may run, the guard reads
@@ -373,7 +373,7 @@ update. ONE button installs or updates everything in place; what protects the ca
   again during WL it is given back when WL stops. (2) wpa_supplicant 0.6.4 cannot tell a client switched off in the car's menu
   during the pause from the pause itself: WL may then switch it on again when it stops (until the next restart or menu change).
   (3) While WL runs the radio uses no Wi-Fi network as a client (online services through another hotspot).
-* **dnsmasq authoritative on the hotspot** (2026-12-17; default ON, switch `dnsmasq-auth`). After a unit start the iPhone joins
+* **dnsmasq authoritative on the hotspot** (2026-12-17; **OFF by default since 2026-12-20**, switch `dnsmasq-auth`: car logs of 12-20 show two dnsmasq processes on the radio, so the guard never applied it ("2 processes run: left untouched"), and the one-process path is untested in the car and might restart the wrong instance; every WL install, new or over an earlier one, creates the kill-switch file `DNSMASQ_AUTH_OFF` when absent; `wlcp.sh switch dnsmasq-auth on` still enables it, but the next install sets it OFF again). After a unit start the iPhone joins
   the remembered hotspot by itself and asks for its old address (DHCP INIT-REBOOT); the factory dnsmasq has lost its leases
   (`/ramdisk/dnsmasq.leases`) and is not authoritative, so it stays silent, and ~9 s later the phone drops its address and with it
   the AirPlay session being set up (`work/reviews/first-session-10s-20261217.md`). Once per unit start, in the guard's first rounds
@@ -777,7 +777,12 @@ The WL (GEM) card is slim: it holds only our own menu file `esd/Launcher-sda0.es
 through the link `engdefs/z_Launcher-sda0.esd` that M.I.B. - More Incredible Bash (MIBonk & MIB-Wiki, GPL) made on the unit
 the first time it ran there; our file defines `screen   =>M.I.B.<= main` (M.I.B.'s screen name and place under GEM main) with
 the version line, the notes and every button directly on it (ASCII, CRLF). **Caveat: the menu shows only on a unit where M.I.B.
-has run once.** The two service cards still need your copy of the M.I.B. 3.6.0 tool tree (third
+has run once.** The generated `wlcp/` also carries `wlcp/menu/wl-screen.json` (interface v1, written from the same
+version line, notes and button list as the menu file, so the two cannot drift): the joint experimental card of the companion
+project copies `wlcp/` and `WLCP_CARD_MANIFEST.txt` byte for byte and builds a "WL" sub-screen from it (release cards never show
+it). It also carries `wlcp/package.json`, the WL package descriptor (interface v1 with the CP installer: version, build, the
+`wl-install`/`wl-uninstall` commands and their result prefixes, same constants as `wlcp.sh`). Its commands and each button's `rel`
+in `wl-screen.json` are relative to the card root (`wlcp/...`); the CP installer adds the medium (`sda0`, `sdb0`, `usb0_0`). The two service cards still need your copy of the M.I.B. 3.6.0 tool tree (third
 party, not in this repository; unzip `MIB_V3.6.0.zip`, give the folder that holds `esd/`, `Launcher/`, `apps/`): their autorun
 chain is M.I.B.'s. Their builder refuses a tree whose menu file, `stuff.sh` or `finalScript.sh` differ from the pinned hashes.
 
@@ -820,7 +825,7 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
 11. "WL switch NAME on/off (toggles /mnt/persist/wlcp/FILE; shows every switch)" for NAME / FILE: receiver / RECEIVER_DISABLED,
     auto-fw / AUTO_FW_DISABLED (not on a `--no-auto-fw` card), fw-watch / FW_WATCH_DISABLED, mdnsd / MDNSD_DISABLED, hmi /
     HMI_DISABLED, bt-delete / BT_DELETE_WATCH_OFF, bt-prio / BT_PRIO_OFF, client-wifi / CLIENT_PAUSE_DISABLED, bt-client /
-    BT_CLIENT_ON, dnsmasq-auth / DNSMASQ_AUTH_OFF (default on: absent = dnsmasq made authoritative; from the next restart)
+    BT_CLIENT_ON, dnsmasq-auth / DNSMASQ_AUTH_OFF (OFF by default: every install creates the file when absent; the guard itself treats an absent file as on; from the next restart)
     (BT_RELEASE_ON has no button: always on, created by every install). Without a button: `wlcp.sh switch NAME on` / `off` sets
     that state without toggling (idempotent, nothing written when it is already so; any other third argument is refused with
     `WLCP_FAIL=SWITCH_ARGUMENT_UNKNOWN_...`), for scripts and other cards such as the RC rescue button (`switch dnsmasq-auth off`)

@@ -136,6 +136,7 @@ typedef struct {
                                            receiver still listens: a Bluetooth reopen request after this many seconds when no
                                            new session came meanwhile; also once after the receiver first listens. 0 = off */
     unsigned hmi_audio_port;        /* the HMI's audio source port (hmi_audio.h); 0 = off */
+    int duck_relay;                 /* the phone's duckAudio/unduckAudio to the HMI on hmi_audio_port (IPC.md "Ducking"; default yes) */
     int test_hooks;
     /* host tests only (test_hooks = yes): that media thread (video, cluster, audio) sleeps test_stall_ms once in its first tick */
     char test_stall_thread[8];

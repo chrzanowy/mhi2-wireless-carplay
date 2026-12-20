@@ -1749,6 +1749,83 @@ static int hau_none(int fd)
     return poll(&p, 1, 100) == 0;
 }
 
+/* a duckAudio / unduckAudio params dict: ms < 0 / vol < 0 = left out; vol_int: volume as an integer; buf holds the plist */
+static int duck_doc(bp_doc *d, uint8_t *buf, size_t cap, double ms, double vol, int ms_real, int vol_int)
+{
+    bp_writer w;
+    bpw_node nodes[8];
+    char arena[64];
+    uint32_t r;
+    long n;
+    bpw_init(&w, nodes, 8, arena, sizeof arena);
+    r = bpw_dict(&w);
+    if (ms >= 0) {
+        if (ms_real)
+            bpw_put_real(&w, r, "durationMs", ms);
+        else
+            bpw_put_uint(&w, r, "durationMs", (uint64_t)ms);
+    }
+    if (vol >= 0) {
+        if (vol_int)
+            bpw_put_uint(&w, r, "volume", (uint64_t)vol);
+        else
+            bpw_put_real(&w, r, "volume", vol);
+    }
+    n = bpw_serialize(&w, r, buf, cap);
+    return n > 0 && bp_open(d, buf, (size_t)n, NULL) == BP_OK ? 0 : -1;
+}
+
+static void duck_tests(int fd, uint16_t port)
+{
+    hmi_audio a;
+    bp_doc d;
+    uint8_t buf[256];
+    unsigned ms = 0;
+    double vol = 0;
+    char got[256];
+    /* params */
+    CHECK(!duck_doc(&d, buf, sizeof buf, 500, 0.2, 0, 0) && hmi_audio_duck_params(&d, bp_root(&d), &ms, &vol) == 1 && ms == 500 &&
+              vol > 0.199 && vol < 0.201,
+          "duck params: durationMs 500, volume 0.2 (%u %f)", ms, vol);
+    CHECK(!duck_doc(&d, buf, sizeof buf, 250.4, 1, 1, 1) && hmi_audio_duck_params(&d, bp_root(&d), &ms, &vol) == 1 && ms == 250 &&
+              vol == 1.0,
+          "duck params: real durationMs, integer volume (%u %f)", ms, vol);
+    CHECK(!duck_doc(&d, buf, sizeof buf, 9e9, 7.5, 1, 0) && hmi_audio_duck_params(&d, bp_root(&d), &ms, &vol) == 1 && ms == 60000 &&
+              vol == 1.0,
+          "duck params: clamped (%u %f)", ms, vol);
+    CHECK(!duck_doc(&d, buf, sizeof buf, -1, -1, 0, 0) && hmi_audio_duck_params(&d, bp_root(&d), &ms, &vol) == 1 && ms == 0 && vol < 0,
+          "duck params: absent (%u %f)", ms, vol);
+    CHECK(hmi_audio_duck_params(NULL, 0, &ms, &vol) == 0 && ms == 0 && vol < 0, "duck params: no document");
+    /* datagrams */
+    hmi_audio_init(&a, port, 1000);
+    CHECK(a.duck_relay == 1, "duck_relay on by default");
+    hmi_audio_unduck(&a, 0, "teardown", 100);
+    CHECK(hau_none(fd) && a.seq == 0, "no duck outstanding: no unduck of our own");
+    hmi_audio_duck(&a, 500, 0.2, 100);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 1 duck 500 0.200\n") && a.ducked, "duck datagram (%s)", got);
+    hmi_audio_unduck(&a, 300, NULL, 200);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 2 unduck 300\n") && !a.ducked, "the phone's unduck (%s)", got);
+    hmi_audio_unduck(&a, 300, NULL, 250);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 3 unduck 300\n"), "the phone's unduck: always relayed (%s)", got);
+    hmi_audio_duck(&a, 800, -1, 300);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 4 duck 800 -\n"), "no volume: - (%s)", got);
+    hmi_audio_unduck(&a, 0, "stream 101 teardown", 400);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 5 unduck 800\n") && !a.ducked,
+          "outstanding duck: our unduck with the duck's durationMs (%s)", got);
+    hmi_audio_duck(&a, 500, 0.5, 500);
+    CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " duck 500 0.500\n"), "duck again (%s)", got);
+    hmi_audio_close(&a);
+    CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 7 unduck 500\n"), "exit with a duck outstanding: unduck (%s)", got);
+    /* switched off */
+    hmi_audio_init(&a, port, 1000);
+    a.duck_relay = 0;
+    hmi_audio_duck(&a, 500, 0.2, 100);
+    hmi_audio_unduck(&a, 500, NULL, 200);
+    CHECK(hau_none(fd) && !a.ducked && a.seq == 0, "duck_relay off: nothing sent");
+    hmi_audio_close(&a);
+    CHECK(hau_none(fd), "duck_relay off: nothing at exit");
+}
+
 static void hmi_audio_tests(void)
 {
     static ap_conf c;
@@ -1811,6 +1888,7 @@ static void hmi_audio_tests(void)
     hmi_audio_set_streams(&a, 1u << HA_MEDIA, 100);
     CHECK(a.fd < 0 && a.datagrams == 0 && hmi_audio_timeout_ms(&a, 100) == -1, "port 0: off");
     hmi_audio_close(&a);
+    duck_tests(fd, port);
 
     /* through media and the command port: streams, session file, grants */
     ap_conf_defaults(&c);
@@ -1851,6 +1929,39 @@ static void hmi_audio_tests(void)
     strcpy(st.audio_type, "alert");
     m.cb.stream_setup(m.cb.ctx, &ss, &st);
     CHECK(hau_none(fd), "stream 101: no want");
+    { /* ducking through media: the phone's duckAudio of the HMI's session, its unduck at the 101 teardown */
+        bp_doc dd;
+        uint8_t db[256];
+        ap_session other;
+        CHECK(!duck_doc(&dd, db, sizeof db, 500, 0.25, 0, 0), "duck plist");
+        media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
+        CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " duck 500 0.250\n") && m.hau.ducked, "media: duckAudio relayed (%s)", got);
+        memset(&other, 0, sizeof other);
+        media_phone_command(&m, &other, "unduckAudio", &dd, bp_root(&dd));
+        CHECK(hau_none(fd) && m.hau.ducked, "media: unduckAudio of another session: not relayed");
+        m.cb.stream_teardown(m.cb.ctx, &other, &st);
+        CHECK(hau_none(fd) && m.hau.ducked, "media: 101 teardown of another session: no unduck");
+        m.cb.stream_teardown(m.cb.ctx, &ss, &st);
+        CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " unduck 500\n") && !m.hau.ducked, "media: 101 teardown unducks (%s)", got);
+        m.cb.stream_teardown(m.cb.ctx, &ss, &st);
+        CHECK(hau_none(fd), "media: a second teardown: nothing");
+        media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
+        CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " duck 500 0.250\n"), "media: duck again (%s)", got);
+        media_phone_command(&m, &ss, "unduckAudio", &dd, bp_root(&dd));
+        CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " unduck 500\n") && !m.hau.ducked, "media: unduckAudio relayed (%s)", got);
+        media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
+        CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " duck 500 "), "media: duck before the session end (%s)", got);
+        CHECK(strstr((snprintf(cmd, sizeof cmd, "status"), ctl_exec(&t, cmd, reply, sizeof reply)), " duck=on") != NULL, "status: duck=on (%s)", reply);
+        m.cb.session_end(m.cb.ctx, &other);
+        CHECK(hau_none(fd) && m.hau.ducked, "media: end of another session: no unduck");
+        m.hau.duck_relay = 0;
+        media_phone_command(&m, &ss, "unduckAudio", &dd, bp_root(&dd));
+        CHECK(hau_none(fd) && m.hau.ducked, "media: duck_relay off: nothing relayed");
+        m.hau.duck_relay = 1;
+        st.type = 101;
+        m.cb.stream_setup(m.cb.ctx, &ss, &st);
+        CHECK(hau_none(fd), "stream 101 again: no want");
+    }
 #define HRUN(s) (snprintf(cmd, sizeof cmd, "%s", s), ctl_exec(&t, cmd, reply, sizeof reply))
     CHECK(!strcmp(HRUN("audio granted phone 1"), "ok") && m.hau.granted == HA_PHONE, "ctl: audio granted (no session needed)");
     CHECK(!strcmp(HRUN("WC hmi start 800 480\n"), "ok") && m.hau.hmi_started && m.hau.hmi_w == 800, "ctl: hmi start");
@@ -1868,6 +1979,7 @@ static void hmi_audio_tests(void)
         struct stat sb;
         CHECK(stat(sp, &sb) != 0 && m.hau.sent == (1u << HA_MEDIA), "session end: file removed, the manual want stays");
     }
+    CHECK(!hau_recv(fd, got, sizeof got) && strstr(got, " unduck 500\n") && !m.hau.ducked, "session end: the outstanding duck undone (%s)", got);
     media_free(&m);
     close(fd);
 #undef HRUN
@@ -1913,6 +2025,10 @@ static void misc_tests(void)
     CHECK(ap_conf_validate(&c, err, sizeof err) == -1, "ctl_port = hmi_nudge_port refused");
     ap_conf_defaults(&c);
     CHECK(c.hmi_audio_port == 57345, "default hmi_audio_port 57345");
+    CHECK(c.duck_relay == 1 && ap_conf_set(&c, "duck_relay", "no", err, sizeof err) == 0 && c.duck_relay == 0 &&
+              ap_conf_set(&c, "duck_relay", "maybe", err, sizeof err) == -1,
+          "duck_relay: default yes, no taken, a bad value refused");
+    c.duck_relay = 1;
     c.hmi_audio_port = c.ctl_port;
     CHECK(ap_conf_validate(&c, err, sizeof err) == -1, "hmi_audio_port = ctl_port refused");
     ap_conf_defaults(&c);

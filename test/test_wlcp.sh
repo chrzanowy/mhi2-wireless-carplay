@@ -221,7 +221,7 @@ for l in blk:
     assert hashlib.sha256(c).hexdigest() == h and len(c) == int(n) and (h + " " + hashlib.sha1(c).hexdigest()) in t
 sw = t.split("SWITCHES='\n", 1)[1].split("\n'\n", 1)[0].split("\n")
 assert [l.split()[0] for l in sw] == [n for n, _, _ in C.SWITCHES] and all(l.split()[2] == ("on" if l.split()[0] in C.INVERTED else "off") for l in sw)
-assert 'DEFAULT_ON_FRESH="BT_CLIENT_ON BT_RELEASE_ON"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON"' in t
+assert 'DEFAULT_ON_FRESH="BT_CLIENT_ON BT_RELEASE_ON DNSMASQ_AUTH_OFF"' in t and 'DEFAULT_ON_UPDATE="BT_CLIENT_ON BT_RELEASE_ON DNSMASQ_AUTH_OFF"' in t
 assert 'OBSOLETE_SWITCH_FILES="VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2"' in t and "DEFAULT_ON_ONCE" not in t
 assert "@@" not in t
 g = (R / "unit/wlcp-guard.sh").read_text()
@@ -421,12 +421,12 @@ PYEOF
     if WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$WORK/card" "${BC[@]}" > "$WORK/bc.out" 2>&1; then ok "build_card.py, no M.I.B. tree: $(cat "$WORK/bc.out")"
     else bad "build_card.py"; cat "$WORK/bc.out"; fi
     PYC "$R/card/verify_card.py" "$WORK/card" > "$WORK/vc.out" 2>&1 && ok "verify_card.py on the built card: $(cat "$WORK/vc.out")" || { bad "verify_card.py"; cat "$WORK/vc.out"; }
-    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 21 buttons, every button path in the tree, no AID names" || bad "card tree / menu file"
+    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 21 buttons, every button path in the tree, wl-screen.json + package.json, no AID names" || bad "card tree / menu file"
 import pathlib, re, sys
 card = pathlib.Path(sys.argv[1])
 files = sorted(p.relative_to(card).as_posix() for p in card.rglob("*") if p.is_file())
 assert [f for f in files if not f.startswith("wlcp/")] == ["WLCP_CARD_MANIFEST.txt", "WLCP_README.txt", "esd/Launcher-sda0.esd"], files
-assert not [f for f in files if f.startswith("wlcp/") and not re.match(r"^wlcp/(wlcp\.sh|bin/selftest\.bin|payload/bt/[^/]+|menu/[a-z0-9-]+\.sh)$", f)], files
+assert not [f for f in files if f.startswith("wlcp/") and not re.match(r"^wlcp/(wlcp\.sh|bin/selftest\.bin|payload/bt/[^/]+|menu/([a-z0-9-]+\.sh|wl-screen\.json)|package\.json)$", f)], files
 raw = (card / "esd/Launcher-sda0.esd").read_bytes()
 assert raw.isascii() and raw.endswith(b"\r\n") and raw.count(b"\n") == raw.count(b"\r\n") == raw.count(b"\r")
 lines = raw.decode("ascii").split("\r\n")
@@ -436,6 +436,43 @@ ver = (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[0]
 assert '    label   "%s"' % ver in lines and lines.index("screen   =>M.I.B.<= main") < lines.index('    label   "%s"' % ver)
 paths = [re.match(r'^    value   sys 1 0x0100 "/net/mmx/fs/sda0/(.*)"$', l).group(1) for l in lines if l.startswith("    value   sys 1 ")]
 btn = sorted(p.stem for p in (card / "wlcp/menu").glob("*.sh"))
+# menu/wl-screen.json (interface v1 of the joint experimental card): in the manifest, one source with the menu file
+import json
+js = card / "wlcp/menu/wl-screen.json"
+jr = js.read_bytes()
+assert jr.isascii() and jr.endswith(b"}\n") and b"\r" not in jr and jr.count(b"\n") == 1
+assert "wlcp/menu/wl-screen.json" in [l.split()[-1] for l in (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[1:]]
+j = json.loads(jr)
+assert list(j) == ["v", "screen", "version", "notes", "buttons"] and j["v"] == 1 and j["screen"] == "WL"
+assert len(j["buttons"]) == lines.count("script") == 21 and all(list(b) == ["id", "script", "rel", "label"] for b in j["buttons"])
+i0 = lines.index("screen   =>M.I.B.<= main") + 2   # the block after the screen header line (+ the blank line)
+want = []
+def _kv(t): want.extend(["keyValue", "    value   String sys 0x00000000 0", '    label   "%s"' % t, "    poll    0", ""])
+for t in [j["version"]] + j["notes"]: _kv(t)
+for b in j["buttons"]:
+    want.extend(["script", '    value   sys 1 0x0100 "%s"' % b["script"], '    label   "%s"' % b["label"], ""])
+assert lines[i0:] == want + [""] or lines[i0:] == want, "json does not reproduce the esd block"
+assert j["version"] == ver and len(j["notes"]) == 3
+assert [b["script"] for b in j["buttons"]] == ["/net/mmx/fs/sda0/" + r for r in [l for l in paths]]
+assert all(b["script"] == "/net/mmx/fs/sda0/wlcp/menu/%s.sh" % b["id"] and b["rel"] == "wlcp/menu/%s.sh" % b["id"] and (card / b["rel"]).is_file() for b in j["buttons"])
+# wlcp/package.json (WL package descriptor, interface v1 with the CP installer): in the manifest, values = what wlcp.sh prints
+pr = (card / "wlcp/package.json").read_bytes()
+assert pr.isascii() and pr.endswith(b"}\n") and b"\r" not in pr and pr.count(b"\n") == 1 and b": " not in pr and b", " not in pr
+assert "wlcp/package.json" in [l.split()[-1] for l in (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[1:]]
+pk = json.loads(pr)
+assert list(pk) == ["v", "id", "provider", "version", "build", "kind", "label", "shell", "command", "result_ok_prefix", "result_fail_prefix",
+                    "uninstall_command", "uninstall_ok_prefix", "manifest", "restart", "exit_status_authoritative", "pairs_with"], list(pk)
+assert (pk["v"], pk["id"], pk["provider"], pk["kind"], pk["restart"], pk["exit_status_authoritative"]) == (1, "wl", "WL", "delegated", "unit", True)
+assert pk["manifest"] == "WLCP_CARD_MANIFEST.txt" and (card / pk["manifest"]).is_file()
+assert list(pk["pairs_with"]) == ["id", "note"] and pk["pairs_with"]["id"] == "wl-jar"
+sh = (card / "wlcp/wlcp.sh").read_text()
+assert re.findall(r"^WLCP_VERSION=['\"]?([^'\"\s]+)", sh, re.M) == [pk["version"]] and pk["version"] == ver, (pk["version"], ver)
+assert re.findall(r"^WLCP_BUILD=['\"]?([^'\"\s]+)", sh, re.M) == [pk["build"]], pk["build"]
+assert pk["shell"] == "/bin/ksh" and pk["command"] == "wlcp/wlcp.sh wl-install" and pk["uninstall_command"] == "wlcp/wlcp.sh wl-uninstall"
+assert (card / pk["command"].split()[0]).is_file() and (card / pk["uninstall_command"].split()[0]).is_file()
+assert "sda0" not in pr.decode() and "wl-install)" in sh and "wl-uninstall)" in sh
+assert ('say "%sversion=$WLCP_VERSION build=$WLCP_BUILD ' % pk["result_ok_prefix"]) in sh
+assert ('say "%s$1"' % pk["result_fail_prefix"]) in sh and ('say "%s (' % pk["uninstall_ok_prefix"]) in sh
 assert len(paths) == lines.count("script") == len(btn) == 21, (len(paths), btn)
 for rel in paths: assert (card / rel).is_file(), rel
 assert sorted(pathlib.PurePosixPath(r).stem for r in paths) == btn
@@ -730,6 +767,8 @@ run wl-install; rc_is 0; expect_out "WL_INSTALL_OK version=$VER" "WL install fro
 expect_out "New install (no earlier WL install on this unit)" "  ... a new install"
 is_installed && ok "  ... btstack = the wrapper, the factory copy, every file of the card, wlcpd.conf + uaputl line, programs executable, no staging, ENABLED" || bad "install from zero: $(ls -a "$U/wlcp" "$BTD")"
 for f in BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (default of a new install)" "$W/out" && [ -e "$P/$f" ] || bad "default $f"; done
+grep -q "switch file DNSMASQ_AUTH_OFF created: dnsmasq-auth OFF (default of a new install)" "$W/out" && ! grep -q "DNSMASQ_AUTH_OFF created: ON" "$W/out" && [ -e "$P/DNSMASQ_AUTH_OFF" ] \
+    && grep -q '^DA_OFF=\$P/DNSMASQ_AUTH_OFF$' "$R/unit/wlcp-guard.sh" && ok "  ... a new install creates DNSMASQ_AUTH_OFF (the guard's kill-switch file): dnsmasq-auth OFF, said so, not as ON" || bad "default DNSMASQ_AUTH_OFF"
 [ -z "$(ls "$P" | grep -x 'VIDEO_ON\|AUDIO_ON\|MIC_ON\|DISPLAY_ON\|METADATA_TRIAL\|MEDIA_DEFAULTS_2')" ] && ! grep -q "removed switch" "$W/out" \
     && ok "  ... defaults of a new install: BT_CLIENT_ON, BT_RELEASE_ON on (one line each); no media switch files, nothing to delete" || bad "defaults: $(ls "$P")"
 # ---- integration after a new install: every switch is shown, and picture, sound and mic reach airplayd through its installed config
@@ -737,10 +776,11 @@ for f in BT_CLIENT_ON BT_RELEASE_ON; do grep -q "switch file $f created: ON (def
 run wl-status; rc_is 0; e=0
 for n in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi bt-client dnsmasq-auth; do grep -q "^  switch $n: " "$W/out" || { e=1; echo "     $n not shown"; }; done
 for sn in bt-client; do grep -q "^  switch $sn: ON (" "$W/out" || { e=1; echo "     $sn not ON"; }; done
-for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi dnsmasq-auth; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
+for sn in receiver auto-fw fw-watch mdnsd hmi bt-delete bt-prio client-wifi; do grep -q "^  switch $sn: on - " "$W/out" || { e=1; echo "     $sn not on"; }; done
+grep -q "^  switch dnsmasq-auth: OFF (DNSMASQ_AUTH_OFF exists)" "$W/out" || { e=1; echo "     dnsmasq-auth not OFF"; }
 [ "$(grep -c "^  switch " "$W/out")" = 10 ] && [ -e "$P/BT_RELEASE_ON" ] || { e=1; echo "     not 10 switches or no BT_RELEASE_ON"; }
 grep -q "^  dnsmasq authoritative in this unit start: not set by wlcp-guard (no marker" "$W/out" || { e=1; echo "     no dnsmasq-auth line"; }
-[ $e = 0 ] && ok "  ... WL status after a new install: the 10 switches shown (dnsmasq-auth default on); bt-client ON; the kill switches on; BT_RELEASE_ON there (no button); the dnsmasq-auth marker line" || bad "switches after install"
+[ $e = 0 ] && ok "  ... WL status after a new install: the 10 switches shown (dnsmasq-auth OFF by default); bt-client ON; the other kill switches on; BT_RELEASE_ON there (no button); the dnsmasq-auth marker line" || bad "switches after install"
 grep -qx "video_backend = nvss" "$BTD/airplayd.conf" && grep -qx "audio_sink = nvaudio" "$BTD/airplayd.conf" && grep -qx "mic_source = nvaudio" "$BTD/airplayd.conf" \
     && ! grep -q "video_dmdt" "$BTD/airplayd.conf" && [ -z "$(ls "$BTD" | grep '^airplayd-.*\.conf$')" ] \
     && ok "  ... the installed airplayd config has picture, sound and mic on (no display context); no overlay files" || bad "installed airplayd config: $(grep 'video_backend\|audio_sink\|mic_source\|dmdt' "$BTD/airplayd.conf"; ls "$BTD")"
@@ -762,18 +802,22 @@ expect_out "When OFF it is an emergency stop: .*wlcpd takes no new deletion and 
 rm -f "$P/BT_DELETE_WATCH_OFF"
 # ---- over the current install: switches as they are, except BT_CLIENT_ON and BT_RELEASE_ON (on when absent); the files of removed
 # switches deleted (one line each); pairing and logs stay
-rm -f "$P/BT_RELEASE_ON"; for f in VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2; do echo set > "$P/$f"; done; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
+rm -f "$P/BT_RELEASE_ON" "$P/DNSMASQ_AUTH_OFF"; for f in VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2; do echo set > "$P/$f"; done; echo set > "$P/MDNSD_DISABLED"; mkdir -p "$P/pairing" "$U/wlcp/logs"; echo keep > "$P/pairing/pi"; echo log > "$U/wlcp/logs/bt-1.txt"
 echo "changed" >> "$BTD/airplayd"
 run verify; expect_out "WLCP_VERIFY_OK wl=other" "a changed installed file: verify says other"; expect_out "differs from the install record: /mnt/app/wlcp/bt/airplayd" "  ... and names the file"
 run wl-install; rc_is 0; expect_out "Earlier WL install found ($VER)" "WL install over the current install: updated in place"
 is_installed && ok "  ... every file right again" || bad "over the current install"
 [ -e "$P/MDNSD_DISABLED" ] && [ -e "$P/BT_RELEASE_ON" ] && [ -e "$P/BT_CLIENT_ON" ] && grep -q "switch file BT_RELEASE_ON created: ON (default of every install over an earlier one)" "$W/out" \
+    && [ -e "$P/DNSMASQ_AUTH_OFF" ] && grep -q "switch file DNSMASQ_AUTH_OFF created: dnsmasq-auth OFF (default of every install over an earlier one)" "$W/out" \
     && ! grep -q "switch file BT_CLIENT_ON created" "$W/out" && ok "  ... switches kept (mdnsd off); BT_RELEASE_ON on again (one line), BT_CLIENT_ON was there" || bad "update defaults: $(ls "$P")"
 e=0; for f in VIDEO_ON AUDIO_ON MIC_ON DISPLAY_ON METADATA_TRIAL MEDIA_DEFAULTS_2; do
     [ ! -e "$P/$f" ] && [ "$(grep -c "file $f of a removed switch deleted" "$W/out")" = 1 ] || { e=1; echo "     $f"; }
 done
 [ $e = 0 ] && ok "  ... the files of the removed switches (video, audio, mic, display, metadata, the media marker) deleted, one line each" || bad "removed switches: $(ls "$P")"
 run wl-install; rc_is 0; ! grep -q "removed switch" "$W/out" && ok "  ... the next install: nothing left to delete, no line" || bad "removed switches again"
+[ -e "$P/DNSMASQ_AUTH_OFF" ] && ! grep -q "DNSMASQ_AUTH_OFF created" "$W/out" && ok "  ... DNSMASQ_AUTH_OFF present: stays, no line" || bad "DNSMASQ_AUTH_OFF present"
+rm -f "$P/DNSMASQ_AUTH_OFF"; run switch dnsmasq-auth on; run wl-install; rc_is 0; [ -e "$P/DNSMASQ_AUTH_OFF" ] && grep -q "DNSMASQ_AUTH_OFF created: dnsmasq-auth OFF" "$W/out" \
+    && ok "  ... switched on by hand: the next install sets it OFF again" || bad "DNSMASQ_AUTH_OFF after on"
 [ "$(cat "$P/pairing/pi")" = keep ] && [ "$(cat "$U/wlcp/logs/bt-1.txt")" = log ] && ok "  ... pairing and saved logs kept" || bad "pairing or logs lost"
 # ---- over a staged install from before visit 4
 wl_unit; old_install

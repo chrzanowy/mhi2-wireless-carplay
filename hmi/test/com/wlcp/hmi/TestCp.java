@@ -100,6 +100,18 @@ public final class TestCp {
             ev.add("cp audioType " + type);
         }
 
+        RuntimeException failDuck;
+
+        public void duckAudio(DSIListener given, int durationMs, double volume) {
+            if (failDuck != null) throw failDuck;
+            ev.add("cp duck " + durationMs + " " + volume + (given == GIVEN ? " (given)" : ""));
+        }
+
+        public void unduckAudio(DSIListener given, int durationMs) {
+            if (failDuck != null) throw failDuck;
+            ev.add("cp unduck " + durationMs + (given == GIVEN ? " (given)" : ""));
+        }
+
         public void responseModeChange(Resource[] r, AppState[] a) {
             ev.add("cp responseModeChange " + desc(r, a));
         }
@@ -274,6 +286,8 @@ public final class TestCp {
         audioReaskCarOwns();
         audioReaskPending();
         audioOverUdp();
+        ducking();
+        duckingSafety();
         hotspot();
         killSwitch();
         guards();
@@ -873,6 +887,121 @@ public final class TestCp {
         check(e.cpr.requestPage() == 0, "requestPage: refused");
         e.cpr.pagesClass = "com.pmcp.ui.ext.NoSuchPages";
         check(e.cpr.requestPage() == -1, "requestPage: no class");
+    }
+
+    /** Navigation prompt ducking (DESIGN.md "Ducking"): airplayd's duck / unduck -> DSICarplayListener.duckAudio /
+     *  unduckAudio through the listener the HMI gave; a duck while ducked only restarts the timer, an unduck while not
+     *  ducked does nothing; malformed datagrams are refused. */
+    static void ducking() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.ev();
+        check(e.cpr.onAudio("WLAUDIO 1 1 duck 500 0.200\n"), "duck parsed");
+        e.step();
+        check(!e.ev().contains("cp duck") && !e.cpr.ducked() && e.logText().contains("before the HMI started the CarPlay service: ignored"),
+                "before startService: no duck");
+        e.start();
+        e.ev();
+        e.cmds();
+        check(e.cpr.onAudio("WLAUDIO 1 2 duck 500 0.200"), "duck");
+        e.step();
+        checkEq(e.ev(), "cp duck 500 0.2 (given)", "duckAudio on the given listener");
+        check(e.cpr.ducked() && e.logText().contains("cp duckAudio(500 0.2)"), "ducked, logged");
+        check(e.cmds().isEmpty(), "nothing answered to airplayd");
+        check(e.cpr.onAudio("WLAUDIO 1 3 duck 700 0.300"), "second duck");
+        e.step();
+        check(e.ev().isEmpty() && e.logText().contains("while ducked: safety timer restarted"), "duck while ducked: no second call");
+        check(e.cpr.onAudio("WLAUDIO 1 4 unduck 300"), "unduck");
+        e.step();
+        checkEq(e.ev(), "cp unduck 300 (given)", "unduckAudio");
+        check(!e.cpr.ducked() && e.logText().contains("cp unduckAudio(300)"), "not ducked, logged");
+        check(e.cpr.onAudio("WLAUDIO 1 5 unduck 300"), "unduck again");
+        e.step();
+        check(e.ev().isEmpty() && e.logText().contains("unduckAudio(300) while not ducked: nothing to do"), "unduck while not ducked: no-op");
+        check(e.cpr.onAudio("WLAUDIO 1 6 duck 800 -"), "duck without a volume");
+        e.step();
+        checkEq(e.ev(), "cp duck 800 0.0 (given)", "no volume: 0.0");
+        check(e.cpr.onAudio("WLAUDIO 1 7 unduck 99999999"), "unduck with a long duration");
+        e.step();
+        checkEq(e.ev(), "cp unduck 60000 (given)", "duration clamped");
+        // duck and unduck before one poll: the newest wins (not ducked: nothing)
+        e.cpr.onAudio("WLAUDIO 1 8 duck 500 0.5");
+        e.cpr.onAudio("WLAUDIO 1 9 unduck 500");
+        e.step();
+        check(e.ev().isEmpty() && !e.cpr.ducked(), "duck + unduck in one poll: nothing");
+        check(!e.cpr.onAudio("WLAUDIO 1 10 duck 500") && !e.cpr.onAudio("WLAUDIO 1 10 duck x 0.2")
+                && !e.cpr.onAudio("WLAUDIO 1 10 duck 500 -0.2") && !e.cpr.onAudio("WLAUDIO 1 10 duck 500 0.2.1")
+                && !e.cpr.onAudio("WLAUDIO 1 10 duck 500 1e3") && !e.cpr.onAudio("WLAUDIO 1 10 unduck")
+                && !e.cpr.onAudio("WLAUDIO 1 10 unduck 5 6") && !e.cpr.onAudio("WLAUDIO 2 10 duck 500 0.2")
+                && !e.cpr.onAudio("WLAUDIO 1 10 duck 500 ."), "malformed duck datagrams refused");
+        e.step();
+        check(e.ev().isEmpty(), "nothing from the refused ones");
+        check(e.cpr.onAudio("WLAUDIO 1 11 duck 500 7"), "volume above 1");
+        e.step();
+        checkEq(e.ev(), "cp duck 500 1.0 (given)", "volume clamped to 1");
+        // the session ends while ducked: unduck before the stand-in is withdrawn
+        e.session.delete();
+        e.step();
+        String ev = e.ev();
+        check(ev.contains("cp unduck 500 (given)") && ev.contains("cp unregister") && ev.indexOf("cp unduck") < ev.indexOf("cp unregister"),
+                "session end: unduck first, then the withdrawal (" + ev + ")");
+        check(!e.cpr.ducked() && e.logText().contains("cp unduck (safety: stand-in withdrawn: no session)"), "safety logged");
+        // without a stand-in: a duck datagram is dropped
+        check(e.cpr.onAudio("WLAUDIO 1 12 duck 500 0.2"), "duck without a stand-in");
+        e.step();
+        check(!e.ev().contains("cp duck") && !e.cpr.ducked(), "no stand-in: no duck");
+        e.write(UP_B);
+        e.step();
+        e.start();
+        check(!e.ev().contains("cp duck"), "the dropped duck does not come back with the next stand-in");
+    }
+
+    /** The 20 s safety timer, a failing factory call, and the kill switch while ducked. */
+    static void duckingSafety() throws Exception {
+        Env e = new Env();
+        e.rt.attach(false);
+        e.write(UP_B);
+        e.step();
+        e.start();
+        e.ev();
+        e.cpr.onAudio("WLAUDIO 1 1 duck 500 0.2");
+        e.step();
+        checkEq(e.ev(), "cp duck 500 0.2 (given)", "duck");
+        e.run(15000);
+        e.cpr.onAudio("WLAUDIO 1 2 duck 500 0.2");   // a repeated duck restarts the timer
+        e.step();
+        e.run(15000);
+        check(!e.ev().contains("cp unduck") && e.cpr.ducked(), "timer restarted by the repeated duck: still ducked after 30 s");
+        e.run(6000);
+        check(e.ev().contains("cp unduck 500 (given)") && !e.cpr.ducked()
+                && e.logText().contains("cp unduck (safety: no unduck within 20 s)"), "20 s without an unduck: unduck by wl");
+        e.cpr.onAudio("WLAUDIO 1 3 unduck 500");
+        e.step();
+        check(e.ev().isEmpty(), "the late unduck: nothing");
+        e.cp.failDuck = new IllegalStateException("no CarPlay notification listener yet");
+        e.cpr.onAudio("WLAUDIO 1 4 duck 500 0.2");
+        e.step();
+        check(e.cpr.ducked() && e.logText().contains("duckAudio failed: java.lang.IllegalStateException"),
+                "failed duck: still held (the factory may have set 155), logged");
+        e.cpr.onAudio("WLAUDIO 1 5 unduck 500");
+        e.step();
+        check(!e.cpr.ducked() && e.logText().contains("unduckAudio(500) failed"), "failed duck: the phone's unduck is still attempted");
+        e.cpr.onAudio("WLAUDIO 1 6 duck 500 0.2");
+        e.step();
+        check(e.cpr.ducked(), "failed duck again: held");
+        e.run(21000);
+        check(!e.cpr.ducked() && e.logText().contains("cp unduck (safety") || e.logText().contains("(safety: no unduck within 20 s)"),
+                "failed duck: the safety timer releases it");
+        e.cp.failDuck = null;
+        e.cpr.onAudio("WLAUDIO 1 7 duck 500 0.2");
+        e.step();
+        check(e.cpr.ducked() && e.ev().endsWith("cp duck 500 0.2 (given)"), "duck works again");
+        e.cpr.shutdown("kill switch");
+        String ev = e.ev();
+        check(ev.contains("cp unduck 500 (given)") && ev.indexOf("cp unduck") < ev.indexOf("cp unregister") && !e.cpr.ducked(),
+                "shutdown while ducked: unduck before the withdrawal (" + ev + ")");
     }
 
     static void audioExchange() throws Exception {

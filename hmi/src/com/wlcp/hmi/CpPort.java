@@ -35,6 +35,13 @@ public interface CpPort {
     /** DSICarplayListener.updateMainAudioType(type, valid 1), same path. */
     void updateMainAudioType(DSIListener given, int type) throws Exception;
 
+    /** DSICarplayListener.duckAudio(durationMs, volume), same path: a navigation prompt starts (the factory HMI opens its
+     *  audio connection 155, the car's own audio is lowered; it uses neither value). */
+    void duckAudio(DSIListener given, int durationMs, double volume) throws Exception;
+
+    /** DSICarplayListener.unduckAudio(durationMs), same path: the prompt ended (the factory releases connection 155). */
+    void unduckAudio(DSIListener given, int durationMs) throws Exception;
+
     /** DSICarplayListener.responseModeChange(resources, appStates, valid 1) through the factory response listener (the
      *  answer the HMI's synchronous requestModeChange waits for). */
     void responseModeChange(Resource[] resources, AppState[] appStates) throws Exception;

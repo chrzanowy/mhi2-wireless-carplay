@@ -144,7 +144,7 @@ our entry as "Wireless CarPlay (all phones)".
 | `/ramdisk/wlcp/hmi/request` | `wl`, `.new` + rename | `v=1`, `hmi=<HMI start ms>`, `seq=<n>`, `req=connect\|disconnect`, `id=<session id>`. A new (hmi, seq) is a new request |
 | UDP `127.0.0.1:57343` | `wl` → daemons | `WLHMI 1 <seq> <req> <session id>\n`: a wake-up only, may be lost; the request file counts |
 | UDP `127.0.0.1:57344` | `wl` → receiver (route B) | phase 2 only: the stand-in's commands (`touch`, `knob`, `button`, `siri`, `night`, `showui`, `modes`, `hmi start\|stop`) and `audio granted <kind> <seq>`; airplayd answers `ok` / `err ...` (not read). Format: `airplayd/IPC.md` |
-| UDP `127.0.0.1:57345` | receiver → `wl` (route B) | phase 2: `WLAUDIO 1 <seq> want <kind> on\|off` and `WLAUDIO 1 <seq> wants <kind,…\|none>`; bound by `wl` (loopback) from the first stand-in registration; never answered on this port |
+| UDP `127.0.0.1:57345` | receiver → `wl` (route B) | phase 2: `WLAUDIO 1 <seq> want <kind> on\|off`, `WLAUDIO 1 <seq> wants <kind,…\|none>`, `WLAUDIO 1 <seq> duck <ms> <volume\|->` and `WLAUDIO 1 <seq> unduck <ms>` (section "Ducking"); bound by `wl` (loopback) from the first stand-in registration; never answered on this port |
 | `/ramdisk/wlcp/hmi/state` | `wl`, `.new` + rename | `v=1`, `hmi=`, `state=NONE\|OFFERED\|CONNECTING\|STARTED\|CONNECTED\|ENDED\|OFF`, `listed=0\|1`, `id=` (diagnostics, receiver gating) |
 | `/mnt/ota/wlcp/logs/hmi.log` | `wl` | one line per event; at 24 KB it becomes `hmi.log.1` (2 x 24 KB); only when the directory exists and the guard keeps `/ramdisk/wlcp/log-space-ok` (>= 1024 KB free on `/mnt/ota`) |
 | `/ramdisk/wlcp/reset.request` | `wl` (later) or the GEM button, `.new` + rename | the reset request, below |
@@ -313,6 +313,7 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
   3. HMI → `wl`: `responseUpdateMainAudioType(granted)`.
   4. `wl` → airplayd command port: `audio granted <kind|none> <seq>` on the HMI's answer, after 5 s without an answer
      (`none`), in reply to every `want` datagram, and `none` when the stand-in goes away.
+- Ducking (navigation prompts), below.
 - Hotspot (both routes): when the fresh session file has `hotspot=want` (also a file that is not a session, e.g. `v=1` +
   `hotspot=want` written by the BT side before any phone session; on route B airplayd writes it from the supervisor's hint
   file `/ramdisk/wlcp/hmi-hint`, `airplayd/IPC.md` "Hint file"): every 2 s read `EventDispatcherHSM.getTarget(7800)`
@@ -325,6 +326,32 @@ Possible without an OSGi bundle of our own, from the SI hook's poll thread:
   .sendSafe` (`StateWLANMain.handle` case 1073941842 flips `pendingHotspotState` and sets the AP/combined role or
   activates WLAN). At most two switches per HMI start, 20 s apart, never while on (the event is a toggle, so it is never
   used to switch off). Every read state change and every switch is logged.
+
+### Ducking
+
+A navigation prompt plays on stream 101 (alternate audio, the alert channel ANN3); the phone sends `duckAudio` (durationMs,
+volume) when it starts and `unduckAudio` (durationMs) when it ends. Factory facts (javap): `DSICarplayListener.duckAudio(int,
+double)` / `unduckAudio(int)` → `HsmTarget.dsiCarplayDuckAudio` / `dsiCarplayUnduckAudio` → `DSIHandler.handledsiCarPlayDuckAudio`
+→ `CarPlayAudiohandling.setAudioConnection(155, true)` (unduck: `releaseAudioConnection(155, true)`); neither value is used.
+`wl` makes the same listener call the factory DSICarplay of the cable makes; no factory class is patched for it
+(`DSICarplayListener` is in the identity fingerprint already).
+
+1. airplayd → `wl`, UDP 127.0.0.1:57345 (`airplayd/IPC.md` "Ducking", switch `duck_relay`): `WLAUDIO 1 <seq> duck <ms>
+   <volume|->` and `WLAUDIO 1 <seq> unduck <ms>` for the session the HMI follows; airplayd's own unduck at the 101 teardown,
+   session end and exit while a duck is outstanding. `<ms>` digits (clamped to 60000), `<volume>` digits with one dot
+   (clamped to 1; `-` = none, passed as 0.0); anything else is refused. Nothing is answered.
+2. The receive thread keeps only the newest of the two (duck, unduck) under the lock; the poll thread calls, on the listener
+   `updateMainAudioType` uses (the one the HMI gave in `setNotification`, else the interceptor's):
+   - duck while not ducked and the HMI started the service: `duckAudio(ms, volume)`, log `cp duckAudio(<ms> <vol>)`; before
+     `startService` ignored (logged); while ducked only the safety timer restarts (no second call);
+   - unduck while ducked: `unduckAudio(ms)`, log `cp unduckAudio(<ms>)`; while not ducked nothing (logged).
+3. Safety (the car's audio must never stay lowered): `wl` calls `unduckAudio(<the duck's ms>)` itself, log `cp unduck
+   (safety: <reason>)`, when the stand-in is withdrawn (session end, route change, native DSICarplay, SI service gone, kill
+   switch, fault; before the unregistration, while the listener path exists) and `DUCK_SAFETY_MS` (20 s) after the last duck
+   without an unduck (one timer). A failed `duckAudio` still counts as ducked (the factory may already have set connection 155; logged once per distinct failure), so the phone's unduck, the safety timer and the withdrawal release it; after a
+   failed `unduckAudio` it counts as not ducked as well (logged; no retry loop). Duck datagrams without a stand-in are dropped.
+4. [unverified: whether connection 155 ducks or mutes the car's audio, and whether the HMI needs anything else first; car
+   test: a prompt during radio/media of the car, log lines above and airplayd's `hmi audio: duck|unduck`]
 
 ### Touch without TouchInputDeviceImpl
 
@@ -686,6 +713,10 @@ deletion wlcpd already took (`wlcpd.log`: `BT_DELETE_WATCH_OFF is set: deletions
     gone`, then the forget at the next idle second.
 28. A `bt-deleted` with `why=all|factory` that names no phone in `phones` is ignored (`names no phone known here: ignored`,
     N3); a real delete all always names at least one phone that had a Bluetooth link here.
+29. Ducking ("Ducking"): car radio or car media on, CarPlay session with Maps route guidance; at a prompt airplayd.log has
+    `/command duckAudio durationMs=.. volume=..` and `hmi audio: duck ..`, hmi.log `cp duckAudio(<ms> <vol>)`, then
+    `cp unduckAudio(<ms>)` at its end; by ear: the car's audio lowered (not muted) under the prompt and back afterwards. No
+    `cp unduck (safety: no unduck within 20 s)` in normal use.
 
 ### Run-time identity check
 

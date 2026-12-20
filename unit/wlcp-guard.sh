@@ -99,7 +99,7 @@
 #             mlan0 - 1 instead (ifconfig mlan0, read only), with its own log line.
 #             Recovery from a wrong identity: delete /mnt/persist/wlcp/identity/ (the whole folder) and restart the unit: the guard
 #             makes it again from bt-local-addr (the phones then pair again).
-#   dnsmasq   default on, once per unit start (RAM marker dnsmasq-auth), only in the first DA_LATE rounds of the first guard of
+#   dnsmasq   (the guard: absent switch file = on; every WL install creates DNSMASQ_AUTH_OFF since 2026-12-20, so off by default) once per unit start (RAM marker dnsmasq-auth), only in the first DA_LATE rounds of the first guard of
 #             the unit start and while the receiver may run: the factory hotspot dnsmasq (exactly one, started without arguments) is
 #             made authoritative: one line dhcp-authoritative appended in place to its include /tmp/dnsmasq.sdis.conf, then that
 #             dnsmasq restarted (SIGTERM, start without arguments; no deauthentication, the leases kept), checked, never left down;

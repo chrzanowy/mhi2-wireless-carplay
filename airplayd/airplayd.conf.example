@@ -373,6 +373,11 @@ device_id = 00:11:22:33:44:55
 # ("WLAUDIO 1 <seq> want media|alert|phone|speech on|off"), the HMI answers "audio granted ..." on ctl_port; 0 = off.
 # It must differ from ctl_port, hmi_nudge_port and listen_port.
 #hmi_audio_port = 57345
+# navigation prompt ducking (IPC.md "Ducking"): the phone's /command duckAudio / unduckAudio go to the HMI package on
+# hmi_audio_port ("WLAUDIO 1 <seq> duck <ms> <volume>" / "unduck <ms>"), which calls the factory duckAudio / unduckAudio
+# (the car lowers its own audio under the prompt); an outstanding duck is undone at the prompt stream's teardown and at the
+# session end. no = only logged, as before
+#duck_relay = yes
 
 # ---- tests only ----
 # also allows cluster_create_ring = yes (create the ring like the bridge would) and the stall below

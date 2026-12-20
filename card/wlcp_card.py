@@ -6,6 +6,7 @@ libraries in prebuilt/. The GEM card holds no file of the M.I.B. tool tree (thir
 file is our own (esd_file). Only the service card still starts from the user's M.I.B. tree (card/build_service_card.py).
 """
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -68,7 +69,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "17a1602858aaa0a13fda1c577a193d11fc18567032ff9120c724a5b0b22c9c0b", 894822)
+PINNED_AIRPLAYD = ("airplayd", "79e925440a483ac831f25e0e47ae526ab4c916969994c8dd67290ad577d2440d", 896996)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
@@ -472,12 +473,13 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
             ("client-wifi", "CLIENT_PAUSE_DISABLED", "the radio's Wi-Fi client is switched off (wpa_cli disconnect) while WL runs, again when it comes back, and on again when WL stops if WL saw it active (else at the next restart); OFF: left alone (such a client gets wpa_cli reconnect); read every round by wlcp-guard"),
             ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
-            ("dnsmasq-auth", "DNSMASQ_AUTH_OFF", "the factory hotspot dnsmasq made authoritative (dhcp-authoritative) early in each unit start by wlcp-guard (default ON); OFF: dnsmasq left as the factory starts it, from the next restart of the unit"))
+            ("dnsmasq-auth", "DNSMASQ_AUTH_OFF", "the factory hotspot dnsmasq made authoritative (dhcp-authoritative) early in each unit start by wlcp-guard (OFF by default since 2026-12-20: every install creates the kill-switch file); OFF: dnsmasq left as the factory starts it, from the next restart of the unit"))
 INVERTED = ("bt-client",)
 # the switch files a NEW install creates, and the ones every install over an earlier one creates when absent (owner, visit 3).
+# DNSMASQ_AUTH_OFF (kill switch: the file = dnsmasq-auth OFF) is created by every install since 2026-12-20 (stable: off by default)
 # BT_RELEASE_ON has no button since 2026-12-17 (always on: every install creates it; the bridge library still reads the file)
-DEFAULT_ON_FRESH = ("BT_CLIENT_ON", "BT_RELEASE_ON")
-DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON")
+DEFAULT_ON_FRESH = ("BT_CLIENT_ON", "BT_RELEASE_ON", "DNSMASQ_AUTH_OFF")
+DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON", "DNSMASQ_AUTH_OFF")
 # files of switches removed on 2026-12-16 (picture, sound, mic, display and the metadata trial are no switches any more: picture,
 # sound and mic always on, display context and metadata trial never); every WL install deletes them from /mnt/persist/wlcp
 OBSOLETE_SWITCH_FILES = ("VIDEO_ON", "AUDIO_ON", "MIC_ON", "DISPLAY_ON", "METADATA_TRIAL", "MEDIA_DEFAULTS_2")
@@ -506,13 +508,52 @@ def menu_entries(auto_fw=True, mac=False):
     return m
 
 
+MENU_NOTES = ("Wireless CarPlay: one install button (from zero or over any earlier WL install), status, reset, logs, switches, telnet over Wi-Fi, uninstall.",
+              "Nothing is written to this card. Logs stay on the unit: WL save logs; the service card (mode logs) copies them.",
+              "Photograph each result. Black screen or no Bluetooth: the rescue card (service card, mode rescue).")
+MENU_SCRIPT_DIR = "/net/mmx/fs/sda0/wlcp/menu/"
+WLCP_REL = "wlcp/"   # relative to the card root: the CP installer prefixes the medium (sda0, sdb0, usb0_0)
+WL_SCREEN_JSON_REL = "menu/wl-screen.json"   # inside wlcp/; read by the joint experimental card (interface v1 agreed with the CP project)
+
+
+def wl_screen_json(version, entries):
+    """menu/wl-screen.json (interface v1): version line, notes and the buttons exactly as esd_file renders them. ASCII, LF,
+    fixed key order, stable output."""
+    d = {"v": 1, "screen": "WL", "version": version, "notes": list(MENU_NOTES),
+         "buttons": [{"id": n, "script": MENU_SCRIPT_DIR + n + ".sh", "rel": WLCP_REL + "menu/" + n + ".sh", "label": l}
+                     for n, _, l in entries]}
+    text = json.dumps(d, ensure_ascii=True, separators=(",", ":")) + "\n"
+    text.encode("ascii")
+    return text
+
+
+WL_PACKAGE_JSON_REL = "package.json"   # inside wlcp/; the WL package descriptor read by the CP installer (interface v1)
+CARD_MANIFEST_NAME = "WLCP_CARD_MANIFEST.txt"
+
+
+def wl_package_json(version, build_id):
+    """package.json (interface v1 with the CP installer): how to install/uninstall the whole WL package through wlcp.sh and how
+    to read its result line. The commands are relative to the card root (run with SHELL); the CP installer adds the medium. VERSION and BUILD_ID are the values wlcp.sh prints in WL_INSTALL_OK. ASCII, LF, fixed key order."""
+    d = {"v": 1, "id": "wl", "provider": "WL", "version": version, "build": build_id, "kind": "delegated",
+         "label": "Wireless CarPlay (whole WL package)",
+         "shell": "/bin/ksh", "command": WLCP_REL + "wlcp.sh wl-install",
+         "result_ok_prefix": "WL_INSTALL_OK ", "result_fail_prefix": "WLCP_FAIL=",
+         "uninstall_command": WLCP_REL + "wlcp.sh wl-uninstall",
+         "uninstall_ok_prefix": "WLCP_UNINSTALL_OK",
+         "manifest": CARD_MANIFEST_NAME, "restart": "unit", "exit_status_authoritative": True,
+         "pairs_with": {"id": "wl-jar", "note": "install the wl JAR from the same bundle for features spanning both (e.g. ducking)"}}
+    text = json.dumps(d, ensure_ascii=True, separators=(",", ":")) + "\n"
+    text.encode("ascii")
+    return text
+
+
 def esd_file(version, entries):
     """The whole menu file esd/Launcher-sda0.esd (ASCII, CRLF): one screen =>M.I.B.<= under GEM main with the version line, the
     notes and every button, flat."""
     def kv(text):
         return ['keyValue', '    value   String sys 0x00000000 0', '    label   "%s"' % text, '    poll    0', '']
     def sc(name, label):
-        return ['script', '    value   sys 1 0x0100 "/net/mmx/fs/sda0/wlcp/menu/%s.sh"' % name, '    label   "%s"' % label, '']
+        return ['script', '    value   sys 1 0x0100 "%s%s.sh"' % (MENU_SCRIPT_DIR, name), '    label   "%s"' % label, '']
     out = ['#' * 91, '#',
            '# GEM main -> %s: wireless CarPlay tests (VW MHI2 MU1161), on the SD card only.' % MENU_SCREEN,
            '# The screen name and its place under GEM main are those of M.I.B. - More Incredible Bash (MIBonk & MIB-Wiki, GPL):',
@@ -520,9 +561,8 @@ def esd_file(version, entries):
            '# This file is our own; none of M.I.B.\'s screens or files are on this card.',
            '#', '#' * 91, MENU_SCREEN_LINE, '']
     out += kv(version)
-    out += kv("Wireless CarPlay: one install button (from zero or over any earlier WL install), status, reset, logs, switches, telnet over Wi-Fi, uninstall.")
-    out += kv("Nothing is written to this card. Logs stay on the unit: WL save logs; the service card (mode logs) copies them.")
-    out += kv("Photograph each result. Black screen or no Bluetooth: the rescue card (service card, mode rescue).")
+    for note in MENU_NOTES:
+        out += kv(note)
     for n, _, l in entries:
         out += sc(n, l)
     text = "\r\n".join(out) + "\r\n"
@@ -633,6 +673,8 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
         (out / "payload" / rel).write_bytes(data)
     for n, a, l in entries:
         (out / "menu" / (n + ".sh")).write_text(MENU_SCRIPT % dict(label=l, args=a))
+    (out / WL_SCREEN_JSON_REL).write_bytes(wl_screen_json(version, entries).encode("ascii"))
+    (out / WL_PACKAGE_JSON_REL).write_bytes(wl_package_json(version, build_id).encode("ascii"))
     return version, entries
 
 

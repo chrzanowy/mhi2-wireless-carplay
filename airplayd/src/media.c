@@ -1497,6 +1497,7 @@ static void cb_session_end(void *ctx, ap_session *ss)
     modes_reset(&m->modes);
     memset(m->hau_kind, 0, sizeof m->hau_kind);
     hau_sync(m);
+    hmi_audio_unduck(&m->hau, 0, "session end", ms_of(ap_now_ns()));
 }
 
 static int is_audio(unsigned t) { return t == AP_ST_MAIN_AUDIO || t == AP_ST_ALT_AUDIO || t == AP_ST_MAIN_HIGH_AUDIO; }
@@ -1616,6 +1617,9 @@ static void cb_stream_teardown(void *ctx, ap_session *ss, const ap_stream *st)
             audio_close(m, i, "teardown");
         m->hau_kind[st->type - 100] = HA_NONE;
         hau_sync(m);
+        /* the prompt stream ended without its unduckAudio (or before it): the car's audio must not stay lowered */
+        if (st->type == AP_ST_ALT_AUDIO && ss == m->hmi_ss)
+            hmi_audio_unduck(&m->hau, 0, "stream 101 teardown", ms_of(ap_now_ns()));
     }
 }
 
@@ -1825,6 +1829,7 @@ int media_init(ap_media *m, const ap_conf *c, char *err, size_t errcap)
     hmi_init(&m->hmi, c->hmi_session_path, c->hmi_request_path, c->hmi_refresh_ms);
     hmi_set_hint_path(&m->hmi, c->hmi_hint_path);
     hmi_audio_init(&m->hau, c->hmi_audio_port, c->hmi_refresh_ms);
+    m->hau.duck_relay = c->duck_relay;
     m->cb.ctx = m;
     m->cb.session_start = cb_session_start;
     m->cb.stream_setup = cb_stream_setup;
@@ -1861,6 +1866,7 @@ void media_shutdown(ap_media *m, const char *why)
     }
     memset(m->hau_kind, 0, sizeof m->hau_kind);
     hau_sync(m);
+    hmi_audio_unduck(&m->hau, 0, why, ms_of(ap_now_ns()));
 }
 
 /* all threads at once under one deadline (MEDIA_STOP_MS): the supervisor sends SIGKILL 5 s after SIGTERM. The thread lines are
@@ -1968,6 +1974,27 @@ void media_phone_command(ap_media *m, ap_session *ss, const char *type, const bp
         m->oem_ui = m->oem_ui >= 999999999u ? 1 : m->oem_ui + 1; /* at most 9 digits: the package reads 1..9 */
         wlcp_log(WL_INFO, "hmi: requestUI from the phone (OEM icon) #%u to the HMI", m->oem_ui);
         hmi_update(m, m->hmi.state, ms_of(ap_now_ns()));
+    } else if (!strcmp(type, "duckAudio") || !strcmp(type, "unduckAudio")) {
+        /* a navigation prompt (stream 101) starts / ends: the factory receiver calls the HMI's duckAudio / unduckAudio, which
+           lowers the car's own audio under the prompt (IPC.md "Ducking"); ours goes through the HMI package */
+        unsigned ms;
+        double vol;
+        int duck = type[0] == 'd';
+        hmi_audio_duck_params(d, params, &ms, &vol);
+        if (duck && vol >= 0)
+            wlcp_log(WL_INFO, "/command duckAudio durationMs=%u volume=%.3f", ms, vol);
+        else
+            wlcp_log(WL_INFO, "/command %s durationMs=%u%s", type, ms, duck ? " volume=(none)" : "");
+        if (ss != m->hmi_ss) {
+            wlcp_log(WL_INFO, "/command %s: not the HMI's session, not relayed", type);
+            return;
+        }
+        if (!m->hau.duck_relay)
+            return;
+        if (duck)
+            hmi_audio_duck(&m->hau, ms, vol, ms_of(ap_now_ns()));
+        else
+            hmi_audio_unduck(&m->hau, ms, NULL, ms_of(ap_now_ns()));
     }
 }
 

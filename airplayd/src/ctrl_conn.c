@@ -424,6 +424,8 @@ static int on_command(ctrl_conn *c, const rtsp_msg *m)
             else
                 wlcp_log(WL_WARN, "/command disableBluetooth: release request not written (errno %d)", errno);
         }
+        else if (!strcmp(type, "duckAudio") || !strcmp(type, "unduckAudio"))
+            ; /* logged with their params by media_phone_command (hmi_audio.h, IPC.md "Ducking") */
         else if (!strcmp(type, "iAPSendMessage"))
             ; /* iAP2 link bytes: phone_command hands params.data to the in-session link (iaps.h); counted there, never logged */
         else

@@ -18,6 +18,7 @@ void hmi_audio_init(hmi_audio *a, unsigned port, unsigned refresh_ms)
     a->port = port;
     a->refresh_ms = refresh_ms ? refresh_ms : 2000;
     snprintf(a->grant_seq, sizeof a->grant_seq, "-");
+    a->duck_relay = 1;
     if (port)
         a->fd = net_udp_bind("127.0.0.1", 0, NULL);
     if (port && a->fd < 0)
@@ -26,6 +27,7 @@ void hmi_audio_init(hmi_audio *a, unsigned port, unsigned refresh_ms)
 
 void hmi_audio_close(hmi_audio *a)
 {
+    hmi_audio_unduck(a, 0, "exit", a->last_ms);
     if (a->fd >= 0)
         close(a->fd);
     a->fd = -1;
@@ -172,5 +174,53 @@ void hmi_audio_format(const hmi_audio *a, char *out, size_t cap)
     for (k = 1; k < HA_KINDS; k++)
         if (w & (1u << k))
             n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", n ? "," : "", NAMES[k]);
-    snprintf(out, cap, "hmiaudio=%s/%s hmi=%s", n ? list : "none", NAMES[a->granted], a->hmi_started ? "started" : "stopped");
+    snprintf(out, cap, "hmiaudio=%s/%s hmi=%s duck=%s", n ? list : "none", NAMES[a->granted], a->hmi_started ? "started" : "stopped",
+             a->ducked ? "on" : "off");
+}
+
+/* ---- navigation prompt ducking (IPC.md "Ducking") ---- */
+
+int hmi_audio_duck_params(const bp_doc *d, bp_obj params, unsigned *ms, double *vol)
+{
+    double v;
+    *ms = 0;
+    *vol = -1.0;
+    if (!d || bp_type_of(d, params) != BP_DICT)
+        return 0;
+    if (bp_real(d, bp_dict_get(d, params, "durationMs"), &v) == BP_OK && v == v)
+        *ms = v <= 0 ? 0u : v >= 60000.0 ? 60000u : (unsigned)(v + 0.5);
+    if (bp_real(d, bp_dict_get(d, params, "volume"), &v) == BP_OK && v == v)
+        *vol = v <= 0 ? 0.0 : v >= 1.0 ? 1.0 : v;
+    return 1;
+}
+
+void hmi_audio_duck(hmi_audio *a, unsigned ms, double vol, uint64_t now_ms)
+{
+    char t[96], vs[16];
+    if (!a->duck_relay)
+        return;
+    if (vol < 0)
+        snprintf(vs, sizeof vs, "-");
+    else
+        snprintf(vs, sizeof vs, "%.3f", vol);
+    snprintf(t, sizeof t, "WLAUDIO 1 %lu duck %u %s\n", ++a->seq, ms, vs);
+    send_text(a, t, now_ms);
+    a->ducked = 1;
+    a->duck_ms = ms;
+    a->ducks++;
+    wlcp_log(WL_INFO, "hmi audio: duck %u %s (seq %lu)", ms, vs, a->seq);
+}
+
+void hmi_audio_unduck(hmi_audio *a, unsigned ms, const char *why, uint64_t now_ms)
+{
+    char t[96];
+    if (!a->duck_relay || (why && !a->ducked))
+        return;
+    if (why)
+        ms = a->duck_ms;
+    snprintf(t, sizeof t, "WLAUDIO 1 %lu unduck %u\n", ++a->seq, ms);
+    send_text(a, t, now_ms);
+    a->ducked = 0;
+    a->unducks++;
+    wlcp_log(WL_INFO, "hmi audio: unduck %u (seq %lu)%s%s", ms, a->seq, why ? ": " : "", why ? why : "");
 }

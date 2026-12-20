@@ -83,7 +83,7 @@ def main():
         (out / C.MENU_ESD_REL).parent.mkdir()
         (out / C.MENU_ESD_REL).write_bytes(C.esd_file(version, entries).encode("ascii"))
         (out / "WLCP_README.txt").write_text(README % {"ver": version})
-        n = C.card_manifest(out, "WLCP_CARD_MANIFEST.txt", version)
+        n = C.card_manifest(out, C.CARD_MANIFEST_NAME, version)
     except SystemExit:
         shutil.rmtree(out, ignore_errors=True)
         raise

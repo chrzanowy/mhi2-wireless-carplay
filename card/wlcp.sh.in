@@ -485,7 +485,8 @@ hs_say() {
 # leaves WL switched off (no ENABLED: every start of btstack is the factory one) and says so.
 # Default switches (owner, visit 3): a NEW install (no earlier WL install on the unit: btstack is the factory file and there is no
 # /mnt/app/wlcp/bt) creates DEFAULT_ON_FRESH; an install over an earlier one keeps every switch as it is, except that it creates
-# DEFAULT_ON_UPDATE when absent. One line each. An uninstall followed by an install counts as a new install.
+# DEFAULT_ON_UPDATE when absent (DNSMASQ_AUTH_OFF is a kill switch: its file = dnsmasq-auth OFF, the stable default since
+# 2026-12-20; "switch dnsmasq-auth on" works, the next install sets it OFF again). One line each. An uninstall followed by an install counts as a new install.
 # Removed switches (2026-12-16): picture, sound and mic are always on and the display context and the metadata trial are gone; every
 # install deletes the files of those switches (OBSOLETE_SWITCH_FILES, with the old media marker) from /mnt/persist/wlcp.
 # bt/INSTALLED (written by the install, used only by verify and WL status, never to refuse anything): "version V", "date D", then
@@ -742,7 +743,11 @@ wl_defaults() {
     for _d_f in $_d_l; do
         [ -e "$PERSIST/$_d_f" ] && continue
         { echo set > "$PERSIST/$_d_f"; } 2>/dev/null
-        if [ -e "$PERSIST/$_d_f" ]; then say "  switch file $_d_f created: ON (default of $_d_w)"
+        if [ -e "$PERSIST/$_d_f" ]; then
+            case $_d_f in
+                DNSMASQ_AUTH_OFF) say "  switch file $_d_f created: dnsmasq-auth OFF (default of $_d_w)" ;;
+                *) say "  switch file $_d_f created: ON (default of $_d_w)" ;;
+            esac
         else say "  WARNING: the switch file $_d_f could not be created"; fi
     done
     for _d_f in $OBSOLETE_SWITCH_FILES; do
