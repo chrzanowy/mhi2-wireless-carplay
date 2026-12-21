@@ -2,7 +2,10 @@
 /* Helper for test/plist_fixtures.py:
  *   bplist_tool dump FILE          canonical text of the plist (bplist_dump.h), exit 1 + "ERROR <reason>" when refused
  *   bplist_tool recode IN OUT      read with bp_open, copy into the writer, serialize to OUT
- *   bplist_tool info CONF OUT      the /info plist built from CONF (pi and pk fixed test values) */
+ *   bplist_tool info CONF OUT      the /info plist built from CONF (pi and pk fixed test values)
+ *   bplist_tool tune CONF TUNE     CONF, then the tuning overlay TUNE as airplayd applies it at start (ap_conf_load_tune):
+ *                                  "applied ducking=MODE" (exit 0), "absent ducking=MODE" (no file: exit 0) or
+ *                                  "ignored ducking=MODE <reason>" (the whole overlay refused: exit 1); MODE = the mode in force */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,6 +102,20 @@ int main(int argc, char **argv)
         }
         return writef(argv[3], g_out, (size_t)n) ? 2 : 0;
     }
-    fprintf(stderr, "usage: bplist_tool dump FILE | recode IN OUT | info CONF OUT\n");
+    if (argc == 4 && !strcmp(argv[1], "tune")) {
+        ap_conf c;
+        char err[200], ig[160], ap[400];
+        ap_conf_defaults(&c);
+        if (ap_conf_load(&c, argv[2], err, sizeof err) || ap_conf_validate(&c, err, sizeof err)) {
+            printf("ERROR %s\n", err);
+            return 2;
+        }
+        err[0] = 0;
+        r = ap_conf_load_tune(&c, argv[3], ig, sizeof ig, ap, sizeof ap, err, sizeof err);
+        printf("%s ducking=%s%s%s\n", r == 0 ? "applied" : r > 0 ? "absent" : "ignored", ap_duck_mode_name(ap_conf_duck_mode(&c)),
+               r < 0 ? " " : "", r < 0 ? err : "");
+        return r < 0 ? 1 : 0;
+    }
+    fprintf(stderr, "usage: bplist_tool dump FILE | recode IN OUT | info CONF OUT | tune CONF TUNE\n");
     return 2;
 }

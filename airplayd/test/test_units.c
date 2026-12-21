@@ -98,6 +98,21 @@ static void conf_tests(void)
         for (; *tk; tk++)
             found |= !strcmp(*tk, "call_audio_min_ms");
         CHECK(found, "call_audio_min_ms is tunable without a card");
+        for (found = 0, tk = ap_conf_tune_keys(); *tk; tk++)
+            found |= !strcmp(*tk, "duck_mode");
+        CHECK(found, "duck_mode is tunable without a card");
+    }
+    {
+        char ig[64], ap[200];
+        ap_conf t;
+        ap_conf_defaults(&t);
+        put_file("tune-dm.conf", "duck_mode = factory\n");
+        path(p, "tune-dm.conf");
+        CHECK(ap_conf_load_tune(&t, p, ig, sizeof ig, ap, sizeof ap, err, sizeof err) == 0 && !strcmp(t.duck_mode, "factory") && !ig[0],
+              "tuning overlay: duck_mode = factory applied (%s)", err);
+        put_file("tune-dm.conf", "duck_mode = loud\n");
+        CHECK(ap_conf_load_tune(&t, p, ig, sizeof ig, ap, sizeof ap, err, sizeof err) == -1 && !strcmp(t.duck_mode, "factory"),
+              "tuning overlay: a bad duck_mode changes nothing");
     }
     put_file("d.conf", "night_mode = maybe\n");
     path(p, "d.conf");

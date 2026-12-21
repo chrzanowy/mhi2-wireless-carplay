@@ -209,6 +209,9 @@ static const key_def KEYS[] = {
     {"bt_reopen_after_session_s", U(bt_reopen_after_session_s, 0, 600)},
     {"hmi_audio_port", U(hmi_audio_port, 0, 65535)},
     {"duck_relay", B(duck_relay)},
+    {"duck_mode", S(duck_mode)},
+    {"duck_soft_level", U(duck_soft_level, 5, 100)},
+    {"duck_soft_max_ms", U(duck_soft_max_ms, 1000, 600000)},
     {"test_hooks", B(test_hooks)},
     {"test_stall_thread", S(test_stall_thread)},
     {"test_stall_ms", U(test_stall_ms, 0, 600000)},
@@ -389,7 +392,19 @@ void ap_conf_defaults(ap_conf *c)
     c->bt_reopen_after_session_s = 5;
     c->hmi_audio_port = 57345;
     c->duck_relay = 1;
+    strcpy(c->duck_mode, "soft");
+    c->duck_soft_level = 25;
+    c->duck_soft_max_ms = 20000;
 }
+
+int ap_conf_duck_mode(const ap_conf *c)
+{
+    if (!c->duck_relay || !strcmp(c->duck_mode, "off"))
+        return AP_DUCK_OFF;
+    return !strcmp(c->duck_mode, "factory") ? AP_DUCK_FACTORY : AP_DUCK_SOFT;
+}
+
+const char *ap_duck_mode_name(int mode) { return mode == AP_DUCK_SOFT ? "soft" : mode == AP_DUCK_FACTORY ? "factory" : "off"; }
 
 static int parse_ull(const char *v, unsigned long long *out)
 {
@@ -532,7 +547,8 @@ static const char *const TUNE_KEYS[] = {"prio_main",      "prio_video_thread", "
                                          "prio_audio_writer", "prio_audio_reader", "audio_latency_ms", "audio_jitter_ms",
                                          "alt_audio_min_ms", "call_audio_min_ms", "music_servo_max_ppm",
                                          "keyframe_min_ms", "alt_keyframe_frames", "queue_max_age_ms",
-                                         "main_keyframe_frames", "main_fps", "alt_fps", "cluster_owner_idle_ms", NULL};
+                                         "main_keyframe_frames", "main_fps", "alt_fps", "cluster_owner_idle_ms",
+                                         "duck_soft_level", "duck_soft_max_ms", "duck_mode", NULL};
 
 const char *const *ap_conf_tune_keys(void) { return TUNE_KEYS; }
 
@@ -839,6 +855,10 @@ int ap_conf_validate(const ap_conf *c, char *err, size_t errlen)
     if (strcmp(c->nvaudio_format, "auto") && strcmp(c->nvaudio_format, "lib") && strcmp(c->nvaudio_format, "source") &&
         strcmp(c->nvaudio_format, "wide") && strcmp(c->nvaudio_format, "wide24")) {
         seterr(err, errlen, "%s", "nvaudio_format: auto | lib | source | wide | wide24");
+        return -1;
+    }
+    if (strcmp(c->duck_mode, "soft") && strcmp(c->duck_mode, "factory") && strcmp(c->duck_mode, "off")) {
+        seterr(err, errlen, "%s", "duck_mode: soft | factory | off");
         return -1;
     }
     if ((c->test_stall_ms || c->test_stall_thread[0]) && !c->test_hooks) {

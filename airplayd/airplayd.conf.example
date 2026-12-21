@@ -373,11 +373,22 @@ device_id = 00:11:22:33:44:55
 # ("WLAUDIO 1 <seq> want media|alert|phone|speech on|off"), the HMI answers "audio granted ..." on ctl_port; 0 = off.
 # It must differ from ctl_port, hmi_nudge_port and listen_port.
 #hmi_audio_port = 57345
-# navigation prompt ducking (IPC.md "Ducking"): the phone's /command duckAudio / unduckAudio go to the HMI package on
-# hmi_audio_port ("WLAUDIO 1 <seq> duck <ms> <volume>" / "unduck <ms>"), which calls the factory duckAudio / unduckAudio
-# (the car lowers its own audio under the prompt); an outstanding duck is undone at the prompt stream's teardown and at the
-# session end. no = only logged, as before
+# navigation prompt ducking (IPC.md "Ducking"), the phone's /command duckAudio / unduckAudio:
+#   soft     mixed, chosen per prompt: while CarPlay music plays (a music stream of the HMI's session, the HMI's grant media,
+#            main audio not at the car) airplayd lowers its own music (stream 102, and 100 when it is media) and sends nothing
+#            to the HMI; otherwise (the car's own source: radio, USB, car Bluetooth) the prompt is relayed as with factory, so
+#            the car's source is muted for it. A prompt keeps its path until its unduck.
+#   factory  relayed to the HMI package on hmi_audio_port ("WLAUDIO 1 <seq> duck <ms> <volume>" / "unduck <ms>"), which calls
+#            the factory duckAudio / unduckAudio (as v2.2.2: on this VW the music pauses briefly for a prompt)
+#   off      only logged
+#duck_mode = soft
+# (duck_mode, duck_soft_level and duck_soft_max_ms can also be set in the tuning overlay, tune_path, without a card; duck_relay = no wins over them)
+# compatibility (v2.2.2): no = duck_mode off, whatever duck_mode says; yes = duck_mode decides
 #duck_relay = yes
+# soft: the music gain in percent when the phone's duckAudio has no volume (5..100; with a volume the phone's, at least 5 %)
+#duck_soft_level = 25
+# soft: a duck without its unduck ends by itself this long after it (1000..600000): the music back to 1.0, or our unduck to the HMI
+#duck_soft_max_ms = 20000
 
 # ---- tests only ----
 # also allows cluster_create_ring = yes (create the ring like the bridge would) and the stall below

@@ -142,7 +142,7 @@ WEOF
         --airplayd-bin "$WORK/fake-rxd" --bonjour-bin "$WORK/fake-rxd" --bridge-lib "$WORK/fake-lib" --start-target 10.173.189.20:7100 --no-auto-fw > "$WORK/gen-mac.out" 2>&1 \
         && ok "test build of wlcp/ with the Mac test (--start-target, --no-auto-fw) generated" || { bad "generator with the Mac test failed"; cat "$WORK/gen-mac.out"; }
     # the GEM menu: exactly these buttons, these labels (the GEM texts the car steps quote)
-    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 21 buttons of the WL card (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
+    PYC - "$R" "$WD" "$WORK/wlcp-mac" <<'PYEOF' && ok "GEM: exactly the 24 buttons of the WL card (3 ducking modes among them) (and WL Mac test on the Mac card, no switch auto-fw there), exact labels and arguments" || bad "GEM buttons"
 import pathlib, re, sys
 R, wd, mac = (pathlib.Path(a) for a in sys.argv[1:4])
 want = [
@@ -161,6 +161,9 @@ sw = [("receiver", "RECEIVER_DISABLED"), ("auto-fw", "AUTO_FW_DISABLED"), ("fw-w
       ("bt-delete", "BT_DELETE_WATCH_OFF"), ("bt-prio", "BT_PRIO_OFF"),
       ("client-wifi", "CLIENT_PAUSE_DISABLED"), ("bt-client", "BT_CLIENT_ON"), ("dnsmasq-auth", "DNSMASQ_AUTH_OFF")]
 want += [("sw-" + n, "switch " + n, "WL switch %s on/off (toggles /mnt/persist/wlcp/%s; shows every switch)" % (n, f)) for n, f in sw]
+want += [("duck-soft", "duck soft", "WL ducking: soft - lower music under prompts (default; from the next WL Reset or restart)"),
+         ("duck-factory", "duck factory", "WL ducking: factory - v2.2.2, music pauses (from the next WL Reset or restart)"),
+         ("duck-off", "duck off", "WL ducking: off - no ducking (from the next WL Reset or restart)")]
 def menu(d):
     out = {}
     for p in sorted((d / "menu").glob("*.sh")):
@@ -168,7 +171,7 @@ def menu(d):
         out[p.stem] = (re.search(r"^/bin/ksh /net/mmx/fs/sda0/wlcp/wlcp.sh (.*)$", t, re.M).group(1), re.search(r'^echo "wlcp: (.*)"$', t, re.M).group(1))
     return out
 got = menu(wd)
-assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 21, sorted(set(got) ^ set(n for n, _, _ in want))
+assert got == dict((n, (a, l)) for n, a, l in want) and len(want) == 24, sorted(set(got) ^ set(n for n, _, _ in want))
 gm = menu(mac)
 assert set(gm) == set(got) - {"sw-auto-fw"} | {"wl-mac-test"}, sorted(gm)
 assert gm["wl-mac-test"] == ("wl-mac-test", "WL Mac test: send the phone to the Mac (IP:PORT from the card) until the next restart; receiver off meanwhile")
@@ -421,7 +424,7 @@ PYEOF
     if WLCP_STAMP=202601010000 PYC "$R/card/build_card.py" "$WORK/card" "${BC[@]}" > "$WORK/bc.out" 2>&1; then ok "build_card.py, no M.I.B. tree: $(cat "$WORK/bc.out")"
     else bad "build_card.py"; cat "$WORK/bc.out"; fi
     PYC "$R/card/verify_card.py" "$WORK/card" > "$WORK/vc.out" 2>&1 && ok "verify_card.py on the built card: $(cat "$WORK/vc.out")" || { bad "verify_card.py"; cat "$WORK/vc.out"; }
-    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 21 buttons, every button path in the tree, wl-screen.json + package.json, no AID names" || bad "card tree / menu file"
+    PYC - "$WORK/card" <<'PYEOF' && ok "card tree: only esd/Launcher-sda0.esd, wlcp/, WLCP_README.txt, the manifest; menu file ASCII + CRLF, ONE screen '=>M.I.B.<= main', version line, all 24 buttons, every button path in the tree, wl-screen.json + package.json, no AID names" || bad "card tree / menu file"
 import pathlib, re, sys
 card = pathlib.Path(sys.argv[1])
 files = sorted(p.relative_to(card).as_posix() for p in card.rglob("*") if p.is_file())
@@ -444,7 +447,7 @@ assert jr.isascii() and jr.endswith(b"}\n") and b"\r" not in jr and jr.count(b"\
 assert "wlcp/menu/wl-screen.json" in [l.split()[-1] for l in (card / "WLCP_CARD_MANIFEST.txt").read_text().splitlines()[1:]]
 j = json.loads(jr)
 assert list(j) == ["v", "screen", "version", "notes", "buttons"] and j["v"] == 1 and j["screen"] == "WL"
-assert len(j["buttons"]) == lines.count("script") == 21 and all(list(b) == ["id", "script", "rel", "label"] for b in j["buttons"])
+assert len(j["buttons"]) == lines.count("script") == 24 and all(list(b) == ["id", "script", "rel", "label"] for b in j["buttons"])
 i0 = lines.index("screen   =>M.I.B.<= main") + 2   # the block after the screen header line (+ the blank line)
 want = []
 def _kv(t): want.extend(["keyValue", "    value   String sys 0x00000000 0", '    label   "%s"' % t, "    poll    0", ""])
@@ -473,7 +476,7 @@ assert (card / pk["command"].split()[0]).is_file() and (card / pk["uninstall_com
 assert "sda0" not in pr.decode() and "wl-install)" in sh and "wl-uninstall)" in sh
 assert ('say "%sversion=$WLCP_VERSION build=$WLCP_BUILD ' % pk["result_ok_prefix"]) in sh
 assert ('say "%s$1"' % pk["result_fail_prefix"]) in sh and ('say "%s (' % pk["uninstall_ok_prefix"]) in sh
-assert len(paths) == lines.count("script") == len(btn) == 21, (len(paths), btn)
+assert len(paths) == lines.count("script") == len(btn) == 24, (len(paths), btn)
 for rel in paths: assert (card / rel).is_file(), rel
 assert sorted(pathlib.PurePosixPath(r).stem for r in paths) == btn
 labels = [l for l in lines if l.startswith("    label ")]
@@ -745,7 +748,7 @@ run wl-status; rc_is 0; expect_out "WLCP_STATUS_OK wl=off" "WL status on a facto
 [ "$base0" = "$(snap_unit)" ] && ok "read-only buttons changed nothing" || bad "a read-only button changed the unit"
 run bogus; rc_is 1; expect_out "WLCP_FAIL=UNKNOWN_ACTION_bogus" "unknown action refused"
 sed -n '/^case "$ACTION" in$/,/^esac$/p' "$W/sd/wlcp/wlcp.sh" | grep -o '^    [a-z-]*)' | tr -d ' )' | tr '\n' ' ' > "$W/actions"
-[ "$(cat "$W/actions")" = "verify wl-install wl-status wl-reset wl-mac-test wl-logs-save logs-clear telnet-wifi-on telnet-wifi-off wl-uninstall switch wldrv-trial wldrv-stock " ] \
+[ "$(cat "$W/actions")" = "verify wl-install wl-status wl-reset wl-mac-test wl-logs-save logs-clear telnet-wifi-on telnet-wifi-off wl-uninstall switch duck wldrv-trial wldrv-stock " ] \
     && ok "wlcp.sh answers exactly the actions of the buttons (bt-on, bt-confirm, bt-retry, wifi-test, wl-diag, fw-*, wifi-shape, probes are gone)" || bad "actions: $(cat "$W/actions")"
 # ---- the OEM icon travels inside airplayd's /info answer (16384 bytes in all, ctrl_conn.c BODY_CAP): with the card's icon, its
 # config (picture, sound and mic on) and a long identity, /info must be built and leave 2 KB (car visit 2026-12-11: an 18.8 KB icon made it fail)
@@ -995,6 +998,63 @@ run switch dnsmasq-auth Off; rc_is 1; expect_out "WLCP_FAIL=SWITCH_ARGUMENT_UNKN
 [ ! -e "$P/DNSMASQ_AUTH_OFF" ] && ok "  ... nothing written" || bad "unknown argument wrote"
 run switch bogus off; rc_is 1; expect_out "SWITCH_NAME_UNKNOWN" "  ... an unknown name with off: refused"
 dfset persist 100; run switch receiver; rc_is 1; expect_out "LOW_SPACE_PERSIST" "switch on a full persist: refused"; dfset persist 100000
+# ---- the ducking mode (user decision 2026-12-21): duck soft|factory|off edits only the line duck_mode of airplayd's tuning overlay
+TF="$P/airplayd-tune.conf"
+# airplayd's own parser of the overlay (bplist_tool tune: ap_conf_load_tune as at airplayd's start), over the card's airplayd.conf
+make -C "$R/airplayd" -s "$R/airplayd/build/bplist_tool" >/dev/null 2>&1
+if "$BPT" tune /dev/null /dev/null 2>&1 | grep -q "usage"; then BPT_TUNE=no; bad "bplist_tool without the tune mode (build it: make -C airplayd \$PWD/airplayd/build/bplist_tool SODIUM=.. CODECS=..): the overlay is not checked by airplayd's parser"
+else BPT_TUNE=yes; fi
+{ cat "$W/sd/wlcp/payload/bt/airplayd.conf"; echo "name = Tune Test"; echo "model = MHI2-WCP"; echo "manufacturer = mhi2-wireless-carplay"
+  echo "device_id = 02:11:22:33:44:55"; echo "bt_id = 00:11:22:33:44:55"; } > "$W/tune-base.conf"
+tune_is() {   # MODE WORD: airplayd's parser takes the overlay ($TF) with ducking MODE (WORD: applied, absent)
+    [ $BPT_TUNE = yes ] || return 0
+    _o=$("$BPT" tune "$W/tune-base.conf" "$TF" 2>&1); [ "$_o" = "$2 ducking=$1" ] || { echo "     parser: $_o"; return 1; }
+}
+no_new() { [ ! -e "$TF.new" ]; }
+wl_unit; run wl-install; rc_is 0; rm -f "$TF"
+run duck factory; rc_is 0; expect_out "RESULT=DUCK_factory effective=factory (v2.2.2 behaviour: the car's factory ducking, CarPlay music pauses under prompts; applies at the next start of airplayd: after WL Reset Wireless CarPlay or the next unit restart)" "duck factory from no file: factory, said when it applies"
+[ "$(cat "$TF")" = "duck_mode = factory" ] && [ "$(wc -l < "$TF" | tr -d ' ')" = 1 ] && no_new && tune_is factory applied \
+    && ok "  ... the overlay holds exactly 'duck_mode = factory', no .new left; airplayd's parser applies it: factory" || bad "duck factory: $(cat "$TF" 2>&1)"
+expect_out "ducking: factory (tune overlay)" "  ... the mode in force shown"
+cp "$TF" "$W/tf.1"; run duck factory; rc_is 0; expect_out "already gives duck_mode factory: nothing changed" "duck factory again: idempotent"
+cmp -s "$TF" "$W/tf.1" && ok "  ... the file unchanged" || bad "duck factory twice changed the file"
+run duck off; rc_is 0; expect_out "RESULT=DUCK_off effective=off (no ducking" "duck off: off"
+[ "$(cat "$TF")" = "duck_mode = off" ] && tune_is off applied && ok "  ... 'duck_mode = off', airplayd's parser applies it" || bad "duck off: $(cat "$TF")"
+run duck soft; rc_is 0; expect_out "RESULT=DUCK_soft effective=soft (CarPlay music is lowered" "duck soft: soft (the default)"
+[ ! -e "$TF" ] && no_new && expect_out "airplayd-tune.conf deleted (it held only the duck_mode line)" "  ... the overlay that held only duck_mode is deleted" || bad "duck soft left $(ls "$P" | grep tune)"
+run duck soft; rc_is 0; expect_out "nothing changed" "duck soft without an overlay: nothing changed"; [ ! -e "$TF" ] && ok "  ... no file made" || bad "duck soft made a file"
+expect_out "ducking: soft (default)" "  ... shown as the default"
+# an overlay with other keys (a CRLF comment, quotes, two duck_mode lines, no line end at the end): only duck_mode lines change
+printf '# my tuning\r\nprio_audio = 20\n  duck_mode = "off"  \naudio_latency_ms=120\nduck_mode = soft\nmain_fps = 30' > "$TF"
+cp "$TF" "$W/tf.0"; run duck factory; rc_is 0; expect_out "RESULT=DUCK_factory effective=factory" "duck factory over an overlay with other keys"
+printf '# my tuning\r\nprio_audio = 20\nduck_mode = factory\naudio_latency_ms=120\nmain_fps = 30\n' > "$W/tf.want"
+cmp -s "$TF" "$W/tf.want" && no_new && tune_is factory applied && expect_out "duck_mode = factory written in /mnt/persist/wlcp/airplayd-tune.conf (other lines kept as they were: 4)" \
+    "  ... the first duck_mode line replaced in place, the second dropped, every other line byte for byte (CRLF too), parser: factory" || bad "duck factory over keys: $(od -c "$TF" | head -5)"
+run duck soft; rc_is 0; printf '# my tuning\r\nprio_audio = 20\naudio_latency_ms=120\nmain_fps = 30\n' > "$W/tf.want"
+cmp -s "$TF" "$W/tf.want" && no_new && tune_is soft applied && expect_out "duck_mode line removed in /mnt/persist/wlcp/airplayd-tune.conf (other lines kept as they were: 4)" \
+    "duck soft over other keys: only the duck_mode line removed, the file stays, parser: soft with the other keys applied" || bad "duck soft over keys: $(cat "$TF")"
+run duck off; rc_is 0; printf '# my tuning\r\nprio_audio = 20\naudio_latency_ms=120\nmain_fps = 30\nduck_mode = off\n' > "$W/tf.want"
+cmp -s "$TF" "$W/tf.want" && tune_is off applied && ok "duck off over other keys: the line appended at the end, parser: off" || bad "duck off over keys: $(cat "$TF")"
+run wl-status; rc_is 0; expect_out "ducking: off (tune overlay) - no ducking" "WL status: ducking off (tune overlay)"
+mkdir -p "$LG"; echo "[5] INFO ducking: off (logged only)" > "$LG/airplayd.log"; run wl-status; expect_out "airplayd at its last start: \[5\] INFO ducking: off (logged only)" "  ... and airplayd's own line of its last start"; rm -f "$LG/airplayd.log"
+# refusals: nothing written
+cp "$TF" "$W/tf.1"
+run duck loud; rc_is 1; expect_out "WLCP_FAIL=DUCK_MODE_UNKNOWN_loud (soft, factory or off)" "duck with an unknown mode: refused (fail closed)"
+run duck; rc_is 1; expect_out "WLCP_FAIL=DUCK_MODE_UNKNOWN_none" "  ... no mode: refused"
+run duck off now; rc_is 1; expect_out "WLCP_FAIL=DUCK_ARGUMENT_UNKNOWN_now" "  ... an extra argument: refused"
+cmp -s "$TF" "$W/tf.1" && no_new && ok "  ... the overlay unchanged" || bad "a refused duck changed the overlay"
+printf 'prio_audio 20\nduck_mode = off\n' > "$TF"; cp "$TF" "$W/tf.1"; run duck factory; rc_is 1
+expect_out "WLCP_FAIL=TUNE_FILE_DAMAGED_LINE_1" "an overlay airplayd ignores (a line without =): refused untouched"; cmp -s "$TF" "$W/tf.1" && no_new && ok "  ... unchanged" || bad "damaged overlay changed"
+run wl-status; expect_out "ducking: soft (default: the tuning overlay is damaged, airplayd ignores all of it)" "  ... WL status: soft, the overlay damaged"
+[ $BPT_TUNE = no ] || { "$BPT" tune "$W/tune-base.conf" "$TF" | grep -q "^ignored ducking=soft" && ok "  ... airplayd's parser agrees: ignored, soft" || bad "parser on a damaged overlay"; }
+awk 'BEGIN { for (i = 0; i < 200; i++) print "# filler line of the tuning overlay test, long enough" }' > "$TF"; run duck off; rc_is 1
+expect_out "WLCP_FAIL=TUNE_FILE_TOO_BIG_" "an overlay over 4096 bytes: refused"
+rm -f "$TF"; mkdir "$TF"; run duck off; rc_is 1; expect_out "WLCP_FAIL=TUNE_FILE_NOT_A_FILE" "an overlay that is a directory: refused"; rm -rf "$TF"
+printf 'duck_mode = loud\n' > "$TF"; run wl-status; expect_out "ducking: soft (default: a bad duck_mode value" "WL status: a bad duck_mode value means soft (the overlay ignored)"
+run duck off; rc_is 0; [ "$(cat "$TF")" = "duck_mode = off" ] && ok "  ... duck off repairs it" || bad "duck off over a bad value"
+dfset persist 100; rm -f "$TF"; run duck factory; rc_is 1; expect_out "LOW_SPACE_PERSIST" "duck on a full persist: refused"; [ ! -e "$TF" ] && ok "  ... nothing written" || bad "full persist wrote"; dfset persist 100000
+echo "duck_relay = no" >> "$BTD/airplayd.conf"; run duck factory; rc_is 0
+expect_out "RESULT=DUCK_factory effective=off" "duck_relay = no in airplayd.conf wins: effective off, said so"; expect_out "ducking: off (duck_relay = no in airplayd.conf wins)" "  ... named"
 # ---- Wi-Fi driver trial (visit 5): the GEM buttons and unit/wlcp-wldrv.sh
 wl_unit; run wl-install; rc_is 0
 [ -s "$BTD/wlcp-wldrv.sh" ] && ok "wl-install puts bt/wlcp-wldrv.sh in place" || bad "wlcp-wldrv.sh not installed"
@@ -2741,6 +2801,11 @@ runrcc wl-install; rc_is 0; expect_out "WL_INSTALL_OK" "rcc: WL install"; is_ins
 mkdir -p "$RD" "$LG"; echo "[10] INFO wlcpd starting, pid 1" > "$LG/wlcpd.log"; echo "[11] INFO listening on bridge port 57342" >> "$LG/wlcpd.log"; echo "[12] x" > "$LG/fw-watch.log"
 runrcc wl-status; rc_is 0; expect_out "WLCP_STATUS_OK wl=on" "rcc: WL status"; expect_out "fw-watch.log, last line: \[12\] x" "  ... its awk lines work through on"
 [ -s "$W/on.calls" ] && ! grep -q "$W/unit" "$W/on.calls" && grep -q ' /mnt/ota/wlcp/logs/' "$W/on.calls" && ok "rcc: every awk ran through on -f mmx with MMX-view paths ($(wc -l < "$W/on.calls" | tr -d ' ') calls)" || bad "rcc: on calls: $(head -3 "$W/on.calls" 2>/dev/null)"
+printf 'prio_audio = 20\nduck_mode = off\n' > "$P/airplayd-tune.conf"; runrcc duck factory; rc_is 0
+expect_out "RESULT=DUCK_factory effective=factory" "rcc: duck factory through on -f mmx"
+[ "$(cat "$P/airplayd-tune.conf")" = "$(printf 'prio_audio = 20\nduck_mode = factory')" ] && [ ! -e "$P/airplayd-tune.conf.new" ] && grep -q ' /mnt/persist/wlcp/airplayd-tune.conf' "$W/on.calls" \
+    && ok "  ... the overlay rewritten (other line kept), its awk read it in MMX view" || bad "rcc duck: $(cat "$P/airplayd-tune.conf")"
+runrcc duck soft; rc_is 0; [ "$(cat "$P/airplayd-tune.conf")" = "prio_audio = 20" ] && ok "rcc: duck soft removes the line" || bad "rcc duck soft"
 runrcc wl-uninstall; rc_is 0; cmp -s "$BTS" "$FAKEBT" && [ ! -e "$BTD" ] && ok "rcc: uninstall: factory file back, bt/ gone without rmdir" || bad "rcc uninstall"
 cat > "$W/fakebin/on0" <<'FEOF'
 #!/bin/sh

@@ -336,10 +336,11 @@ double)` / `unduckAudio(int)` → `HsmTarget.dsiCarplayDuckAudio` / `dsiCarplayU
 `wl` makes the same listener call the factory DSICarplay of the cable makes; no factory class is patched for it
 (`DSICarplayListener` is in the identity fingerprint already).
 
-1. airplayd → `wl`, UDP 127.0.0.1:57345 (`airplayd/IPC.md` "Ducking", switch `duck_relay`): `WLAUDIO 1 <seq> duck <ms>
+1. airplayd → `wl`, UDP 127.0.0.1:57345 (`airplayd/IPC.md` "Ducking", with `duck_mode = factory`, and in `soft` when the car's own source plays, see step 5): `WLAUDIO 1 <seq> duck <ms>
    <volume|->` and `WLAUDIO 1 <seq> unduck <ms>` for the session the HMI follows; airplayd's own unduck at the 101 teardown,
    session end and exit while a duck is outstanding. `<ms>` digits (clamped to 60000), `<volume>` digits with one dot
-   (clamped to 1; `-` = none, passed as 0.0); anything else is refused. Nothing is answered.
+   (clamped to 1; `-` = none, passed as 0.0); anything else is refused. Nothing is answered. `<volume>` is airplayd's linear
+   level (the phone sends dB, airplayd converts: -20 dB → `0.100`; `airplayd/IPC.md` "Ducking"), never negative.
 2. The receive thread keeps only the newest of the two (duck, unduck) under the lock; the poll thread calls, on the listener
    `updateMainAudioType` uses (the one the HMI gave in `setNotification`, else the interceptor's):
    - duck while not ducked and the HMI started the service: `duckAudio(ms, volume)`, log `cp duckAudio(<ms> <vol>)`; before
@@ -352,6 +353,12 @@ double)` / `unduckAudio(int)` → `HsmTarget.dsiCarplayDuckAudio` / `dsiCarplayU
    failed `unduckAudio` it counts as not ducked as well (logged; no retry loop). Duck datagrams without a stand-in are dropped.
 4. [unverified: whether connection 155 ducks or mutes the car's audio, and whether the HMI needs anything else first; car
    test: a prompt during radio/media of the car, log lines above and airplayd's `hmi audio: duck|unduck`]
+5. Since the RC after v2.2.2 airplayd's default is `duck_mode = soft` (`airplayd/IPC.md` "Ducking"), chosen per prompt: while
+   CarPlay music plays airplayd lowers its own music and sends no duck / unduck datagram, so `wl` does not call `duckAudio`
+   and connection 155 stays untouched (car test 2026-12-20: on this VW it paused CarPlay music briefly, as wired CarPlay);
+   while the car's own source plays (radio, USB, car Bluetooth) the prompt comes as above, so connection 155 mutes that
+   source for it (car test 2026-12-20: radio muted for the prompt, then back). Nothing changes in `wl`: the safety timer and
+   the withdrawal only act after a duck it received.
 
 ### Touch without TouchInputDeviceImpl
 
@@ -713,7 +720,14 @@ deletion wlcpd already took (`wlcpd.log`: `BT_DELETE_WATCH_OFF is set: deletions
     gone`, then the forget at the next idle second.
 28. A `bt-deleted` with `why=all|factory` that names no phone in `phones` is ignored (`names no phone known here: ignored`,
     N3); a real delete all always names at least one phone that had a Bluetooth link here.
-29. Ducking ("Ducking"): car radio or car media on, CarPlay session with Maps route guidance; at a prompt airplayd.log has
+29. Ducking ("Ducking"). Soft (default), two cases. (a) CarPlay music on, Maps route guidance; at a prompt airplayd.log has
+    `/command duckAudio ..` then `duck soft (CarPlay music): <gain> over <ms> ms`, `unduck soft over <ms> ms` at its end,
+    and no `hmi audio: duck` in airplayd.log and no `cp duckAudio` in hmi.log; by ear: the music goes down (not paused)
+    under the prompt and back up. (b) The car's own source on (FM radio, USB or car Bluetooth), CarPlay connected with
+    Maps route guidance; at a prompt airplayd.log has `duck factory (car source): <ms> <vol> to the HMI (<reason>)` and
+    `hmi audio: duck ..`, hmi.log `cp duckAudio(<ms> <vol>)` then `cp unduckAudio(<ms>)`; by ear: the radio muted for the
+    prompt and back afterwards (as v2.2.2). `cp duckAudio` in hmi.log only in case (b). `status`: `duckpath=soft|factory`.
+    With `duck_mode = factory` (v2.2.2): car radio or car media on, CarPlay session with Maps route guidance; at a prompt airplayd.log has
     `/command duckAudio durationMs=.. volume=..` and `hmi audio: duck ..`, hmi.log `cp duckAudio(<ms> <vol>)`, then
     `cp unduckAudio(<ms>)` at its end; by ear: the car's audio lowered (not muted) under the prompt and back afterwards. No
     `cp unduck (safety: no unduck within 20 s)` in normal use.

@@ -8,7 +8,8 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
 [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
-[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`). One card installs the
+[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`); current pre-release:
+[v2.2.3-rc.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.3-rc.1) (WL `wl-202612211350`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
@@ -46,6 +47,14 @@ Confirmed in the car:
 
 Also in v2.2.2: CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts
 streaming, and the MFi certificate is read ahead while no phone is connected.
+
+In v2.2.3-rc.1 (pre-release, not yet confirmed in the car): soft ducking. When CarPlay music plays, it is lowered under a
+navigation prompt to the level the phone asks for (iOS asks -20 dB, about 10 %; 25 % when it asks none) and comes back after
+it, instead of pausing; airplayd does it itself on the music it decodes, nothing goes to the car's audio management. When the
+car's own source plays (radio, USB, car Bluetooth), the prompt still goes to the car as in v2.2.2, so the radio is muted for
+it. `duck_mode = factory` (airplayd's config or its tuning overlay) brings back the v2.2.2 behaviour for every prompt
+(`airplayd/IPC.md`, "Ducking"); the GEM buttons "WL ducking: soft / factory / off" exist on the experimental card only. On a
+release card soft is the default; the way back to the v2.2.2 behaviour is reinstalling v2.2.2.
 
 Known limits:
 
@@ -528,7 +537,7 @@ python3 -I test/test_write_card.py   # write_card.py on fake card folders (test_
 The unit-script tests run against a fake unit tree in a temp dir with fake tools (uaputl, netstat, pidin, inetd, pfctl, df, sysctl,
 mdnsd ...), a fake btstack (the test build pins it; no firmware file is needed) and fake daemons. Sections:
 
-* **static:** the generator (reproducible version, exactly the 21 buttons with their labels, the payload and manifest, the switch
+* **static:** the generator (reproducible version, exactly the 24 buttons with their labels, the payload and manifest, the switch
   table), the builder's refusals of the templates (identity keys, secrets; no value ever printed; the in-session link keys
   accepted, a mismatch refused), the identity derivation, the bundle (checked with the companion project's loader), the pins of the prebuilt files, every log name of the sources matching the patterns of logs-clear, and the unit-side rules:
   `bash --posix -n`, `ksh -n`, `mksh -n`; no printf, tr, cut, rmdir; no double quote in backticks inside double quotes
@@ -629,6 +638,10 @@ per stream with the key, ports, codec (AAC-LC, Opus, PCM) and latency of its SET
 libnvaudio by dlopen with the ABI read from the K4525 firmware, a writer thread feeding whole fragments with a 30 ms timeout;
 connections as the factory receiver: MPL5 media, ANN3 alternate, TEL2 telephony, ANN4 speech), `wav` or `none`; the microphone
 uplink of stream 100 (Opus, `audio/mic.c`) from a source (`nvaudio` MIC2 in its own format on the unit, a WAV file in tests).
+Navigation prompt ducking (`duck_mode`, default `soft`): while CarPlay music plays, a gain stage in front of the music's sink
+(`src/softduck.c`) lowers the music under a prompt, timed by each frame's play-out time; while the car's own source plays the
+prompt is relayed to the HMI package as in v2.2.2 (chosen per prompt); `factory` always relays the phone's duckAudio /
+unduckAudio to the HMI package, `off` only logs (`airplayd/IPC.md`, "Ducking").
 The phone's `modesChanged` is logged and exposed (session file, `status`); no unit-side focus calls yet. Input: the command port
 (`ctl.c`, format in `airplayd/IPC.md`) turns touch, knob, buttons, Siri, night mode and "show UI" into `hidSendReport` per the
 `/info` descriptors (`hid.c`), `requestSiri`, `setNightMode` (plus `uiAppearanceUpdate` / `mapAppearanceUpdate` per display on a change) and `requestUI`. HMI: the session file (`offered` at the session
@@ -674,7 +687,8 @@ dmdt, spawned from the video thread, starts at the loop's priority. Every thread
 logged and never stops the daemon. On other systems nothing is set and one line at start says so. A tuning overlay
 (`tune_path`, default `/mnt/persist/wlcp/airplayd-tune.conf`) changes the priorities, `audio_latency_ms`, `audio_jitter_ms`,
 `keyframe_min_ms`, `alt_keyframe_frames`, `main_keyframe_frames`, `queue_max_age_ms`, `main_fps`, `alt_fps` (the frame rates the
-phone is offered in `/info`) and `cluster_owner_idle_ms` (no AID frames this long: the map is given back; default 30000) without a card: read once at start (not by `airplayd -n`), regular files only, each
+phone is offered in `/info`), `cluster_owner_idle_ms` (no AID frames this long: the map is given back; default 30000),
+`duck_mode`, `duck_soft_level` and `duck_soft_max_ms` (ducking) without a card: read once at start (not by `airplayd -n`), regular files only, each
 applied `key=value` logged, a damaged file changes nothing. Per-session statistics go to `stats_log_path` (one line every
 `stats_log_interval_s`, a summary at the session end; the fields, including the latency ones `touch_ms`, `age110_ms`, `age111_ms`
 and `rtt_ms`, are listed in `airplayd/IPC.md`).
@@ -830,6 +844,22 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
     (BT_RELEASE_ON has no button: always on, created by every install). Without a button: `wlcp.sh switch NAME on` / `off` sets
     that state without toggling (idempotent, nothing written when it is already so; any other third argument is refused with
     `WLCP_FAIL=SWITCH_ARGUMENT_UNKNOWN_...`), for scripts and other cards such as the RC rescue button (`switch dnsmasq-auth off`)
+12. The ducking mode of airplayd (user decision 2026-12-21), one button per mode (experimental card only; on a release card soft is
+    the default and the way back to v2.2.2 is reinstalling v2.2.2 or `duck_mode` in the tuning overlay):
+    "WL ducking: soft - lower music under prompts (default; from the next WL Reset or restart)",
+    "WL ducking: factory - v2.2.2, music pauses (from the next WL Reset or restart)",
+    "WL ducking: off - no ducking (from the next WL Reset or restart)".
+    `wlcp.sh duck soft|factory|off` edits only the line `duck_mode` of airplayd's tuning overlay
+    `/mnt/persist/wlcp/airplayd-tune.conf` (soft = no such line, the default; factory / off = `duck_mode = factory|off`, the first
+    such line replaced in place, any further one dropped, or appended at the end); every other line stays byte for byte, a file
+    left with no line is deleted. Written as `.new`, checked as airplayd reads it (a line without `=`, a line over 510 bytes,
+    more than 4096 bytes), synced, renamed and read back; an overlay airplayd would already ignore is refused untouched
+    (`WLCP_FAIL=TUNE_FILE_DAMAGED_LINE_N`, `TUNE_FILE_TOO_BIG_N`, ...), an unknown mode too (`WLCP_FAIL=DUCK_MODE_UNKNOWN_...`).
+    Idempotent (nothing written when the overlay already gives that mode). airplayd reads the overlay once at its start: the mode
+    applies after "WL Reset Wireless CarPlay" (it restarts airplayd) or the next unit restart. Result line:
+    `RESULT=DUCK_MODE effective=MODE (...)`; `effective` is `off` whatever the button when the installed `airplayd.conf` says
+    `duck_relay = no`. "WL status" shows `ducking: MODE (tune overlay|default...)` and airplayd's own `ducking:` line of its
+    last start (the installed `airplayd.conf` never sets `duck_mode`, so the overlay's mode is the one in force).
 
 Gone since the later simplification: the Wi-Fi tests, CarPlay cable diagnostics, the BT level buttons and BT confirm / try
 again, the firewall buttons (the automatic firewall stays), WL wifi shape, the video and code probes and display back.

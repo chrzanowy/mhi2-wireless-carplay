@@ -6,6 +6,7 @@
 #include "media.h"
 
 #include <errno.h>
+#include <stdarg.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 
 #include "events.h"
 #include "nvaudio.h"
+#include "softduck.h"
 #include "tlog.h"
 #include "wlcp_log.h"
 
@@ -95,7 +97,7 @@ static unsigned prio_writer(const ap_conf *c) { return c->prio_audio_writer ? c-
 static unsigned prio_reader(const ap_conf *c) { return c->prio_audio_reader ? c->prio_audio_reader : c->prio_audio; }
 
 enum { VCMD_START = MEDIA_VCMD_START, VCMD_END = MEDIA_VCMD_END, CCMD_START = MEDIA_CCMD_START, CCMD_DETACH = MEDIA_CCMD_DETACH,
-       CCMD_STOP = MEDIA_CCMD_STOP, ACMD_OPEN = MEDIA_ACMD_OPEN, ACMD_CLOSE = MEDIA_ACMD_CLOSE };
+       CCMD_STOP = MEDIA_CCMD_STOP, ACMD_OPEN = MEDIA_ACMD_OPEN, ACMD_CLOSE = MEDIA_ACMD_CLOSE, ACMD_GAIN = MEDIA_ACMD_GAIN };
 
 /* test_stall_thread / test_stall_ms (test_hooks only): that thread sleeps once, in its first tick (the daemon's stuck test) */
 static void test_stall(ap_media *m, int ix, const char *name)
@@ -156,6 +158,7 @@ struct media_audio_rt {
     unsigned type, gen;
     relay *r;
     audio_sink *sink;
+    audio_sink *gsink;        /* soft ducking: the music gain in front of sink (softduck.h); NULL = not a music stream or not soft */
     int nva, src_nva;
     unsigned prio_writer, prio_reader;
     int fd;                   /* a dup of the stream's UDP data socket: the thread's own descriptor */
@@ -264,6 +267,12 @@ static void rt_close(struct media_audio_rt *a, const char *why)
              (unsigned long long)s->resyncs, (unsigned long long)s->duplicates, (unsigned long long)s->tsjump,
              (long long)(s->tsjump_max_us / 1000), servo_text);
         relay_close(a->r);
+    }
+    if (a->gsink) {
+        if (sd_sink_frames_scaled(a->gsink))
+            tlog(WL_INFO, "audio: stream %u soft duck: %llu frames lowered, gain at close %u/32768", a->type,
+                 (unsigned long long)sd_sink_frames_scaled(a->gsink), sd_sink_gain(a->gsink));
+        sink_close(a->gsink);
     }
     if (a->sink && a->nva) {
         struct sink_nvaudio_stats ns;
@@ -453,10 +462,18 @@ static void audio_open(ap_media *m, ap_session *ss, const ap_stream *st, uint64_
         rc.servo_max_ppm = m->c->music_servo_max_ppm;
         a->servo = 1;
     }
-    a->r = relay_open(&rc, a->sink, err, sizeof err);
+    if (m->duck_mode == AP_DUCK_SOFT && hmi_audio_kind(st->type, st->audio_type) == HA_MEDIA) {
+        /* the music path (102, and 100 unless telephony / Siri / alert): soft ducking lowers it here; a stream opened during a duck
+           starts at the duck's gain */
+        a->gsink = sd_sink_open(a->sink, m->sduck_on ? m->sduck_q15 : SD_UNITY);
+        if (!a->gsink)
+            wlcp_log(WL_WARN, "audio: stream %u: soft duck gain not set up (out of memory): this stream is not lowered", st->type);
+    }
+    a->r = relay_open(&rc, a->gsink ? a->gsink : a->sink, err, sizeof err);
     memset(rc.key, 0, sizeof rc.key);
     if (!a->r) {
         wlcp_log(WL_ERROR, "audio: stream %u: relay not opened (%s): data dropped", st->type, err);
+        sink_close(a->gsink);
         sink_close(a->sink);
         free(a);
         return;
@@ -555,6 +572,17 @@ static void at_item(void *ctx, mw_item *it, uint64_t now)
     (void)now;
     if (media_test_item_hook)
         media_test_item_hook("audio", it->kind);
+    if (it->kind == ACMD_GAIN) { /* soft ducking: every music stream of this thread (main loop: soft_send) */
+        struct media_gain gc;
+        int j;
+        if (it->len != sizeof gc)
+            return;
+        memcpy(&gc, it->data, sizeof gc);
+        for (j = 0; j < MEDIA_AUDIO_SLOTS; j++)
+            if (m->art[j] && m->art[j]->gsink)
+                sd_sink_set(m->art[j]->gsink, gc.q15, gc.ramp_ms, gc.at_us);
+        return;
+    }
     if (i >= MEDIA_AUDIO_SLOTS) {
         if (it->kind == ACMD_OPEN)
             rt_close(it->ptr, "bad slot");
@@ -1115,6 +1143,170 @@ static void hmi_update(ap_media *m, int state, uint64_t now_ms)
         wlcp_log(WL_WARN, "%s", "hmi: session file not written");
 }
 
+/* ---------------- soft ducking (main loop; IPC.md "Ducking", softduck.h) ---------------- */
+
+#define SD_MIN_Q15 1638u      /* 0.05: the music never goes below this (a phone's volume 0 would read as a pause) */
+#define SD_RAMP_MIN_MS 50u
+#define SD_RAMP_MAX_MS 1000u
+#define SD_RAMP_DEFAULT_MS 250u
+#define SD_LOG_WINDOW_MS 10000u
+#define SD_LOG_LINES 8u       /* soft duck lines per window; the rest are counted and named in the next line */
+
+static void sd_log(ap_media *m, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void sd_log(ap_media *m, const char *fmt, ...)
+{
+    char t[160];
+    va_list ap;
+    uint64_t now = ms_of(ap_now_ns());
+    if (!m->sduck_win_ms || now - m->sduck_win_ms >= SD_LOG_WINDOW_MS) {
+        m->sduck_win_ms = now;
+        m->sduck_lines = 0;
+    }
+    if (++m->sduck_lines > SD_LOG_LINES) {
+        m->sduck_quiet++;
+        return;
+    }
+    va_start(ap, fmt);
+    vsnprintf(t, sizeof t, fmt, ap);
+    va_end(ap);
+    if (m->sduck_quiet)
+        wlcp_log(WL_INFO, "%s (%u soft duck lines left out before)", t, m->sduck_quiet);
+    else
+        wlcp_log(WL_INFO, "%s", t);
+    m->sduck_quiet = 0;
+}
+
+/* the lines left out must not vanish with the last duck: named at the end of one (safety ways back) when no later line did it */
+static void sd_flush(ap_media *m)
+{
+    if (!m->sduck_quiet)
+        return;
+    wlcp_log(WL_INFO, "soft duck: %u lines left out before", m->sduck_quiet);
+    m->sduck_quiet = 0;
+}
+
+static unsigned sd_ramp_ms(unsigned ms) { return !ms ? SD_RAMP_DEFAULT_MS : ms < SD_RAMP_MIN_MS ? SD_RAMP_MIN_MS : ms > SD_RAMP_MAX_MS ? SD_RAMP_MAX_MS : ms; }
+
+/* the duck level (linear 0.05..1.0 from hmi_audio_duck_params, which reads the phone's dB; < 0 = none) -> Q15, clamped to
+   0.05..1.0; none = duck_soft_level */
+static unsigned sd_q15(const ap_conf *c, double vol)
+{
+    unsigned q = vol < 0 ? (c->duck_soft_level * SD_UNITY + 50u) / 100u : (unsigned)(vol * (double)SD_UNITY + 0.5);
+    return q < SD_MIN_Q15 ? SD_MIN_Q15 : q > SD_UNITY ? SD_UNITY : q;
+}
+
+static void sd_send(ap_media *m, unsigned q15, unsigned ramp_ms)
+{
+    struct media_gain g;
+    if (!m->aw.started)
+        return;
+    memset(&g, 0, sizeof g);
+    g.q15 = q15;
+    g.ramp_ms = ramp_ms;
+    g.at_us = us_of(ap_now_ns());
+    if (mw_push(&m->aw, ACMD_GAIN, 0, &g, sizeof g, NULL))
+        wlcp_log(WL_ERROR, "%s", "soft duck: gain command not queued (out of memory)");
+}
+
+static void soft_duck(ap_media *m, unsigned ms, double vol)
+{
+    unsigned q = sd_q15(m->c, vol), r = sd_ramp_ms(ms);
+    sd_log(m, "duck soft (CarPlay music): %.3f over %u ms%s%s", (double)q / SD_UNITY, r,
+           vol < 0 ? " (no usable volume from the phone: duck_soft_level)" : "", m->sduck_on ? " (again while ducked)" : "");
+    m->sduck_on = 1;
+    m->sduck_q15 = q;
+    m->sduck_ms = r;
+    m->sduck_since_ms = ms_of(ap_now_ns());
+    sd_send(m, q, r);
+}
+
+/* the phone's unduck (why NULL), or ours for safety (why set: only while a duck is in force, with the duck's ramp) */
+static void soft_unduck(ap_media *m, unsigned ms, const char *why)
+{
+    unsigned r;
+    if (!m->sduck_on)
+        return;
+    r = why ? m->sduck_ms : sd_ramp_ms(ms);
+    if (why)
+        sd_log(m, "unduck soft (safety: %s) over %u ms", why, r);
+    else
+        sd_log(m, "unduck soft over %u ms", r);
+    m->sduck_on = 0;
+    sd_send(m, SD_UNITY, r);
+    if (why)
+        sd_flush(m);
+}
+
+/* every place that ends a duck for safety: the factory relay's unduck and the soft one, each only when its own duck is in force
+   (hau.ducked / sduck_on), so exactly what the prompt's path did is undone */
+static void duck_safety(ap_media *m, const char *why)
+{
+    hmi_audio_unduck(&m->hau, 0, why, ms_of(ap_now_ns()));
+    soft_unduck(m, 0, why);
+    m->duck_path = MEDIA_DUCK_NONE;
+    sd_flush(m);
+}
+
+static const char *duck_path_name(int p) { return p == MEDIA_DUCK_SOFT ? "soft" : p == MEDIA_DUCK_FACTORY ? "factory" : "none"; }
+
+/* duck_mode = soft: is CarPlay music what the car plays now? (IPC.md "Ducking"). All three must hold:
+   - a music stream (102, or 100 with a media audioType: hmi_audio_kind = media) of the HMI's session is set up;
+   - the phone's own modes do not put main audio at the car (modesChanged resources: audio=car while the car's source plays);
+   - the HMI's last audio grant (wl: "audio granted media", from responseUpdateMainAudioType) is media: wl drops it to none when
+     main audio leaves the phone, when the HMI refuses or does not answer, and when its stand-in goes away.
+   Otherwise *why names the first that failed. */
+static int carplay_music_plays(const ap_media *m, const char **why)
+{
+    int i, music = 0;
+    for (i = 0; i < 3; i++)
+        music |= m->hau_kind[i] == HA_MEDIA && m->hmi_ss && m->hau_ss[i] == m->hmi_ss;
+    if (!music)
+        *why = "no CarPlay music stream";
+    else if (m->modes.audio == MODE_CAR)
+        *why = "main audio at the car (phone's modes)";
+    else if (m->hau.granted != HA_MEDIA)
+        *why = "the HMI's audio grant is not media";
+    else
+        return 1;
+    return 0;
+}
+
+/* duck_mode = soft: the phone's duckAudio / unduckAudio of the HMI's session. A prompt keeps the path it started with until its
+   unduck (or a safety way back), even when music starts or stops meanwhile: undoing must match what was done. */
+static void mixed_duck(ap_media *m, int duck, unsigned ms, double vol)
+{
+    uint64_t now = ms_of(ap_now_ns());
+    if (duck) {
+        int path = m->duck_path;
+        const char *why = "";
+        if (path == MEDIA_DUCK_NONE)
+            path = carplay_music_plays(m, &why) ? MEDIA_DUCK_SOFT : MEDIA_DUCK_FACTORY;
+        if (path == MEDIA_DUCK_SOFT) {
+            soft_duck(m, ms, vol);
+        } else {
+            char vs[16];
+            if (vol < 0)
+                snprintf(vs, sizeof vs, "-");
+            else
+                snprintf(vs, sizeof vs, "%.3f", vol);
+            sd_log(m, "duck factory (car source): %u %s to the HMI (%s)", ms, vs,
+                   m->duck_path == MEDIA_DUCK_FACTORY ? "again while ducked" : why);
+            hmi_audio_duck(&m->hau, ms, vol, now);
+        }
+        m->duck_path = m->duck_last = path;
+        m->sduck_since_ms = now;
+        return;
+    }
+    if (m->duck_path == MEDIA_DUCK_SOFT)
+        soft_unduck(m, ms, NULL);
+    else if (m->duck_path == MEDIA_DUCK_FACTORY) {
+        sd_log(m, "unduck factory (car source): %u to the HMI", ms);
+        hmi_audio_unduck(&m->hau, ms, NULL, now);
+    } else
+        sd_log(m, "unduck over %u ms: no duck in force, nothing to do", sd_ramp_ms(ms));
+    m->duck_path = MEDIA_DUCK_NONE;
+}
+
 /* the main audio wants of the open streams 100 and 102 to the HMI (hmi_audio.h) */
 static void hau_sync(ap_media *m)
 {
@@ -1466,6 +1658,10 @@ static void cb_session_start(void *ctx, ap_session *ss)
 {
     ap_media *m = ctx;
     uint64_t now = ms_of(ap_now_ns());
+    /* a duck belongs to the HMI session it was made for: the new session must not open at that duck's gain (the old session's
+       101 teardown / end is skipped as not-HMI once hmi_ss moves). Exactly the path taken is undone. */
+    if (m->duck_path != MEDIA_DUCK_NONE || m->hau.ducked)
+        duck_safety(m, "new session");
     m->hmi_ss = ss;
     modes_reset(&m->modes);
     hmi_new_id(&m->hmi, now);
@@ -1496,8 +1692,9 @@ static void cb_session_end(void *ctx, ap_session *ss)
     m->hmi_ss = NULL;
     modes_reset(&m->modes);
     memset(m->hau_kind, 0, sizeof m->hau_kind);
+    memset(m->hau_ss, 0, sizeof m->hau_ss);
     hau_sync(m);
-    hmi_audio_unduck(&m->hau, 0, "session end", ms_of(ap_now_ns()));
+    duck_safety(m, "session end");
 }
 
 static int is_audio(unsigned t) { return t == AP_ST_MAIN_AUDIO || t == AP_ST_ALT_AUDIO || t == AP_ST_MAIN_HIGH_AUDIO; }
@@ -1522,6 +1719,7 @@ static void cb_stream_setup(void *ctx, ap_session *ss, const ap_stream *st)
         unsigned before = m->hau.sent;
         int k = hmi_audio_kind(st->type, st->audio_type);
         m->hau_kind[st->type - 100] = k;
+        m->hau_ss[st->type - 100] = ss;
         hau_sync(m);
         if (k > HA_NONE && (before & (1u << k)))
             hmi_audio_stream_started(&m->hau, k, ms_of(ap_now_ns()));
@@ -1616,10 +1814,13 @@ static void cb_stream_teardown(void *ctx, ap_session *ss, const ap_stream *st)
         if (i >= 0)
             audio_close(m, i, "teardown");
         m->hau_kind[st->type - 100] = HA_NONE;
+        m->hau_ss[st->type - 100] = NULL;
         hau_sync(m);
         /* the prompt stream ended without its unduckAudio (or before it): the car's audio must not stay lowered */
         if (st->type == AP_ST_ALT_AUDIO && ss == m->hmi_ss)
-            hmi_audio_unduck(&m->hau, 0, "stream 101 teardown", ms_of(ap_now_ns()));
+            duck_safety(m, "stream 101 teardown");
+        /* soft: a music stream's gain stage ends with the stream; the duck state stays (a new 102 opens at the ducked gain) and
+           ends by the unduck, the 101 teardown, the session end, shutdown or duck_soft_max_ms */
     }
 }
 
@@ -1829,7 +2030,13 @@ int media_init(ap_media *m, const ap_conf *c, char *err, size_t errcap)
     hmi_init(&m->hmi, c->hmi_session_path, c->hmi_request_path, c->hmi_refresh_ms);
     hmi_set_hint_path(&m->hmi, c->hmi_hint_path);
     hmi_audio_init(&m->hau, c->hmi_audio_port, c->hmi_refresh_ms);
-    m->hau.duck_relay = c->duck_relay;
+    m->duck_mode = ap_conf_duck_mode(c);
+    m->hau.duck_relay = m->duck_mode != AP_DUCK_OFF; /* off: no duck datagram ever goes to the HMI; soft: only for the car's source */
+    wlcp_log(WL_INFO, "ducking: %s%s", ap_duck_mode_name(m->duck_mode),
+             !c->duck_relay ? " (duck_relay = no)" :
+             m->duck_mode == AP_DUCK_SOFT ? " (CarPlay music playing: airplayd lowers it, nothing to the HMI; else the car's source: "
+                                           "relayed to the HMI, connection 155)" :
+             m->duck_mode == AP_DUCK_FACTORY ? " (relayed to the HMI: connection 155)" : " (logged only)");
     m->cb.ctx = m;
     m->cb.session_start = cb_session_start;
     m->cb.stream_setup = cb_stream_setup;
@@ -1865,8 +2072,9 @@ void media_shutdown(ap_media *m, const char *why)
         m->hmi_ss = NULL;
     }
     memset(m->hau_kind, 0, sizeof m->hau_kind);
+    memset(m->hau_ss, 0, sizeof m->hau_ss);
     hau_sync(m);
-    hmi_audio_unduck(&m->hau, 0, why, ms_of(ap_now_ns()));
+    duck_safety(m, why);
 }
 
 /* all threads at once under one deadline (MEDIA_STOP_MS): the supervisor sends SIGKILL 5 s after SIGTERM. The thread lines are
@@ -1978,22 +2186,33 @@ void media_phone_command(ap_media *m, ap_session *ss, const char *type, const bp
         /* a navigation prompt (stream 101) starts / ends: the factory receiver calls the HMI's duckAudio / unduckAudio, which
            lowers the car's own audio under the prompt (IPC.md "Ducking"); ours goes through the HMI package */
         unsigned ms;
-        double vol;
-        int duck = type[0] == 'd';
-        hmi_audio_duck_params(d, params, &ms, &vol);
-        if (duck && vol >= 0)
-            wlcp_log(WL_INFO, "/command duckAudio durationMs=%u volume=%.3f", ms, vol);
-        else
-            wlcp_log(WL_INFO, "/command %s durationMs=%u%s", type, ms, duck ? " volume=(none)" : "");
+        double vol, raw;
+        int how, duck = type[0] == 'd';
+        hmi_audio_duck_params(d, params, &ms, &vol, &raw, &how);
+        if (duck) { /* volume in dB (IPC.md "Ducking"): "-20.0 dB (level 0.100)" */
+            char vt[64];
+            hmi_audio_duck_vol_text(raw, how, vol, vt, sizeof vt);
+            wlcp_log(WL_INFO, "/command duckAudio durationMs=%u volume=%s", ms, vt);
+            if (how == HA_VOL_LINEAR && !m->duck_lin_logged) {
+                m->duck_lin_logged = 1;
+                wlcp_log(WL_WARN, "/command duckAudio: volume %.3f read as linear (the phone sends dB; logged once)", raw);
+            }
+        } else
+            wlcp_log(WL_INFO, "/command %s durationMs=%u", type, ms);
         if (ss != m->hmi_ss) {
             wlcp_log(WL_INFO, "/command %s: not the HMI's session, not relayed", type);
             return;
         }
+        if (m->duck_mode == AP_DUCK_SOFT) { /* CarPlay music: airplayd lowers it; the car's own source: the factory relay */
+            mixed_duck(m, duck, ms, vol);
+            return;
+        }
         if (!m->hau.duck_relay)
             return;
-        if (duck)
+        if (duck) {
+            m->duck_last = MEDIA_DUCK_FACTORY;
             hmi_audio_duck(&m->hau, ms, vol, ms_of(ap_now_ns()));
-        else
+        } else
             hmi_audio_unduck(&m->hau, ms, NULL, ms_of(ap_now_ns()));
     }
 }
@@ -2111,6 +2330,11 @@ void media_tick(ap_media *m, uint64_t now_ns)
         stuck_check(m, i, now_ns);
     hmi_tick(&m->hmi, now_ms);
     hmi_audio_tick(&m->hau, now_ms);
+    if (m->duck_path != MEDIA_DUCK_NONE && now_ms - m->sduck_since_ms >= m->c->duck_soft_max_ms) {
+        char why[48];
+        snprintf(why, sizeof why, "no unduck within %u ms", m->c->duck_soft_max_ms);
+        duck_safety(m, why); /* the prompt's own path: the soft gain back to 1.0, or our unduck to the HMI */
+    }
     if (now_ms - m->hmi_last_poll_ms >= 500)
         media_hmi_poll(m, now_ns);
     if (m->st.on && now_ns >= m->st.next_ns) {
@@ -2134,7 +2358,26 @@ int media_timeout_ms(const ap_media *m, uint64_t now_ns)
     h = hmi_audio_timeout_ms(&m->hau, ms_of(now_ns));
     if (h >= 0 && h < t)
         t = h;
+    if (m->duck_path != MEDIA_DUCK_NONE) {
+        uint64_t due = m->sduck_since_ms + m->c->duck_soft_max_ms, now_ms = ms_of(now_ns);
+        h = due <= now_ms ? 0 : (int)(due - now_ms);
+        if (h < t)
+            t = h;
+    }
     return t;
+}
+
+int media_test_audio_gain(ap_media *m, unsigned type, unsigned *q15)
+{
+    int i;
+    for (i = 0; i < MEDIA_AUDIO_SLOTS; i++)
+        if (m->art[i] && m->art[i]->type == type) {
+            if (!m->art[i]->gsink)
+                return 0;
+            *q15 = sd_sink_target(m->art[i]->gsink);
+            return 1;
+        }
+    return -1;
 }
 
 int media_settle(ap_media *m, unsigned wait_ms)
@@ -2232,7 +2475,9 @@ void media_status(ap_media *m, char *out, size_t cap)
         cl = m->stuck_c ? "stuck" : cluster_producer_state_name(m->cpub.state);
         mw_unlock(&m->cw);
     }
-    snprintf(out, cap, "session=%s %s video=%s cluster=%s audio=%s mic=%s %s",
+    snprintf(out, cap, "session=%s %s video=%s cluster=%s audio=%s mic=%s %s duck=%s ducked=%s duckpath=%s",
              m->hmi.state == HMI_UP ? "up" : m->hmi.state == HMI_OFFERED ? "offered" : "none", modes, video, cl, k ? au : "none",
-             mic_on ? "on" : "off", ha);
+             mic_on ? "on" : "off", ha, ap_duck_mode_name(m->duck_mode),
+             (m->duck_mode == AP_DUCK_SOFT ? m->duck_path != MEDIA_DUCK_NONE : m->hau.ducked) ? "on" : "off",
+             duck_path_name(m->duck_last));
 }

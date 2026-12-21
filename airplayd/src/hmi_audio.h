@@ -62,14 +62,26 @@ void hmi_audio_tick(hmi_audio *a, uint64_t now_ms);
 int hmi_audio_timeout_ms(const hmi_audio *a, uint64_t now_ms); /* -1 none */
 /* ctl "audio granted KIND [SEQ]". 0 or -1 (kind). */
 int hmi_audio_granted(hmi_audio *a, const char *kind, const char *seq);
+/* duckAudio volume: the phone sends it in dB (iOS: -20.0 = 0.1; Apple's reference receiver and LIVI take 10^(dB/20)), see
+   IPC.md "Ducking". How it was read (*how of hmi_audio_duck_params): */
+enum {
+    HA_VOL_NONE = 0, /* absent or not a number: level -1 (duck_soft_level / "-") */
+    HA_VOL_DB,       /* v <= 0: dB, level 10^(v/20) clamped to HA_DUCK_FLOOR..1.0; 0 dB = unchanged (1.0) */
+    HA_VOL_LINEAR,   /* 0 < v <= 1: not dB, taken as a linear level (clamped to HA_DUCK_FLOOR..1.0) */
+    HA_VOL_INVALID   /* v > 1: neither; level -1 as if absent */
+};
+#define HA_DUCK_FLOOR 0.05 /* the lowest level a duck asks for (a lower one would read as a pause) */
 /* duckAudio / unduckAudio params (dict): durationMs (integer or real, clamped to 0..60000, absent 0) and volume (real or
-   integer, clamped to 0..1; absent or not a number: -1). Returns 1 when params is a dict, else 0 (*ms 0, *vol -1). */
-int hmi_audio_duck_params(const bp_doc *d, bp_obj params, unsigned *ms, double *vol);
+   integer, read as above): *vol = the linear level (HA_DUCK_FLOOR..1.0, or -1 = none). raw (the number the phone sent, NAN
+   when absent) and how (HA_VOL_*) may be NULL. Returns 1 when params is a dict, else 0 (*ms 0, *vol -1, NONE). */
+int hmi_audio_duck_params(const bp_doc *d, bp_obj params, unsigned *ms, double *vol, double *raw, int *how);
+/* the volume for the log: "-20.0 dB (level 0.100)", "0.250 linear (level 0.250)", "5.000 invalid (none)", "(none)" */
+void hmi_audio_duck_vol_text(double raw, int how, double vol, char *out, size_t cap);
 /* the phone's duckAudio: "duck MS VOL" (vol < 0: "-"), the duck is outstanding. Nothing with duck_relay 0. */
 void hmi_audio_duck(hmi_audio *a, unsigned ms, double vol, uint64_t now_ms);
 /* why NULL: the phone's unduckAudio, always relayed ("unduck MS"). why set (teardown, session end, exit): only while a duck
    is outstanding, with the duck's durationMs. Nothing with duck_relay 0. */
 void hmi_audio_unduck(hmi_audio *a, unsigned ms, const char *why, uint64_t now_ms);
-/* "hmiaudio=media,phone/media hmi=started duck=off" (duck=on while a duck is outstanding) */
+/* "hmiaudio=media,phone/media hmi=started" (the duck state is in media_status: "duck=soft|factory|off ducked=on|off") */
 void hmi_audio_format(const hmi_audio *a, char *out, size_t cap);
 #endif

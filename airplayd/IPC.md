@@ -247,7 +247,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
 | `modes screen\|audio take\|untake\|borrow\|unborrow [user\|nice]` | `changeModes` for that resource; the optional word is the HMI's transfer priority (`user` → transferPriority 500 userInitiated, `nice` → 100 niceToHave); without it a take is 100 and a borrow 500 (as before). Constraints unchanged (take: take/borrow/unborrow 100; borrow: unborrow 500) |
 | `hid touch\|knob\|media\|telephony HEX` | `hidSendReport` with these report bytes (diagnostics) |
-| `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped duck=on\|off` |
+| `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped duck=soft\|factory\|off ducked=on\|off duckpath=soft\|factory\|none` (`duck` = the mode in force, `ducked` = a duck in force now, `duckpath` = the path the last duck took, section "Ducking") |
 | `audio granted KIND [SEQ]` | nothing (from `wl`, accepted without a session): the HMI's audio grant, KIND `media`, `alert`, `phone`, `speech` or `none`; logged, in `status` |
 | `audio want KIND on\|off` | nothing (tests, diagnostics): a want added to those of the streams, sent to `wl` like them |
 | `hmi start W H` / `hmi stop` | nothing (from `wl`, accepted without a session): the HMI called `startService` on the stand-in (its canvas W × H) / the stand-in was withdrawn; logged, in `status` |
@@ -354,24 +354,120 @@ same through the HMI package (`src/hmi_audio.h`):
 
 ## Ducking (navigation prompts)
 
-When a navigation prompt starts (stream 101, alternate audio, played on the alert channel) the phone sends `POST /command`
-`duckAudio` with params `durationMs` and `volume`, and `unduckAudio` (`durationMs`) when it ends. The factory receiver passes
-them to the HMI (DSICarplayListener `duckAudio(int durationMs, double volume)` / `unduckAudio(int durationMs)`; the factory
-HMI then opens / releases its audio connection 155, which lowers the car's own audio; it does not use the two values). airplayd
-does the same through the HMI package, on the audio source port (`src/hmi_audio.h`), with `duck_relay = yes` (the default):
+When a navigation prompt starts (stream 101, alternate audio, played on the alert channel ANN3) the phone sends `POST /command`
+`duckAudio` with params `durationMs` and `volume`, and `unduckAudio` (`durationMs`) when it ends. airplayd logs both
+(`/command duckAudio durationMs=500 volume=-20.0 dB (level 0.100)`, `/command unduckAudio durationMs=..`) and acts on them by
+`duck_mode`.
+
+The `volume` is in dB, not a linear gain: iOS sends `durationMs = 500`, `volume = -20.0` and Apple's reference receiver ramps
+the main audio to 0.1 (luka-mib2q, an Audi MHI2Q CarPlay project: its notes say iOS sends volume -20.0 dB); LIVI computes the level as
+10^(volume/20) clamped to 0..1 (LIVI, github.com/f-io/LIVI, livi-cp stack/commands.rs); hypercar sends
+-12.0. Until the RC after v2.2.2 airplayd clamped it as linear 0..1, so -20 became 0 and the soft duck went to its floor 0.05
+(music nearly silent). airplayd reads it as the level (`hmi_audio_duck_params`, `src/hmi_audio.h`):
+
+| `volume` from the phone | level | log `volume=` |
+|---|---|---|
+| < 0 | 10^(v/20) clamped to 0.05..1.0 (-20 → 0.100, -12 → 0.251, -144 or -inf → 0.05) | `-20.0 dB (level 0.100)` |
+| 0 | 1.0: 0 dB means no lowering asked for (Apple's semantics: unchanged), not "no value" | `0.0 dB (level 1.000)` |
+| 0 < v ≤ 1 | v as a linear level (clamped to 0.05..1.0); not what iOS sends, kept for robustness, named once per run (WARN `/command duckAudio: volume 0.250 read as linear (the phone sends dB; logged once)`) | `0.250 linear (level 0.250)` |
+| > 1, not a number, absent | none: soft uses `duck_soft_level`, the factory relay sends `-` | `5.000 invalid (none)` / `(none)` |
+
+Everything after this point (soft gain, factory datagram, logs, status) works with the level, never with the raw dB.
+
+| `duck_mode` | what happens |
+|---|---|
+| `soft` (default since the RC after v2.2.2) | mixed, chosen per prompt (below): while CarPlay music plays airplayd lowers its own music and nothing goes to the HMI (connection 155 not used); otherwise (the car's own source) the prompt is relayed to the HMI as with `factory`, so the car's source is muted for it |
+| `factory` | relayed to the HMI package, which calls the factory `duckAudio` / `unduckAudio` (exactly v2.2.2; on this VW the factory path pauses the music briefly, car test 2026-12-20) |
+| `off` | only logged |
+
+`duck_relay` (v2.2.2's switch) still works: `duck_relay = no` means `off` whatever `duck_mode` says; `yes` (the default) leaves
+the choice to `duck_mode`. airplayd logs the mode in force at start: `ducking: soft|factory|off (...)`. A command of a session
+the HMI does not follow is logged and not acted on, in every mode. `status` shows `duck=soft|factory|off ducked=on|off
+duckpath=soft|factory|none` (`duckpath` = the path the last duck took, `none` before the first).
+
+### The choice in soft mode
+
+Why mixed: the factory relay (connection 155) is what mutes the car's own source (FM radio, USB, car Bluetooth) for a CarPlay
+prompt (car test 2026-12-20: radio muted for the prompt, then back), but with CarPlay music it pauses the music briefly. A
+pure soft duck would leave the radio playing at full level under the prompt (a regression against v2.2.2). So at each
+`duckAudio` of the session the HMI follows, airplayd asks whether CarPlay music is what the car plays now; all three must hold:
+
+1. a music stream of that session is set up: 102, or 100 with a media audioType (`hmi_audio_kind` = media; the same streams
+   the soft gain lowers);
+2. the phone's own modes (`modesChanged`) do not put main audio at the car (`audio=car` while the car's source plays);
+3. the HMI's last audio grant (`audio granted media` from `wl`, its `responseUpdateMainAudioType`) is media. This is the best
+   signal airplayd has for "the car gave CarPlay the main audio": `wl` drops it to `none` when main audio leaves the phone,
+   when the HMI refuses or does not answer within 5 s, and when its stand-in goes away; a call (`phone`) or Siri (`speech`)
+   holding main audio is not media either. (The `want media` airplayd sends is only its own request, not the car's answer.)
+
+Yes: the soft path (below), log `duck soft (CarPlay music): ...`, no datagram. No: the factory path (as `factory`), log
+`duck factory (car source): <ms> <volume|-> to the HMI (<first condition that failed>)`, then `hmi audio: duck ...`.
+
+A prompt keeps the path it started with until it ends: a second `duckAudio` while ducked goes the same way (`(again while
+ducked)`), the `unduckAudio` undoes that path only (`unduck soft over ..` or `unduck factory (car source): <ms> to the HMI`
+then `hmi audio: unduck ..`), so music starting or stopping in the middle of a prompt never leaves a factory duck without
+its unduck or a soft gain low. The next prompt chooses again. An `unduckAudio` with no duck in force does nothing (`unduck
+over <ms> ms: no duck in force, nothing to do`; no datagram, `wl` would ignore it anyway). Safety ways back (101 teardown,
+session end, shutdown/exit, `duck_soft_max_ms` after a duck without its unduck) end the duck on its own path: the gain back
+to 1.0, or airplayd's own `unduck <the duck's ms>` to the HMI (`wl` also has its own 20 s timer).
+
+### Soft path (duck_mode = soft, CarPlay music plays)
+
+- Which audio: the music path only, i.e. stream 102 (buffered media, AAC-LC) and stream 100 when its audioType is media (not
+  `telephony`, `speechRecognition` or `alert`; `hmi_audio_kind` = media). Never the prompt itself (101, ANN3), calls (TEL2) or
+  Siri (ANN4). With `factory` or `off` the music path has no gain stage at all (as v2.2.2).
+- `duckAudio`: the music goes to the level read from the phone's `volume` (dB, above; clamped to 0.05..1.0; absent or invalid: `duck_soft_level` percent,
+  default 25) in a linear ramp over `durationMs` (clamped to 50..1000 ms; absent or 0: 250 ms). Log `duck soft (CarPlay music):
+  <gain> over <ms> ms` (with `(no usable volume from the phone: duck_soft_level)` / `(again while ducked)`). A duck while ducked retargets from
+  the gain the music has at that moment (no jump).
+- `unduckAudio`: back to 1.0 over its `durationMs` (same clamp). Log `unduck soft over <ms> ms`.
+- Safety (the music must never stay low): back to 1.0, with the duck's ramp, at the teardown of stream 101 of that session,
+  at the session end, when the media side shuts down (exit), and `duck_soft_max_ms`
+  (default 20000, 1000..600000) after a duck without an unduck. Log `unduck soft (safety: <reason>) over <ms> ms`. A music
+  stream's teardown does not end the duck: the gain stage dies with its stream, the duck state stays, and a new stream 102
+  (re-SETUP during a prompt) opens at the duck's gain and comes back with the unduck (a new one outside a duck starts at 1.0). There is no FLUSH handling in airplayd to hook
+  (the phone's FLUSH changes nothing in the relay), so no flush path exists.
+- The duck lines of soft mode (both paths) are limited to 8 per 10 s; the rest are counted and named in the next line
+  (`(N soft duck lines left out before)`; counts still open when a duck ends for safety are named in a line of their own). At a music stream's close: `audio: stream N soft duck: <frames> frames lowered,
+  gain at close <q15>/32768` (only when something was lowered).
+- `duck_soft_level`, `duck_soft_max_ms` and `duck_mode` are in the tuning overlay (`tune_path`), so they can be changed without a
+  card (the overlay is applied before the media start reads `duck_mode`). `duck_relay = no` (config only) still wins: `off`,
+  whatever the overlay says.
+
+Where the gain is applied and when it is heard (`src/softduck.h`): the jitter buffer holds the music for its latency (1000 ms
+for 102) as packets, before decoding; the relay decodes a packet when it is due for play-out and hands the PCM, with that due
+time, to the stream's sink. The gain stage sits in front of that sink (nvaudio MPL5): it changes the samples at the hand-off
+from the relay to the nvaudio writer, never audio that is already queued. A change carries the main loop's time of the command
+and starts at the first frame due at or after it (sample exact inside a block as it is handed over), so the 1000 ms of the jitter
+buffer adds no delay to the duck. It is not sample-aligned at play-out: after the hand-off come our nvaudio sample ring
+(normally near empty, at most `ring_ms`, default 500 ms) and libnvaudio's own queue (`fragments` x `fragment_frames` of the
+connection, in the stream's close line). The prompt (stream 101) goes through a similar sink, so the relative alignment of music
+and prompt should hold; the absolute delay is not measured.
+The prompt itself is held at least `alt_audio_min_ms` (150) in its own jitter buffer before ANN3, so the music starts going
+down about 100 ms or more before the prompt is heard, and the ramp (the phone's `durationMs`) ends near its start. The gain is
+fixed point (Q15 per frame, int32 multiply, symmetric rounding), at most 1.0 (never louder, no clipping possible), changes by
+one ramp step per frame (no click); at 1.0 with nothing pending the block passes untouched (no copy).
+
+### Factory (duck_mode = factory)
+
+The factory receiver passes the two commands to the HMI (DSICarplayListener `duckAudio(int durationMs, double volume)` /
+`unduckAudio(int durationMs)`; the factory HMI then opens / releases its audio connection 155; it does not use the two
+values). airplayd does the same through the HMI package, on the audio source port (`src/hmi_audio.h`):
 
 - `WLAUDIO 1 <seq> duck <durationMs> <volume>`: the phone's `duckAudio` of the session the HMI follows. `durationMs` as an
-  integer (clamped to 0..60000, absent 0), `volume` with three decimals (clamped to 0..1) or `-` when the phone sent none.
+  integer (clamped to 0..60000, absent 0), `volume` = the linear level read from the phone's dB (above) with three decimals
+  (0.050..1.000; iOS -20 dB → `0.100`) or `-` when the phone sent none or an invalid one. The format is unchanged since
+  v2.2.2 (then it was the raw value clamped to 0..1, so iOS's -20 went out as `0.000`); `wl` accepts any 0..1 value and the
+  factory HMI uses neither number.
 - `WLAUDIO 1 <seq> unduck <durationMs>`: the phone's `unduckAudio` (always relayed; `wl` ignores an unduck while not ducked),
   and airplayd's own while a duck is outstanding: at the teardown of stream 101 of that session, at the session end and when
   the media side shuts down or airplayd exits (then with the duck's `durationMs`).
 - `<seq>` is the same counter as the `want` datagrams. Nothing is answered and nothing is repeated: `wl` undoes a duck itself
   when its stand-in goes away and 20 s after a duck without an unduck (hmi/DESIGN.md "Ducking").
-- airplayd logs `/command duckAudio durationMs=.. volume=..` (or `/command unduckAudio durationMs=..`) and
-  `hmi audio: duck|unduck ...`; `status` shows `duck=on|off`. With `duck_relay = no` the commands are only logged. A command
-  of a session the HMI does not follow is logged and not relayed. [unverified: whether connection 155 ducks or mutes the car's
-  audio; car test]
-- An older `wl` ignores the two datagrams (it refuses any verb but `want` and `wants`).
+- airplayd logs `hmi audio: duck|unduck ...`. Car test 2026-12-20: connection 155 pauses CarPlay music briefly on this VW
+  (as wired CarPlay) and mutes the car's own radio for the prompt.
+- An older `wl` ignores the two datagrams (it refuses any verb but `want` and `wants`). In `off` no duck datagram is ever sent;
+  in `soft` only on the factory path (the car's own source, above).
 
 ## Screen and event connections
 
@@ -511,10 +607,14 @@ is logged and never stops the daemon. On other systems nothing is set and one li
 - `tune_path` (default `/mnt/persist/wlcp/airplayd-tune.conf`, "" = off): read once at start after the config and the `-o`
   overlays (`airplayd -n` does not read it). Only `prio_main`, `prio_video_thread`, `prio_cluster`, `prio_audio`,
   `prio_audio_writer`, `prio_audio_reader` (at most 30 each), `audio_latency_ms`, `audio_jitter_ms`, `alt_audio_min_ms`, `call_audio_min_ms`, `music_servo_max_ppm`, `keyframe_min_ms`,
-  `alt_keyframe_frames`, `queue_max_age_ms`, `main_keyframe_frames`, `main_fps`, `alt_fps` and `cluster_owner_idle_ms` are taken: `tuning overlay applied: key=value key=value ...` (all numbers, none private). Other keys:
+  `alt_keyframe_frames`, `queue_max_age_ms`, `main_keyframe_frames`, `main_fps`, `alt_fps`, `cluster_owner_idle_ms`, `duck_soft_level`, `duck_soft_max_ms` and `duck_mode` (`soft`, `factory` or `off`; a bad value damages the file like any bad value) are taken: `tuning overlay applied: key=value key=value ...` (all numbers, none private). Other keys:
   `tuning overlay: keys not tunable there, ignored: <names>` (never their values). Only a regular file is read, opened without
   blocking. A damaged file (a bad value, a priority above 30, a line without `=`, a line too long, more than 4 KB, not a regular
   file, or a result that does not validate) changes nothing: `tuning overlay ignored, nothing of it applied (<why>)`.
+  The WL card's buttons "WL ducking: soft / factory / off" (`wlcp.sh duck MODE`) edit only the `duck_mode` line of this file
+  (soft = the line removed; every other line kept byte for byte; refused when the file is already damaged in a way the script
+  can see) and take effect at airplayd's next start ("WL Reset Wireless CarPlay" or a unit restart). The host test tool
+  `build/bplist_tool tune CONF TUNE` applies an overlay exactly as here and prints the ducking mode in force.
 - `stats_log_path` (default `/mnt/ota/wlcp/logs/airplayd-stats.log`, "" = off; moves to `.1` at `stats_log_kb`, 16, so
   32 KB in all; not written while its directory has less than `log_floor_kb`, 1024, free): per session a
   `session <id> start` line, one line every `stats_log_interval_s` (10) with video frames received / decoded / dropped / stale,

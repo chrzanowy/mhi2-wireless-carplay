@@ -69,7 +69,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "79e925440a483ac831f25e0e47ae526ab4c916969994c8dd67290ad577d2440d", 896996)
+PINNED_AIRPLAYD = ("airplayd", "df4ca1d3bba54ff5ec93a04fa533701dbbfd5259e641f59447dacf7278f9c2dd", 903836)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
@@ -505,10 +505,18 @@ def menu_entries(auto_fw=True, mac=False):
         if name == "auto-fw" and not auto_fw:
             continue
         m.append(("sw-" + name, "switch " + name, "WL switch %s on/off (toggles /mnt/persist/wlcp/%s; shows every switch)" % (name, f)))
+    m += [("duck-" + mode, "duck " + mode, label) for mode, label in DUCK_BUTTONS]
     return m
 
 
-MENU_NOTES = ("Wireless CarPlay: one install button (from zero or over any earlier WL install), status, reset, logs, switches, telnet over Wi-Fi, uninstall.",
+# the ducking mode of airplayd (user decision 2026-12-21): one button per mode, "wlcp.sh duck MODE" edits the line duck_mode of
+# the tuning overlay (TUNE_PATH); airplayd reads it at its next start (WL Reset Wireless CarPlay or the next unit restart)
+DUCK_BUTTONS = (("soft", "WL ducking: soft - lower music under prompts (default; from the next WL Reset or restart)"),
+                ("factory", "WL ducking: factory - v2.2.2, music pauses (from the next WL Reset or restart)"),
+                ("off", "WL ducking: off - no ducking (from the next WL Reset or restart)"))
+
+
+MENU_NOTES = ("Wireless CarPlay: one install button (from zero or over any earlier WL install), status, reset, logs, switches, ducking mode, telnet over Wi-Fi, uninstall.",
               "Nothing is written to this card. Logs stay on the unit: WL save logs; the service card (mode logs) copies them.",
               "Photograph each result. Black screen or no Bluetooth: the rescue card (service card, mode rescue).")
 MENU_SCRIPT_DIR = "/net/mmx/fs/sda0/wlcp/menu/"

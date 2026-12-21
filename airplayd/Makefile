@@ -28,7 +28,7 @@ VLAX   := -std=c99 -Wall -Wextra -Wno-unused-parameter
 INC    := -I$(HERE)src -I$(PAIR) -I$(WLCPD) -I$(SODIUM)/include -I$(CLU)/src -I$(VEND) -I$(AUD)/src -I$(CODECS)/include/opus \
           -I$(CODECS)/include/faad
 SRC    := bplist rtsp timing ap_conf ap_net ap_ident appfiles guard presence info events iaps setup ctrl_conn hid modes h264 video video_file video_nvss \
-          hmi_ipc hmi_audio media ctl prio tlog mworker statlog
+          hmi_ipc hmi_audio softduck media ctl prio tlog mworker statlog
 PSRC   := tlv8 bn srp pcrypto pair frame authsetup screen audio
 CSRC   := cluster_rx cluster_producer
 ASRC   := relay jitter codec codec_faad codec_opus codec_nvmedia sink resample stretch mic wav sink_nvaudio

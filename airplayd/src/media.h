@@ -81,7 +81,18 @@
 #define MEDIA_RELEASE_MS 500  /* yield: the bounded wait for the threads to give back decoder, ring owner and audio */
 
 /* commands of the media threads (MW_DATA = stream bytes; tests name them for media_test_item_hook) */
-enum { MEDIA_VCMD_START = 1, MEDIA_VCMD_END, MEDIA_CCMD_START, MEDIA_CCMD_DETACH, MEDIA_CCMD_STOP, MEDIA_ACMD_OPEN, MEDIA_ACMD_CLOSE };
+enum { MEDIA_VCMD_START = 1, MEDIA_VCMD_END, MEDIA_CCMD_START, MEDIA_CCMD_DETACH, MEDIA_CCMD_STOP, MEDIA_ACMD_OPEN, MEDIA_ACMD_CLOSE,
+       MEDIA_ACMD_GAIN };
+
+/* duck_mode = soft, the path of one navigation prompt (IPC.md "Ducking"): CarPlay music plays -> soft gain only; anything else
+   (the car's own source) -> the factory relay to the HMI */
+enum { MEDIA_DUCK_NONE = 0, MEDIA_DUCK_SOFT, MEDIA_DUCK_FACTORY };
+/* soft ducking: the gain command to the audio thread (MEDIA_ACMD_GAIN, softduck.h) */
+struct media_gain {
+    unsigned q15;             /* the music gain to go to (32768 = 1.0) */
+    unsigned ramp_ms;         /* over this long */
+    int64_t at_us;            /* from the first frame due at or after this time (the main loop's monotonic clock) */
+};
 
 /* the main loop's view of an audio stream */
 typedef struct {
@@ -229,7 +240,17 @@ typedef struct ap_media {
     ap_modes modes;
     hmi_ipc hmi;
     hmi_audio hau;            /* audio source exchange with the HMI (hmi_audio.h) */
+    int duck_mode;            /* AP_DUCK_* in force (ap_conf_duck_mode) */
+    int duck_path;            /* soft mode: the path of the duck in force (MEDIA_DUCK_*; NONE = no duck), kept until its unduck */
+    int duck_last;            /* the path the last duck took (any mode; "duckpath=" in status) */
+    int duck_lin_logged;      /* a duckAudio volume in 0..1 (not dB) was named once ("read as linear") */
+    int sduck_on;             /* soft: a duck is in force (no unduck yet) */
+    unsigned sduck_q15, sduck_ms; /* its gain and ramp */
+    uint64_t sduck_since_ms;  /* when it came (duck_soft_max_ms runs from here) */
+    uint64_t sduck_win_ms;    /* soft duck log lines: the 10 s window, lines in it, lines left out */
+    unsigned sduck_lines, sduck_quiet;
     int hau_kind[3];          /* the want of streams 100, 101, 102 (HA_*) */
+    const ap_session *hau_ss[3]; /* the session of each of them (soft mode's choice: a music stream of the HMI's session) */
     ap_session *hmi_ss;
     uint64_t hmi_last_poll_ms;
     unsigned oem_ui;          /* requestUI commands of the phone (its OEM icon tapped): "oemui=" in the session file */
@@ -271,6 +292,9 @@ void media_note_input(ap_media *m, uint64_t delay_ns);
 void media_note_loop(ap_media *m, uint64_t busy_ns);
 /* statistics: a touch-down from the HMI reached us at now_ns ("touch_ms" of the statistics line) */
 void media_note_touch_down(ap_media *m, uint64_t now_ns);
+/* tests (after media_settle): the soft duck gain stage of the audio stream of that type: -1 no such stream on the audio thread,
+   0 none (not music, or duck_mode is not soft), 1 = it has one, its target gain (Q15, 32768 = 1.0) in *q15 */
+int media_test_audio_gain(ap_media *m, unsigned type, unsigned *q15);
 /* tests: wait until the threads' queues are empty and they are idle (0), or -1 after wait_ms */
 int media_settle(ap_media *m, unsigned wait_ms);
 /* The per-stream audio part of the 10-s statistics line (no leading space, ends with " |"):

@@ -2,6 +2,7 @@
 /* The audio source exchange with the HMI package, see hmi_audio.h and IPC.md. */
 #include "hmi_audio.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -174,24 +175,56 @@ void hmi_audio_format(const hmi_audio *a, char *out, size_t cap)
     for (k = 1; k < HA_KINDS; k++)
         if (w & (1u << k))
             n += (size_t)snprintf(list + n, sizeof list - n, "%s%s", n ? "," : "", NAMES[k]);
-    snprintf(out, cap, "hmiaudio=%s/%s hmi=%s duck=%s", n ? list : "none", NAMES[a->granted], a->hmi_started ? "started" : "stopped",
-             a->ducked ? "on" : "off");
+    snprintf(out, cap, "hmiaudio=%s/%s hmi=%s", n ? list : "none", NAMES[a->granted], a->hmi_started ? "started" : "stopped");
 }
 
 /* ---- navigation prompt ducking (IPC.md "Ducking") ---- */
 
-int hmi_audio_duck_params(const bp_doc *d, bp_obj params, unsigned *ms, double *vol)
+int hmi_audio_duck_params(const bp_doc *d, bp_obj params, unsigned *ms, double *vol, double *raw, int *how)
 {
-    double v;
+    double v, lv = -1.0, rv = NAN;
+    int h = HA_VOL_NONE;
     *ms = 0;
     *vol = -1.0;
+    if (raw)
+        *raw = NAN;
+    if (how)
+        *how = HA_VOL_NONE;
     if (!d || bp_type_of(d, params) != BP_DICT)
         return 0;
     if (bp_real(d, bp_dict_get(d, params, "durationMs"), &v) == BP_OK && v == v)
         *ms = v <= 0 ? 0u : v >= 60000.0 ? 60000u : (unsigned)(v + 0.5);
-    if (bp_real(d, bp_dict_get(d, params, "volume"), &v) == BP_OK && v == v)
-        *vol = v <= 0 ? 0.0 : v >= 1.0 ? 1.0 : v;
+    if (bp_real(d, bp_dict_get(d, params, "volume"), &v) == BP_OK && v == v) {
+        rv = v;
+        if (v <= 0) { /* dB; 0 dB = no lowering asked for (Apple: unchanged), -inf = the floor */
+            h = HA_VOL_DB;
+            lv = pow(10.0, v / 20.0);
+        } else if (v <= 1.0) {
+            h = HA_VOL_LINEAR;
+            lv = v;
+        } else
+            h = HA_VOL_INVALID;
+        if (lv >= 0)
+            lv = lv < HA_DUCK_FLOOR ? HA_DUCK_FLOOR : lv > 1.0 ? 1.0 : lv;
+    }
+    *vol = lv;
+    if (raw)
+        *raw = rv;
+    if (how)
+        *how = h;
     return 1;
+}
+
+void hmi_audio_duck_vol_text(double raw, int how, double vol, char *out, size_t cap)
+{
+    if (how == HA_VOL_DB)
+        snprintf(out, cap, "%.1f dB (level %.3f)", raw, vol);
+    else if (how == HA_VOL_LINEAR)
+        snprintf(out, cap, "%.3f linear (level %.3f)", raw, vol);
+    else if (how == HA_VOL_INVALID)
+        snprintf(out, cap, "%.3f invalid (none)", raw);
+    else
+        snprintf(out, cap, "(none)");
 }
 
 void hmi_audio_duck(hmi_audio *a, unsigned ms, double vol, uint64_t now_ms)

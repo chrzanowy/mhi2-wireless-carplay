@@ -136,12 +136,22 @@ typedef struct {
                                            receiver still listens: a Bluetooth reopen request after this many seconds when no
                                            new session came meanwhile; also once after the receiver first listens. 0 = off */
     unsigned hmi_audio_port;        /* the HMI's audio source port (hmi_audio.h); 0 = off */
-    int duck_relay;                 /* the phone's duckAudio/unduckAudio to the HMI on hmi_audio_port (IPC.md "Ducking"; default yes) */
+    int duck_relay;                 /* compatibility (v2.2.2): no = duck_mode off whatever duck_mode says; yes (default) = duck_mode decides */
+    char duck_mode[8];              /* the phone's duckAudio/unduckAudio (IPC.md "Ducking"): soft (default, per prompt: CarPlay music
+                                       playing -> airplayd lowers it; else as factory), factory (relayed to the HMI on
+                                       hmi_audio_port: connection 155, as v2.2.2), off (logged only) */
+    unsigned duck_soft_level;       /* soft: music gain in percent when the phone's duckAudio has no volume (default 25, 5..100) */
+    unsigned duck_soft_max_ms;      /* soft: a duck without its unduck ends this long after it, on its path (default 20000) */
     int test_hooks;
     /* host tests only (test_hooks = yes): that media thread (video, cluster, audio) sleeps test_stall_ms once in its first tick */
     char test_stall_thread[8];
     unsigned test_stall_ms;
 } ap_conf;
+
+/* the duck mode in force: duck_relay = no wins (off), else duck_mode */
+enum { AP_DUCK_OFF = 0, AP_DUCK_SOFT, AP_DUCK_FACTORY };
+int ap_conf_duck_mode(const ap_conf *c);
+const char *ap_duck_mode_name(int mode);
 
 void ap_conf_defaults(ap_conf *c);
 /* 0 ok; -1 with a message in err (line number and key name, never the value) */

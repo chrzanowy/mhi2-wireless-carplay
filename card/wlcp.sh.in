@@ -23,6 +23,8 @@
 #   wlcp.sh telnet-wifi-on|telnet-wifi-off  read-only diagnostics over the hotspot: a second inetd on TCP 49152 (the port the unit's
 #                               firewall already opens to hotspot clients) running the unit's own telnetd; volatile, no firewall change
 #   wlcp.sh switch NAME         toggles the switch file of NAME in /mnt/persist/wlcp and shows every switch (list: SWITCHES below)
+#   wlcp.sh duck soft|factory|off  ducking mode of airplayd: the line duck_mode of /mnt/persist/wlcp/airplayd-tune.conf (soft =
+#                               no line, the default); applies at the next start of airplayd (WL Reset Wireless CarPlay, restart)
 #   wlcp.sh wl-uninstall        ENABLED deleted first, the guard and the daemons stopped, the factory btstack back (verified),
 #                               /mnt/app/wlcp/bt deleted; switches, pairing, the per-car identity and logs stay (/mnt/persist/wlcp)
 #
@@ -1171,6 +1173,7 @@ do_wl_status() {
     app_status
     fw_status
     sw_say
+    duck_say
     wldrv_say
     hs_say
     tail3 bt-wrapper.log
@@ -1719,6 +1722,153 @@ SEOF
     say "RESULT=SWITCH_${ARG}_$_w_now (`sw_text $ARG`)"
 }
 
+# ---------------------------------------------------------------- ducking mode (user decision 2026-12-21)
+# "duck soft|factory|off": the one line duck_mode of airplayd's tuning overlay /mnt/persist/wlcp/airplayd-tune.conf (airplayd's
+# tune_path; read once at airplayd's start, so the mode applies at the next start of airplayd: the button WL Reset Wireless
+# CarPlay or the next unit restart). soft (the default) = no duck_mode line; factory / off = "duck_mode = factory|off". Every
+# other line of the file stays byte for byte (only a missing line end of the last line is added). airplayd ignores the WHOLE
+# overlay when any line is bad (no "=", longer than 510 bytes, more than 4096 bytes, a bad value), so a file this script cannot
+# parse is refused untouched, and the result is checked the same way before and after the rename (.new, sync, rename).
+# duck_relay = no in the installed airplayd.conf still wins over every mode (off).
+TUNEF="$PERSIST/airplayd-tune.conf"
+TUNE_MAX=4096
+TUNE_LINE_MAX=510
+# duck_scan FILE -> DS_N (lines), DS_C (duck_mode lines), DS_BAD (first line without "=", 0 = none), DS_B (bytes), DS_L (longest
+# line), DS_V (value of the last duck_mode line, as airplayd reads it); false when the file cannot be read
+duck_scan() {
+    _ds_o=`wawk '{ t = $0; b += length(t) + 1; if (length(t) > m) m = length(t)
+  sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t)
+  if (t == "" || substr(t, 1, 1) == "#") next
+  i = index(t, "=")
+  if (i == 0) { if (!bad) bad = NR; next }
+  key = substr(t, 1, i - 1); sub(/[ \t]+$/, "", key)
+  if (key != "duck_mode") next
+  v = substr(t, i + 1); sub(/^[ \t]+/, "", v)
+  if (length(v) >= 2 && substr(v, 1, 1) == "\"" && substr(v, length(v), 1) == "\"") v = substr(v, 2, length(v) - 2)
+  c++; val = v }
+END { print NR + 0, c + 0, bad + 0, b + 0, m + 0, "v=" val }' "$1" 2>/dev/null` || return 1
+    set -f
+    set -- $_ds_o
+    set +f
+    [ $# -ge 6 ] || return 1
+    DS_N=$1; DS_C=$2; DS_BAD=$3; DS_B=$4; DS_L=$5; shift 5
+    DS_V="$*"; DS_V=${DS_V#v=}
+    return 0
+}
+# duck_relay_off: the installed airplayd.conf says duck_relay = no (then airplayd's ducking is off whatever duck_mode says)
+duck_relay_off() {
+    [ -r "$BTDIR/airplayd.conf" ] || return 1
+    wawk '{ t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t); i = index(t, "=")
+  if (i == 0 || substr(t, 1, 1) == "#") next
+  k = substr(t, 1, i - 1); sub(/[ \t]+$/, "", k); v = substr(t, i + 1); sub(/^[ \t]+/, "", v)
+  if (k == "duck_relay") r = v }
+END { exit !(r == "no" || r == "0" || r == "false") }' "$BTDIR/airplayd.conf" 2>/dev/null
+}
+# duck_state -> DK_MODE (soft|factory|off: what airplayd takes at its next start) and DK_SRC (where it comes from)
+duck_state() {
+    DK_MODE=soft; DK_SRC=default
+    if [ -f "$TUNEF" ] && duck_scan "$TUNEF"; then
+        if [ "$DS_BAD" != 0 ] || [ "$DS_B" -gt $TUNE_MAX ] || [ "$DS_L" -gt $TUNE_LINE_MAX ]; then
+            DK_SRC="default: the tuning overlay is damaged, airplayd ignores all of it"
+        elif [ "$DS_C" != 0 ]; then
+            case "$DS_V" in
+                soft|factory|off) DK_MODE=$DS_V; DK_SRC="tune overlay" ;;
+                *) DK_SRC="default: a bad duck_mode value, airplayd ignores the whole tuning overlay" ;;
+            esac
+        fi
+    elif [ -e "$TUNEF" ]; then
+        DK_SRC="default: the tuning overlay cannot be read"
+    fi
+    if duck_relay_off; then DK_MODE=off; DK_SRC="duck_relay = no in airplayd.conf wins"; fi
+    return 0
+}
+duck_text() {
+    case "$1" in
+        soft) echo "CarPlay music is lowered under navigation prompts and plays on" ;;
+        factory) echo "v2.2.2 behaviour: the car's factory ducking, CarPlay music pauses under prompts" ;;
+        *) echo "no ducking: prompts play over the music at full volume" ;;
+    esac
+}
+duck_say() {
+    duck_state
+    say "  ducking: $DK_MODE ($DK_SRC) - `duck_text $DK_MODE`; airplayd reads it at its start"
+    if [ -s "$WLD/airplayd.log" ]; then
+        _dk_l=`wawk '/ ducking: / { l = $0 } END { print substr(l, 1, 200) }' "$WLD/airplayd.log" 2>/dev/null`
+        [ -n "$_dk_l" ] && say "  airplayd at its last start: $_dk_l"
+    fi
+    return 0
+}
+do_duck() {
+    case "$ARG" in
+        soft|factory|off) ;;
+        *) fail "DUCK_MODE_UNKNOWN_${ARG:-none} (soft, factory or off)" ;;
+    esac
+    [ -z "$ARG2" ] || fail "DUCK_ARGUMENT_UNKNOWN_$ARG2 (one mode only: soft, factory or off)"
+    tools_present
+    _dk_n=0; _dk_c=0
+    if [ -e "$TUNEF" ] || [ -L "$TUNEF" ]; then
+        [ -f "$TUNEF" ] || fail "TUNE_FILE_NOT_A_FILE (/mnt/persist/wlcp/airplayd-tune.conf)"
+        duck_scan "$TUNEF" || fail "TUNE_FILE_NOT_READABLE"
+        [ "$DS_BAD" = 0 ] || fail "TUNE_FILE_DAMAGED_LINE_$DS_BAD (a line without =: airplayd ignores the whole overlay; nothing changed)"
+        [ "$DS_B" -le $TUNE_MAX ] || fail "TUNE_FILE_TOO_BIG_$DS_B (airplayd takes at most $TUNE_MAX bytes; nothing changed)"
+        [ "$DS_L" -le $TUNE_LINE_MAX ] || fail "TUNE_FILE_LINE_TOO_LONG (airplayd takes at most $TUNE_LINE_MAX bytes a line; nothing changed)"
+        _dk_n=$DS_N; _dk_c=$DS_C
+        if [ "$_dk_c" = 0 ]; then _dk_v=soft; else _dk_v=$DS_V; fi
+    else
+        _dk_v=soft
+    fi
+    if [ "$ARG" = soft ]; then
+        if [ "$_dk_c" = 0 ]; then _dk_need=no; else _dk_need=yes; fi
+        _dk_wc=0; _dk_wn=$((_dk_n - _dk_c))
+    else
+        if [ "$_dk_c" = 1 ] && [ "$_dk_v" = "$ARG" ]; then _dk_need=no; else _dk_need=yes; fi
+        _dk_wc=1; _dk_wn=$((_dk_n - _dk_c + 1))
+    fi
+    if [ $_dk_need = no ]; then
+        say "  the tuning overlay already gives duck_mode $ARG: nothing changed"
+    else
+        need_free /mnt/persist $FLOOR_PERSIST PERSIST
+        mkdir -p "$PERSIST" 2>/dev/null
+        _dk_new="$TUNEF.new"
+        rm -f "$_dk_new" 2>/dev/null
+        [ ! -e "$_dk_new" ] || fail "TUNE_NEW_NOT_REMOVED"
+        if [ -f "$TUNEF" ]; then
+            wawk -v want="$ARG" '{ t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t\r]+$/, "", t); i = index(t, "=")
+  if (t != "" && substr(t, 1, 1) != "#" && i > 0) {
+    key = substr(t, 1, i - 1); sub(/[ \t]+$/, "", key)
+    if (key == "duck_mode") { if (want != "soft" && !done) { print "duck_mode = " want; done = 1 }; next } }
+  print }
+END { if (want != "soft" && !done) print "duck_mode = " want }' "$TUNEF" > "$_dk_new" 2>/dev/null || { rm -f "$_dk_new" 2>/dev/null; fail "TUNE_NEW_NOT_WRITTEN"; }
+        else
+            { echo "duck_mode = $ARG" > "$_dk_new"; } 2>/dev/null || { rm -f "$_dk_new" 2>/dev/null; fail "TUNE_NEW_NOT_WRITTEN"; }
+        fi
+        # the new file, checked as airplayd will read it, before it replaces anything
+        if ! duck_scan "$_dk_new" || [ "$DS_BAD" != 0 ] || [ "$DS_B" -gt $TUNE_MAX ] || [ "$DS_L" -gt $TUNE_LINE_MAX ] \
+            || [ "$DS_N" != $_dk_wn ] || [ "$DS_C" != $_dk_wc ] || { [ $_dk_wc = 1 ] && [ "$DS_V" != "$ARG" ]; }; then
+            rm -f "$_dk_new" 2>/dev/null
+            fail "TUNE_NEW_CHECK_FAILED (nothing changed)"
+        fi
+        _dk_sz=`size_of "$_dk_new"`
+        flush
+        if [ "$_dk_wn" = 0 ]; then
+            rm -f "$_dk_new" "$TUNEF" 2>/dev/null
+            [ ! -e "$TUNEF" ] || fail "TUNE_FILE_NOT_REMOVED"
+            say "  /mnt/persist/wlcp/airplayd-tune.conf deleted (it held only the duck_mode line)"
+        else
+            mv -f "$_dk_new" "$TUNEF" 2>/dev/null || { rm -f "$_dk_new" 2>/dev/null; fail "TUNE_FILE_NOT_RENAMED"; }
+            flush
+            _dk_s2=`size_of "$TUNEF"`
+            duck_scan "$TUNEF" && [ "$_dk_s2" = "$_dk_sz" ] && [ "$DS_C" = $_dk_wc ] && { [ $_dk_wc = 0 ] || [ "$DS_V" = "$ARG" ]; } \
+                || fail "TUNE_FILE_READ_BACK_FAILED"
+            if [ $_dk_wc = 1 ]; then _dk_w="duck_mode = $ARG written"; else _dk_w="duck_mode line removed"; fi
+            say "  $_dk_w in /mnt/persist/wlcp/airplayd-tune.conf (other lines kept as they were: $((_dk_wn - _dk_wc)))"
+        fi
+        flush
+    fi
+    duck_say
+    say "RESULT=DUCK_$ARG effective=$DK_MODE (`duck_text $DK_MODE`; applies at the next start of airplayd: after WL Reset Wireless CarPlay or the next unit restart)"
+}
+
 # ---------------------------------------------------------------- Wi-Fi driver trial (visit 5)
 # "WL Wi-Fi driver rx3: one trial start": the user's own private driver file from this card (wlcp-private/wldrv/, with its .sha1;
 # never part of the build) is checked, copied to /mnt/app/wlcp/wldrv/devnp-mrvl_wlan-rx3.so and checked again, then the one-shot
@@ -1837,6 +1987,7 @@ case "$ACTION" in
     telnet-wifi-off) do_telnet_wifi_off ;;
     wl-uninstall)    do_wl_uninstall ;;
     switch)          do_switch ;;
+    duck)            do_duck ;;
     wldrv-trial)     do_wldrv_trial ;;
     wldrv-stock)     do_wldrv_stock ;;
     *) fail "UNKNOWN_ACTION_$ACTION" ;;
