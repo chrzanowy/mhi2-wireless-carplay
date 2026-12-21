@@ -246,8 +246,8 @@ typedef struct ap_media {
     int duck_lin_logged;      /* a duckAudio volume in 0..1 (not dB) was named once ("read as linear") */
     int sduck_on;             /* soft: a duck is in force (no unduck yet) */
     unsigned sduck_q15, sduck_ms; /* its gain and ramp */
-    uint64_t sduck_since_ms;  /* when it came (duck_soft_max_ms runs from here) */
-    uint64_t sduck_win_ms;    /* soft duck log lines: the 10 s window, lines in it, lines left out */
+    uint64_t sduck_due_ms;    /* a duck with no unduck by then is undone (the duck's clock + duck_soft_max_ms) */
+    uint64_t sduck_win_end_ms; /* soft duck log lines: the end of the 10 s window, lines in it, lines left out */
     unsigned sduck_lines, sduck_quiet;
     int hau_kind[3];          /* the want of streams 100, 101, 102 (HA_*) */
     const ap_session *hau_ss[3]; /* the session of each of them (soft mode's choice: a music stream of the HMI's session) */

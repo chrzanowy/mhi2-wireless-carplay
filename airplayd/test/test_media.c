@@ -2185,6 +2185,18 @@ static int log_has(const char *needle)
     return r;
 }
 
+static int log_count(const char *needle)
+{
+    char p[600], *t, *q;
+    int n = 0;
+    snprintf(p, sizeof p, "%s/media.log", g_dir);
+    t = log_text(p);
+    for (q = t; q && (q = strstr(q, needle)) != NULL; q += strlen(needle))
+        n++;
+    free(t);
+    return n;
+}
+
 static void hau_drain(int fd)
 {
     char b[128];
@@ -2351,7 +2363,17 @@ static void softduck_media_tests(void)
     CHECK(!m.sduck_on && m.duck_path == MEDIA_DUCK_NONE && !hau_ducks(fd), "soft duck: the 101 teardown ends the duck after the 102 ones");
     sd_music(&m, &ss, fd, 1);
     m.sduck_lines = 0;
-    media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
+    {
+        /* the main loop's round clock is taken before the round's events (airplayd_main.c: poll, handlers, media_tick(now)):
+           the duck is stamped after it; car 2026-12-21 (#11): the safety unduck fired 0-1 ms after every duck */
+        uint64_t round_ns = ap_now_ns() - 2000000ull;
+        int before = log_count("no unduck within");
+        media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
+        media_tick(&m, round_ns);
+        CHECK(m.sduck_on && m.duck_path == MEDIA_DUCK_SOFT && log_count("no unduck within") == before,
+              "soft duck: a tick with the round's clock taken before the duck keeps the duck (no wrap of the safety timer)");
+        CHECK(media_timeout_ms(&m, round_ns) > 0, "soft duck: the poll timeout with an earlier round clock is not 0");
+    }
     m.sduck_lines = 0;
     media_tick(&m, ap_now_ns() + 19000000000ull);
     CHECK(m.sduck_on, "soft duck: still ducked 19 s later");
@@ -2395,7 +2417,7 @@ static void softduck_media_tests(void)
     m.sduck_lines = 0;
     media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
     /* the log is bounded: a burst of commands */
-    m.sduck_win_ms = ap_now_ns() / 1000000u;
+    m.sduck_win_end_ms = ap_now_ns() / 1000000u + 10000u; /* a window just opened */
     m.sduck_lines = 0;
     m.sduck_quiet = 0;
     {
@@ -2404,7 +2426,7 @@ static void softduck_media_tests(void)
             media_phone_command(&m, &ss, k & 1 ? "unduckAudio" : "duckAudio", &dd, bp_root(&dd));
     }
     CHECK(m.sduck_lines == 20 && m.sduck_quiet == 12, "soft duck: 8 lines per 10 s, the rest counted (%u)", m.sduck_quiet);
-    m.sduck_win_ms = 1;
+    m.sduck_win_end_ms = 1; /* the window ended long ago */
     media_phone_command(&m, &ss, "duckAudio", &dd, bp_root(&dd));
     CHECK(m.sduck_quiet == 0 && log_has("(12 soft duck lines left out before)"), "soft duck: the next window names what was left out");
     m.sduck_lines = 0;
@@ -2558,7 +2580,14 @@ static void softduck_mixed_tests(void)
     CHECK(!hau_ducks(fd) && !m.sduck_on && m.duck_path == MEDIA_DUCK_NONE && log_has("unduck soft (safety: stream 101 teardown)"),
           "safety: soft: 101 teardown: the gain back, nothing to the HMI");
     sd_music(&m, &ss, fd, 0);
-    DUCK(&ss);
+    {
+        uint64_t round_ns = ap_now_ns() - 2000000ull; /* the round clock before the duck (#11, see the soft case) */
+        int before = log_count("no unduck within");
+        DUCK(&ss);
+        media_tick(&m, round_ns);
+        CHECK(m.hau.ducked && m.duck_path == MEDIA_DUCK_FACTORY && log_count("no unduck within") == before,
+              "safety: factory: a tick with the round's clock taken before the duck keeps the duck (no wrap)");
+    }
     hau_drain(fd);
     {
         int to = media_timeout_ms(&m, ap_now_ns());

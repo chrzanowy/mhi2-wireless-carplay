@@ -1158,8 +1158,8 @@ static void sd_log(ap_media *m, const char *fmt, ...)
     char t[160];
     va_list ap;
     uint64_t now = ms_of(ap_now_ns());
-    if (!m->sduck_win_ms || now - m->sduck_win_ms >= SD_LOG_WINDOW_MS) {
-        m->sduck_win_ms = now;
+    if (!m->sduck_win_end_ms || now >= m->sduck_win_end_ms) {
+        m->sduck_win_end_ms = now + SD_LOG_WINDOW_MS;
         m->sduck_lines = 0;
     }
     if (++m->sduck_lines > SD_LOG_LINES) {
@@ -1216,7 +1216,6 @@ static void soft_duck(ap_media *m, unsigned ms, double vol)
     m->sduck_on = 1;
     m->sduck_q15 = q;
     m->sduck_ms = r;
-    m->sduck_since_ms = ms_of(ap_now_ns());
     sd_send(m, q, r);
 }
 
@@ -1294,7 +1293,7 @@ static void mixed_duck(ap_media *m, int duck, unsigned ms, double vol)
             hmi_audio_duck(&m->hau, ms, vol, now);
         }
         m->duck_path = m->duck_last = path;
-        m->sduck_since_ms = now;
+        m->sduck_due_ms = now + m->c->duck_soft_max_ms; /* the safety deadline, the only place it is set (a repeated duck renews it) */
         return;
     }
     if (m->duck_path == MEDIA_DUCK_SOFT)
@@ -2330,7 +2329,9 @@ void media_tick(ap_media *m, uint64_t now_ns)
         stuck_check(m, i, now_ns);
     hmi_tick(&m->hmi, now_ms);
     hmi_audio_tick(&m->hau, now_ms);
-    if (m->duck_path != MEDIA_DUCK_NONE && now_ms - m->sduck_since_ms >= m->c->duck_soft_max_ms) {
+    /* a deadline, compared only: now_ms (this loop round's clock, read before the round's events) may be older than the duck's
+       own clock; a difference of the two wrapped and fired the safety 0-1 ms after every duck (car 2026-12-21, issue #11) */
+    if (m->duck_path != MEDIA_DUCK_NONE && now_ms >= m->sduck_due_ms) {
         char why[48];
         snprintf(why, sizeof why, "no unduck within %u ms", m->c->duck_soft_max_ms);
         duck_safety(m, why); /* the prompt's own path: the soft gain back to 1.0, or our unduck to the HMI */
@@ -2359,8 +2360,8 @@ int media_timeout_ms(const ap_media *m, uint64_t now_ns)
     if (h >= 0 && h < t)
         t = h;
     if (m->duck_path != MEDIA_DUCK_NONE) {
-        uint64_t due = m->sduck_since_ms + m->c->duck_soft_max_ms, now_ms = ms_of(now_ns);
-        h = due <= now_ms ? 0 : (int)(due - now_ms);
+        uint64_t now_ms = ms_of(now_ns);
+        h = now_ms >= m->sduck_due_ms ? 0 : (int)(m->sduck_due_ms - now_ms);
         if (h < t)
             t = h;
     }

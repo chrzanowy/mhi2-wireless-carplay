@@ -9,7 +9,7 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
 [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
 [v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`); current pre-release:
-[v2.2.3-rc.1](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.3-rc.1) (WL `wl-202612211350`). One card installs the
+[v2.2.3-rc.3](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.3-rc.3) (WL `wl-202612211911`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
@@ -48,7 +48,7 @@ Confirmed in the car:
 Also in v2.2.2: CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts
 streaming, and the MFi certificate is read ahead while no phone is connected.
 
-In v2.2.3-rc.1 (pre-release, not yet confirmed in the car): soft ducking. When CarPlay music plays, it is lowered under a
+In v2.2.3-rc.3 (pre-release, not yet confirmed in the car; rc.1/rc.2 undid every duck at once, a timer bug fixed in rc.3): soft ducking. When CarPlay music plays, it is lowered under a
 navigation prompt to the level the phone asks for (iOS asks -20 dB, about 10 %; 25 % when it asks none) and comes back after
 it, instead of pausing; airplayd does it itself on the music it decodes, nothing goes to the car's audio management. When the
 car's own source plays (radio, USB, car Bluetooth), the prompt still goes to the car as in v2.2.2, so the radio is muted for
