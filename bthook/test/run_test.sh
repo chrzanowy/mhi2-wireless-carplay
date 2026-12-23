@@ -4,13 +4,14 @@
 # (no default; skipped when unset) additionally checks bthook_ids.h against the real binary.
 set -euo pipefail
 H=$(cd "$(dirname "$0")/.." && pwd)
+FWDIR=$H/../firmware/MU1161       # the fixtures below are the MU1161's; another profile is checked by gen_ids.py and its own btstack
 W=$(mktemp -d /tmp/wlcp-bthook-test.XXXXXX)
 BIN="${WLCP_BTSTACK:-}"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 build() {   # LOGP overrides the log path compiled in
     cc -O1 -g -Wall -Wextra -Werror -std=gnu99 -pthread -DWLCP_BTHOOK_TEST -DWLCP_BTHOOK_LOG="\"${LOGP:-$W/log}\"" \
         -DWLCP_BTHOOK_KILL1="\"$W/kill1\"" -DWLCP_BTHOOK_KILL2="\"$W/off\"" -DWLCP_BTHOOK_GUARD="\"$W/guard\"" \
-        -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u "$@" -I"$H" "$H/wlcp_bthook.c" "$H/test/bthook_test.c" -o "$W/t"
+        -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u "$@" -I"$H" -I"$FWDIR" "$H/wlcp_bthook.c" "$H/test/bthook_test.c" -o "$W/t"
 }
 run() { rm -f "$W/log"; "$W/t" "$@"; }
 build
@@ -85,10 +86,7 @@ LOGP=/nonexistent-dir/x.log build
 
 # real binary: the generated table matches it and the identity check accepts it
 if [ -f "$BIN" ]; then
-    python3 -I "$H/gen_ids.py" "$BIN" --check "$H/bthook_ids.h"
-    python3 -I "$H/gen_ids.py" "$BIN" --set reg --check "$H/bthook_ids_reg.h"
-    python3 -I "$H/gen_ids.py" "$BIN" --set text --check "$H/bthook_text.h"
-    python3 -I "$H/gen_ids.py" "$BIN" --set client --check "$H/bthook_ids_client.h"
+    for s in base reg text client page; do python3 -I "$H/gen_ids.py" --firmware MU1161 --set $s --btstack "$BIN" --check; done
     build
     run real "$W/log" "$BIN"
     grep -q 'identity ok (7 functions)' "$W/log" && grep -q 'text segment hash ok (0x735070d6183ddbc8' "$W/log" || { cat "$W/log"; fail "real binary: identity or text hash not ok"; }
@@ -110,22 +108,24 @@ regbuild() {   # OUT [extra cc flags...]; LOGP overrides the log path compiled i
         -DWLCP_BTHOOK_RELEASE_DELAY_MS=300u -DWLCP_BTHOOK_RELEASE_POLL_MS=50u \
         -DWLCP_BTHOOK_REOPEN_REQ="\"$W/roreq\"" -DWLCP_BTHOOK_REOPEN_POLL_MS=50u -DWLCP_BTHOOK_REOPEN_WAIT_MS=1500u -DWLCP_BTHOOK_REOPEN_GAP_MS=2000u \
         -DWLCP_BTHOOK_RECV_STATE="\"$W/recv\"" -DWLCP_BTHOOK_LOCALADDR="\"$W/localaddr\"" -DWLCP_BTHOOK_SESSION_STATE="\"$W/sess\"" -DWLCP_BTHOOK_LATCH_POLL_MS=50u \
-        -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u "$@" -I"$H" "$H/wlcp_bthook.c" "$H/test/bthook_reg_test.c" -o "$out"
+        -DWLCP_BTHOOK_PAGE_ON="\"$W/pageon\"" -DWLCP_BTHOOK_PGUARD="\"$W/pguard\"" -DWLCP_BTHOOK_PAGE_WAIT_MS=1500u -DWLCP_BTHOOK_PAGE_TIMEOUT_MS=800u \
+        -DWLCP_BTHOOK_PAGE_HOLD_MS=1500u -DWLCP_BTHOOK_PAGE_GAP_MS=1000u \
+        -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u -Dclock_gettime=wlcp_test_clock -Dpthread_mutex_lock=wlcp_test_lock -Dpthread_mutex_unlock=wlcp_test_unlock "$@" -I"$H" -I"$FWDIR" "$H/wlcp_bthook.c" "$H/test/bthook_reg_test.c" -o "$out"
 }
 regbuild "$RT"
 reg() {   # reg <case> [pre-existing marker files...]
     local c=$1; shift
     rm -f "$W/log" "$W/guard" "$W/off" "$W/kill1" "$W/accept" "$W/clienton" "$W/lastphone" "$W/lastphone.tmp" "$W/cguard" \
           "$W/relon" "$W/relreq" "$W/relreq.new" "$W/rguard" "$W/roreq" "$W/roreq.new" "$W/recv" "$W/recv.new" "$W/sess" "$W/sess.new" \
-          "$W/ro_target" "$W/la_target" "$W/localaddr" "$W/recv_target" "$W/cg_target" "$W/rg_target" "$W/last_target" "$W/log.1"
+          "$W/ro_target" "$W/la_target" "$W/localaddr" "$W/recv_target" "$W/cg_target" "$W/rg_target" "$W/last_target" "$W/log.1" "$W/pageon" "$W/pguard"
     for m in "$@"; do : > "$W/$m"; done
     "$RT" "$c" "$W" > "$W/out" 2> "$W/err" & local pid=$!
     ( sleep 60; kill -9 $pid 2>/dev/null ) & local wd=$!
     wait $pid || { kill $wd 2>/dev/null; cat "$W/out" "$W/err"; fail "register test case $c"; }
     kill $wd 2>/dev/null || true; wait $wd 2>/dev/null || true
 }
-for c in pkt_layout preinit trig_wrong trig_a trig_b trig_c trig_logmode fds thresh thresh_restore thresh_notrigger thresh_exits thresh_foreign happy id5 reg_fail sdp1_fail sdp2_fail dereg_fail \
-         late_kill bad_identity bad_identity_base bad_site bad_threshold_reader bad_ctor_call bad_builder bad_chan_sym bad_text_reg real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor reject_no_daemon l2b_reject l2a_arm env_cleared ring_reset callback bridge send_fail bridge_down bridge_close; do
+for c in pkt_layout preinit trig_wrong trig_a trig_b trig_c trig_logmode fds thresh thresh_restore thresh_notrigger thresh_exits thresh_foreign happy id5 id_bad reg_fail sdp1_fail sdp2_fail dereg_fail \
+         late_kill bad_identity bad_identity_base bad_site bad_threshold_reader bad_ctor_call bad_builder bad_chan_sym bad_text_reg real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor reject_no_daemon refuse_new_request l2b_reject open_locked l2a_arm env_cleared ring_reset callback bridge send_fail bridge_down bridge_close; do
     reg $c; echo "ok    register: $c"
 done
 reg happy
@@ -143,7 +143,7 @@ reg kill off;           echo "ok    register: kill switch wlcp-bt-off (nothing a
 BT="$W/bt"
 regbuild "$BT" -DWLCP_BTHOOK_BRIDGE
 RT_SAVE=$RT; RT=$BT
-for c in pkt_layout preinit happy real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor env_cleared bridge bridge_noreal bridge_noreal_kill bridge_noreal_off bridge_kill_fwd localaddr_store localaddr_same localaddr_diff localaddr_zero localaddr_ff localaddr_mcast localaddr_l2a localaddr_link localaddr_fifo localaddr_dir; do
+for c in pkt_layout preinit happy id5 id_bad open_locked real_missing_ctor real_missing_logcv real_self_logcv real_self_ctor env_cleared refuse_new_request bridge bridge_noreal bridge_noreal_kill bridge_noreal_off bridge_kill_fwd localaddr_store localaddr_same localaddr_diff localaddr_zero localaddr_ff localaddr_mcast localaddr_l2a localaddr_link localaddr_fifo localaddr_dir; do
     reg $c; echo "ok    bridge library: $c"
 done
 reg happy
@@ -153,7 +153,7 @@ reg kill kill1; echo "ok    bridge library: kill switch BT_DISABLED"
 reg kill off;   echo "ok    bridge library: kill switch wlcp-bt-off"
 # client open mode (BT_CLIENT_ON): off = no client call at all; on = link up -> SDP -> open -> bridge; retries, timeouts, phone wins
 for c in client_off client_learn client_identity client_btsym client_guard_left client_happy client_phone_first client_wins_sdp client_wins_open \
-         client_retry client_noservice client_sdp_timeout client_open_timeout client_open_fail client_rc client_defer client_other_phone client_kill \
+         client_retry client_noservice client_sdp_timeout client_open_timeout client_pend_order client_pend_late client_open_fail client_rc client_defer client_other_phone client_kill \
          client_switch_off client_nodaemon client_link_gone client_open_rc client_open_linked client_dead_close client_cont client_ind_in_parse \
          client_marker_link client_last_link client_first_pair client_first_noservice client_first_two client_first_down client_first_race client_first_headset client_first_other_opens client_other_both client_stored_first client_stored_opens; do
     reg $c; echo "ok    bridge library: $c"
@@ -167,6 +167,11 @@ done
 # reopen after the cable (client mode, request file of airplayd): one more round of attempts in a link-up that already had a channel
 for c in reopen_off reopen_happy reopen_open reopen_link_down reopen_transient reopen_expire reopen_cap reopen_delay reopen_rate reopen_receiver \
          reopen_symlink; do
+    reg $c; echo "ok    bridge library: $c"
+done
+# page after a lost session (BT_PAGE_ON, a reopen request with page=1 while the phone's link is down)
+for c in page_off page_plain page_nophone page_receiver page_kill page_marker page_identity page_linkup page_busy page_comes page_expire page_refused \
+         page_happy page_already page_timeout page_noevent page_nochannel page_gone page_stuck page_overrun; do
     reg $c; echo "ok    bridge library: $c"
 done
 # log on persistent flash (bridge library only): bthook.log + bthook.log.1, rotation at open (above half the cap) and at the cap,
@@ -186,7 +191,7 @@ RT=$RT_SAVE
 PT="$W/pt"
 cc -O1 -g -Wall -Wextra -Werror -std=gnu99 -pthread -DWLCP_BTHOOK_TEST -DWLCP_BTHOOK_PROBE -DWLCP_BTHOOK_LOG="\"$W/log\"" \
     -DWLCP_BTHOOK_KILL1="\"$W/kill1\"" -DWLCP_BTHOOK_KILL2="\"$W/off\"" -DWLCP_BTHOOK_GUARD="\"$W/guard\"" -DWLCP_BTHOOK_PROBE_OK="\"$W/probe-ok\"" \
-    -DWLCP_BTHOOK_PROBE_MS=50u -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u -I"$H" "$H/wlcp_bthook.c" "$H/test/bthook_probe_test.c" -o "$PT"
+    -DWLCP_BTHOOK_PROBE_MS=50u -DWLCP_BTHOOK_FIRST_MS=100u -DWLCP_BTHOOK_EVERY_MS=100u -I"$H" -I"$FWDIR" "$H/wlcp_bthook.c" "$H/test/bthook_probe_test.c" -o "$PT"
 probe() {   # <case>
     rm -f "$W/log" "$W/guard" "$W/off" "$W/kill1" "$W/probe-ok"
     "$PT" "$1" "$W" > "$W/out" 2> "$W/err" || { cat "$W/out" "$W/err"; fail "probe test case $1"; }

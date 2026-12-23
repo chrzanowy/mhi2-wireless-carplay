@@ -1,4 +1,4 @@
-# settings fixtures shared by the C parser (wlcpd/tests/test_app.c) and the guard's (test/test_wlcp.sh):
+# settings fixtures shared by the C parser (wlcpd/tests/test_app.c) and the guard's (test/parts/guard_settings.sh):
 # NAME bad | NAME ok SEQ WIRELESS AUTO_CONNECT(-=no key) HOTSPOT_START PHONES
 bad-case bad
 bad-cr-first bad

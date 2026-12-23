@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Milestone 2: what airplayd does with the phone's streams and state. It implements the session callbacks (setup.h) and owns
  *   110 main screen   -> video thread: video.c -> a video_sink (video_nvss on the unit, video_file in tests, none)
- *   111 alt screen    -> cluster thread: cluster_rx -> cluster_producer (AID ring, owner src=wireless); the ring's IDR request
+ *   111 alt screen    -> cluster thread: cluster_rx -> cluster_producer (the consumer's ring, owner src=wireless); the ring's IDR request
  *                        -> forceKeyFrame; a new connection or SETUP of 111 keeps the owner (fresh receive state with the new
  *                        SETUP's key); no frame for cluster_owner_idle_ms gives the owner back until frames come again
  *   100/101/102 audio -> audio thread: one relay per stream (key and ports from SETUP, codec from audioFormat) -> sink (nvaudio,
@@ -19,7 +19,7 @@
  *   main loop (prio_main)        control, pairing, events (touch goes out at once), HMI, iAP2 link, ctl, heartbeat, presence,
  *                                and the receive of the two TCP screen streams (setup.c): their bytes are queued, never decoded
  *   video   (prio_video_thread)  queue of 110 -> decrypt, records, H.264, NvSS decode/show; libKD and NvSS calls only here
- *   cluster (prio_cluster)       queue of 111 -> decrypt, records, AID ring; owner idle / retake timers
+ *   cluster (prio_cluster)       queue of 111 -> decrypt, records, ring; owner idle / retake timers
  *   audio   (prio_audio)         recv on the UDP data sockets of 100/101/102, decrypt, jitter buffer, decode -> the sink (the
  *                                libnvaudio writer / microphone reader threads are created at prio_audio_writer /
                                 prio_audio_reader, 0 there = prio_audio), microphone pacing and send
@@ -73,6 +73,7 @@
 #include "statlog.h"
 #include "video.h"
 #include "video_sink.h"
+#include "wl_clock.h"
 
 #define MEDIA_AUDIO_SLOTS 4
 #define MEDIA_DEC_BUCKETS 101 /* decode time histogram: 1 ms steps 0..99, the last one 100 ms and more */
@@ -214,7 +215,7 @@ typedef struct ap_media {
     /* cluster: cluster thread */
     cluster_producer cp;
     int ct_on, ct_last_start, ct_dead; /* ct_dead: 1 = fatal stream error, 2 = no connection (owner may still be held) */
-    uint64_t ct_last_try;
+    wl_deadline ct_retake;    /* the ring owner is taken (BUSY, PREEMPTED): the next try to get it back */
     int ct_stale, ct_stale_waiting;    /* the item in hand is too old; a keyframe wait was started for this stale run */
     unsigned long long ct_stale_frames;
     /* audio */
@@ -246,13 +247,13 @@ typedef struct ap_media {
     int duck_lin_logged;      /* a duckAudio volume in 0..1 (not dB) was named once ("read as linear") */
     int sduck_on;             /* soft: a duck is in force (no unduck yet) */
     unsigned sduck_q15, sduck_ms; /* its gain and ramp */
-    uint64_t sduck_due_ms;    /* a duck with no unduck by then is undone (the duck's clock + duck_soft_max_ms) */
+    wl_deadline sduck_due;    /* a duck with no unduck by then is undone (the duck's clock + duck_soft_max_ms) */
     uint64_t sduck_win_end_ms; /* soft duck log lines: the end of the 10 s window, lines in it, lines left out */
     unsigned sduck_lines, sduck_quiet;
     int hau_kind[3];          /* the want of streams 100, 101, 102 (HA_*) */
     const ap_session *hau_ss[3]; /* the session of each of them (soft mode's choice: a music stream of the HMI's session) */
     ap_session *hmi_ss;
-    uint64_t hmi_last_poll_ms;
+    wl_deadline hmi_poll;     /* the next look at the HMI's request file */
     unsigned oem_ui;          /* requestUI commands of the phone (its OEM icon tapped): "oemui=" in the session file */
     media_stats st;
     /* the caller's hook for an HMI disconnect request: TEARDOWN the session and drop the connection */
@@ -276,6 +277,8 @@ void media_free(ap_media *m);
 const ap_callbacks *media_callbacks(ap_media *m);
 /* the threads' wake-up pipe into the main loop's poll set */
 void media_add_poll(ap_media *m, ap_pollset *ps);
+/* a phone call is on in this session: the phone says so (modesChanged) or its telephony audio stream is open */
+int media_in_call(const ap_media *m, const ap_session *ss);
 /* POST /command from the phone (ctrl_conn's phone_command hook; ctx = the media, the session is looked up by the caller). */
 void media_phone_command(ap_media *m, ap_session *ss, const char *type, const bp_doc *d, bp_obj params);
 void media_tick(ap_media *m, uint64_t now_ns);

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Logging of wlcpd. See wlcp_log.h. */
 #include "wlcp_log.h"
+#include "wl_clock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,7 +10,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <time.h>
 #include <unistd.h>
 
 #define LINE_MAX_LEN 600
@@ -38,13 +38,6 @@ static struct {
     unsigned recycled;
     int warned;
 } L = {.fd = -1, .level = WL_INFO};
-
-static uint32_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-}
 
 static int free_ok(void)
 {
@@ -279,7 +272,8 @@ static void emit(const char *line, size_t n)
 /* ---- repeated lines (see wlcp_log.h) ---- */
 static struct {
     int used;
-    uint32_t h, last;
+    uint32_t h;
+    uint64_t last;
     unsigned sup;
     char lv;
     char head[80];
@@ -294,7 +288,7 @@ static uint32_t rl_hash(const char *s, size_t n)
     return h;
 }
 
-static void rl_summary(int i, uint32_t now)
+static void rl_summary(int i, uint64_t now)
 {
     char line[160];
     int n;
@@ -307,22 +301,22 @@ static void rl_summary(int i, uint32_t now)
 }
 
 /* summaries of every text whose period is over */
-static void rl_flush(uint32_t now, int all)
+static void rl_flush(uint64_t now, int all)
 {
     int i;
     for (i = 0; i < WLCP_LOG_REPEAT_SLOTS; i++)
-        if (RL[i].used && RL[i].sup && (all || now - RL[i].last >= WLCP_LOG_REPEAT_MS))
+        if (RL[i].used && RL[i].sup && (all || wl_elapsed_ms(now, RL[i].last) >= WLCP_LOG_REPEAT_MS))
             rl_summary(i, now);
 }
 
 /* 1 = write this line (body = the text after the level), 0 = a copy within the period (counted) */
-static int rl_pass(char lv, const char *body, size_t n, uint32_t now)
+static int rl_pass(char lv, const char *body, size_t n, uint64_t now)
 {
     uint32_t h = rl_hash(body, n) ^ (uint32_t)(uint8_t)lv;
     int i, old = 0;
     for (i = 0; i < WLCP_LOG_REPEAT_SLOTS; i++)
         if (RL[i].used && RL[i].h == h && RL[i].lv == lv) {
-            if (now - RL[i].last < WLCP_LOG_REPEAT_MS) {
+            if (wl_elapsed_ms(now, RL[i].last) < WLCP_LOG_REPEAT_MS) {
                 RL[i].sup++;
                 return 0;
             }
@@ -335,7 +329,7 @@ static int rl_pass(char lv, const char *body, size_t n, uint32_t now)
             old = i;
             break;
         }
-        if (RL[i].last - RL[old].last > 0x80000000u) /* RL[i] older */
+        if (RL[i].last < RL[old].last)
             old = i;
     }
     if (RL[old].used)
@@ -352,7 +346,7 @@ static int rl_pass(char lv, const char *body, size_t n, uint32_t now)
 static void rl_close(void)
 {
     if (L.fd >= 0)
-        rl_flush(mono_ms(), 1);
+        rl_flush(wl_mono_ms(), 1);
     memset(RL, 0, sizeof RL);
 }
 
@@ -376,7 +370,7 @@ static void vlog(int level, const char *fmt, va_list ap)
     }
     if (!wlcp_log_enabled(level))
         return;
-    h = snprintf(line, sizeof line, "[%u] %s ", (unsigned)mono_ms(), lv[level]);
+    h = snprintf(line, sizeof line, "[%u] %s ", (unsigned)wl_mono_ms(), lv[level]);
     if (h < 0 || (size_t)h >= sizeof line)
         return;
     t = snprintf(line + h, sizeof line - (size_t)h, "%s", g_tag ? g_tag : ""); /* part of the text for the repeat check */
@@ -390,7 +384,7 @@ static void vlog(int level, const char *fmt, va_list ap)
         len = sizeof line - 2;
     scrub(line, &len);
     {
-        uint32_t now = mono_ms();
+        uint64_t now = wl_mono_ms();
         rl_flush(now, 0);
         if (!rl_pass(lv[level][0], line + h, len - (size_t)h, now))
             return;

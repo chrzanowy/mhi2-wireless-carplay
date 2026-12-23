@@ -21,6 +21,7 @@
 #include "iap2_ident.h"
 #include "iap2_link.h"
 #include "iap2_msg.h"
+#include "wl_clock.h"
 #include "wlcp_conf.h"
 #include "wlcp_rg.h"
 
@@ -39,8 +40,8 @@ typedef struct {
     void *ctx;
     void (*tx)(void *ctx, const uint8_t *data, size_t len); /* bytes for the bridge */
     int (*gate_ready)(void *ctx);                           /* receiver-ready gate (NULL = never ready) */
-    uint64_t (*uptime_ms)(void *ctx);                       /* system uptime for the channel gate and the bt-phone file
-                                                               timestamp (NULL = CLOCK_MONOTONIC, which counts from boot on QNX) */
+    wl_clock uptime;                                        /* system uptime for the channel gate and the bt-phone file
+                                                               timestamp (all zero = CLOCK_MONOTONIC, which counts from boot on QNX) */
     /* settings app (wlcp_app.h), both optional (NULL = as before): policy = may this phone (its Bluetooth address, "" while
        unknown) get CarPlayStartSession now (1 yes; 0 hold: asked again every 200 ms, the phone stays on Bluetooth; 2 its address
        is not known: held at most WLCP_POLICY_UNKNOWN_MS from the first such answer on this link, then sent); note = an error code
@@ -82,38 +83,43 @@ typedef struct {
     int link_live; /* link allocated */
     iap2_auth auth;
     wlcp_phase phase;
-    uint32_t now, phase_at, deadline, auto_at, gate_next;
-    int deadline_armed;
+    uint64_t now, phase_at;
+    wl_deadline limit;       /* the end of the time this phase may take; unarmed = no limit (keep_timeout_ms = 0) */
+    wl_deadline auto_start;  /* link_start = auto: we send the SYN when the phone has not by then */
+    wl_deadline gate_next;   /* CarPlayStartSession held: the next try (unarmed = at once) */
     /* hotspot channel watch (wifi_source=uaputl, wifi_chan_settle_ms > 0) */
     int chan_have, wifi_pending;
     int chan_off;        /* the watch gave up (channel unreadable WLCP_POLL_MAX_ERRS times in a row) for this link */
     unsigned chan_errs;  /* unreadable in a row (backoff) */
     unsigned chan_last;
-    uint32_t chan_since, chan_poll_at, wifi_pending_at;
-    const char *wifi_pending_what; /* 0: the phase has no limit (keep_timeout_ms = 0) */
+    uint64_t chan_since, wifi_pending_at;
+    wl_deadline chan_poll;
+    const char *wifi_pending_what;
     /* hotspot join watch (wifi_source=uaputl, wifi_join_watch_ms > 0): the station count of the hotspot after the Wi-Fi reply */
     int join_on, join_have_base;
     unsigned join_base, join_errs; /* join_errs: unreadable station lists in a row (backoff, give-up) */
-    uint32_t join_start, join_poll_at;
+    uint64_t join_start;
+    wl_deadline join_poll;
     /* the stations at the reference count (memory only, never logged), for the MAC binding of the pairing window */
     uint8_t join_macs[16][6];
     unsigned join_nmacs;
     int join_macs_ok;
     /* bt-phone identity file (wlcp_btphone.h) */
     int btp_on, btp_warned;
-    uint32_t btp_at;
+    wl_deadline btp_refresh;
     char phone_bt[18], phone_id[65]; /* "" = not known */
     int wifi_ts_have, mac_have;       /* wifi_ts_ms (first 0x5703 reply on this link) and the phone's hotspot MAC are known */
     uint64_t wifi_ts;
     uint8_t phone_mac[6];             /* memory and the 0600 bt-phone file only, never logged */
     /* phone-gone watch: outlives the Bluetooth link (the phone may close it once on Wi-Fi); the bound MAC is looked for in the station
-       list every wifi_chan_poll_ms; missing in two readable lists in a row -> phone_gone_path is written and the watch ends */
+       list every 2 x wifi_chan_poll_ms; missing in phone_gone_misses readable lists in a row -> phone_gone_path is written */
     int gone_on, gone_fired;          /* fired: the notice is out; seeing the MAC again re-arms it */
     uint8_t gone_mac[6];
-    uint32_t gone_poll_at;
+    wl_deadline gone_poll;
     unsigned gone_miss, gone_errs;    /* misses in a row; unreadable lists in a row (backoff, disarm at GONE_MAX_ERRS) */
+    unsigned gone_write_errs;         /* failed writes of the notice (given up at GONE_MAX_WRITE_ERRS until the MAC is seen again) */
     uint32_t gone_next;               /* after a run: the wait, counted from the caller's next clock reading */
-    int auto_pending, we_sent_syn;
+    int we_sent_syn;
     int ident_ok, auth_ok, wifi_sent, avail_seen, start_sent;
     unsigned wifi_resends;
     int subs_sent;
@@ -125,14 +131,14 @@ typedef struct {
      * a wired iPhone is present or was seen within start_wired_quiet_ms; through the channel gate of 0x5702; once more when the
      * watched channel moves after it was sent */
     int start_hold;           /* a start is wanted and being held */
-    uint32_t start_hold_at;
+    uint64_t start_hold_at;
     unsigned start_logged;    /* which hold reasons were logged in this hold (one line each) */
     int policy_held;          /* CarPlayStartSession held by the settings app's policy (logged once per link) */
     int policy_unk;           /* the policy did not know the phone's address: 1 holding since policy_unk_at, 2 let through */
-    uint32_t policy_unk_at;
+    uint64_t policy_unk_at;
     int start_resend_pending, start_resent;
     const char *start_resend_why; /* "channel", "join" or "session": why the pending re-send */
-    uint32_t start_sent_at;   /* the last 0x4301 sent */
+    uint64_t start_sent_at;   /* the last 0x4301 sent */
     unsigned join_retries;    /* re-sends because no station joined or an AirPlay session ended without RECORD (start_join_retries
                                  per link, both together) */
     int joined;               /* a new hotspot station was seen after the Wi-Fi reply on this link, or an AirPlay session reached
@@ -142,12 +148,13 @@ typedef struct {
        RECORD; an end without RECORD sends 0x4301 again start_resend_on_session_end_ms later (unless a new session came first) */
     char aps_id[WLCP_APS_ID]; /* "" = no session seen (or it ended) */
     int aps_up;               /* that session reached RECORD */
-    int aps_due;              /* a re-send is due at aps_due_at */
+    wl_deadline aps_resend;   /* armed = a re-send follows then */
     unsigned aps_errs;        /* unreadable session files in a row (logged once) */
-    uint32_t aps_poll_at, aps_due_at, aps_end_at;
+    wl_deadline aps_poll;
+    uint64_t aps_end_at;
     unsigned start_chan;      /* channel in the last 0x4301 sent (0 = none / no wireless group) */
     int wired_seen;           /* kept across links: the quiet period outlives a Bluetooth reconnect */
-    uint32_t wired_seen_at;
+    uint64_t wired_seen_at;
     uint8_t *sendq[WLCP_SENDQ]; /* control messages waiting for a free send window (4 outstanding packets with the Bluetooth profile) */
     size_t sendq_len[WLCP_SENDQ];
     unsigned sendq_head, sendq_cnt;
@@ -167,18 +174,18 @@ void wlcp_session_set_transport(wlcp_session *s, int transport);
  * 0x5201/0x5202/0x5204, polled from wlcp_session_poll and ended by wlcp_session_close. NULL = none (the default). */
 void wlcp_session_set_rg(wlcp_session *s, wlcp_rg *rg);
 /* The bridge connected: a fresh link, fresh state. */
-int wlcp_session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now);
-void wlcp_session_input(wlcp_session *s, const uint8_t *data, size_t n, uint32_t now);
+int wlcp_session_open(wlcp_session *s, uint8_t initial_seq, uint64_t now);
+void wlcp_session_input(wlcp_session *s, const uint8_t *data, size_t n, uint64_t now);
 /* Timers. Returns ms until the next deadline or -1 (nothing armed). */
-int wlcp_session_poll(wlcp_session *s, uint32_t now);
+int wlcp_session_poll(wlcp_session *s, uint64_t now);
 /* The phone-gone watch, called every round whether a Bluetooth link is open or not; ms until it wants the next call, -1 = idle.
    One uaputl run (at most uaputl_timeout_ms) every 2 x wifi_chan_poll_ms; unreadable lists back off (doubling, at most 32 s) and
    GONE_MAX_ERRS of them in a row end the watch. */
-int wlcp_gone_poll(wlcp_session *s, uint32_t now);
+int wlcp_gone_poll(wlcp_session *s, uint64_t now);
 /* Hotspot channel history between sessions (Bluetooth session object, no link): reads the channel every wifi_chan_poll_ms until
  * the uptime rule holds and the channel was unchanged for wifi_chan_settle_ms once, then never again (sessions keep the history
  * up to date). Returns ms until the next call is due, -1 = nothing to do, -2 = it ran uaputl (call again with a fresh clock). */
-int wlcp_chan_idle_poll(wlcp_session *s, uint32_t now);
+int wlcp_chan_idle_poll(wlcp_session *s, uint64_t now);
 /* The bridge closed (or the caller acted on want_close): back to CLOSED, link freed. */
 void wlcp_session_close(wlcp_session *s, const char *why);
 /* Non-NULL once the session wants the connection closed (reason text). */

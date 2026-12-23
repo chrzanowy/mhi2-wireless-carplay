@@ -51,6 +51,8 @@ typedef struct {
     unsigned events_lost_end_s; /* a recorded session whose event channel is lost for good (closed or failed: the phone cannot reopen it)
                                    ends after this long, so the phone starts a new one with touch and keyframes (0 = rule off) */
     unsigned events_stall_s;    /* the event channel is dropped (lost) when the socket took nothing of our queued bytes this long (0 = off) */
+    unsigned events_silent_s;   /* the event channel is dropped (lost) when the phone answered none of our commands this long; during a
+                                   phone call only logged, dropped this long after its end (0 = off) */
     unsigned udp_rcvbuf; /* SO_RCVBUF asked for the audio data sockets (bytes; 0 = system default) */
     /* fixed ports of the phone-facing sockets: the hotspot firewall (card/wlcp.sh.in FW_TCP, FW_UDP) opens exactly these; 0 = any
        free port, refused unless allow_ephemeral_ports (host tests) */
@@ -96,13 +98,15 @@ typedef struct {
     int night_mode, right_hand_drive, keepalive_low_power, keepalive_stats_as_body, info_pk, hevc, audio_disable;
     int hid_touch, hid_knob, hid_media, hid_telephony;
     ap_display_conf main, alt;
+    /* the second screen (alt): its file (ap_conf_load_second), "" = off */
+    char second_screen_path[AP_PATH_MAX];
     /* media (milestone 2): main screen */
     char video_backend[8];          /* nvss | file | none */
     char video_file[AP_PATH_MAX], video_kd_lib[AP_PATH_MAX], video_nvss_lib[AP_PATH_MAX], video_dmdt_path[AP_PATH_MAX];
     unsigned video_layer, video_output_device, video_rect_x, video_rect_y, video_rect_w, video_rect_h, video_fps;
     int video_dmdt;
     unsigned video_dmdt_ctx, video_dmdt_restore_ctx, video_max_record_kb, video_busy_retry_ms, keyframe_min_ms;
-    /* cluster (stream 111) into the AID ring */
+    /* cluster (stream 111) into the ring of its consumer */
     int cluster_enable, cluster_create_ring;
     char cluster_src_dir[AP_PATH_MAX], cluster_ring_path[AP_PATH_MAX], cluster_idr_path[AP_PATH_MAX];
     unsigned cluster_retake_ms;       /* >= CLUSTER_RETAKE_MIN_MS (200) */
@@ -167,4 +171,10 @@ int ap_conf_validate(const ap_conf *c, char *err, size_t errlen);
 #define AP_TUNE_PRIO_MAX 30
 int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap, char *applied, size_t apcap, char *err, size_t errlen);
 const char *const *ap_conf_tune_keys(void);
+/* The second screen file (second_screen_path): written by the project that shows a second CarPlay picture, never by this one. Without
+   it there is no second screen. Same form and same reading rules as the tuning overlay, but strict: only the keys of
+   ap_conf_second_keys(), and alt_enable = yes needs the three cluster_ paths. 1 = no file (c unchanged), 0 = applied, -1 = damaged:
+   nothing of it is taken and the second screen is off (err: line number and key name only). */
+int ap_conf_load_second(ap_conf *c, const char *path, char *err, size_t errlen);
+const char *const *ap_conf_second_keys(void);
 #endif

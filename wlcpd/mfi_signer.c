@@ -31,18 +31,23 @@ iap2_signer mfi_signer_iface(mfi_signer *s)
     return i;
 }
 
-static int due(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
+static uint64_t now_ms(const mfi_signer *s) { return wl_clock_now_ms(&s->dev.clock); }
 
-/* the earlier of two wrap-safe times */
-static uint32_t earlier(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0 ? a : b; }
+/* the end of one step: ms from now, never past the budget of the running call */
+static wl_deadline step_end(const mfi_signer *s, unsigned ms)
+{
+    wl_deadline end;
+    wl_deadline_set(&end, now_ms(s), ms);
+    return s->budget.armed && s->budget.at_ms < end.at_ms ? s->budget : end;
+}
 
 /* tell the device how long its next operation may block: what is left until end, at least MFI_OP_MIN_MS */
-static void arm(mfi_signer *s, uint32_t end)
+static void arm(mfi_signer *s, const wl_deadline *end)
 {
-    int32_t left;
+    int left;
     if (!s->dev.limit_ms)
         return;
-    left = (int32_t)(end - s->dev.now_ms(s->dev.ctx));
+    left = wl_deadline_left_ms(end, now_ms(s));
     s->dev.limit_ms(s->dev.ctx, left < MFI_OP_MIN_MS ? MFI_OP_MIN_MS : (unsigned)left);
 }
 
@@ -57,13 +62,11 @@ static void unlock_dev(mfi_signer *s)
  * first (a busy chip NACKs; this loop is what waits). */
 static int txn(mfi_signer *s, int is_write, uint8_t reg, uint8_t *buf, size_t len)
 {
-    uint32_t end = s->dev.now_ms(s->dev.ctx) + s->prm.txn_ms;
-    if (s->budget_on)
-        end = earlier(end, s->budget_end);
+    wl_deadline end = step_end(s, s->prm.txn_ms);
     unsigned tries = 0;
     for (;;) {
         int r;
-        arm(s, end);
+        arm(s, &end);
         r = is_write ? s->dev.write(s->dev.ctx, reg, buf, len) : s->dev.read(s->dev.ctx, reg, buf, len);
         tries++;
         if (r == 0) {
@@ -71,7 +74,7 @@ static int txn(mfi_signer *s, int is_write, uint8_t reg, uint8_t *buf, size_t le
                 wlcp_log(WL_DEBUG, "mfi: reg 0x%02x %s ok after %u attempts", reg, is_write ? "write" : "read", tries);
             return MFI_OK;
         }
-        if (due(s->dev.now_ms(s->dev.ctx), end)) {
+        if (wl_deadline_due(&end, now_ms(s))) {
             wlcp_log(WL_WARN, "mfi: reg 0x%02x %s failed after %u attempts", reg, is_write ? "write" : "read", tries);
             return MFI_E_IO;
         }
@@ -99,14 +102,12 @@ static int rd_paged(mfi_signer *s, uint8_t reg, uint8_t *buf, size_t len)
 
 static int take_lock(mfi_signer *s)
 {
-    uint32_t end = s->dev.now_ms(s->dev.ctx) + s->prm.lock_ms;
-    if (s->budget_on)
-        end = earlier(end, s->budget_end);
+    wl_deadline end = step_end(s, s->prm.lock_ms);
     for (;;) {
-        arm(s, end);
+        arm(s, &end);
         if (s->dev.lock(s->dev.ctx) == 0)
             return MFI_OK;
-        if (due(s->dev.now_ms(s->dev.ctx), end)) {
+        if (wl_deadline_due(&end, now_ms(s))) {
             wlcp_log(WL_WARN, "mfi: bus lock not obtained");
             return MFI_E_LOCK;
         }
@@ -190,11 +191,9 @@ static int sign_locked(mfi_signer *s, const uint8_t *ch, uint8_t *sig, size_t *s
 static int run(mfi_signer *s, const char *what, int (*fn)(mfi_signer *, const uint8_t *, uint8_t *, size_t *), const uint8_t *ch,
                uint8_t *out, size_t *outlen)
 {
-    uint32_t end = s->dev.now_ms(s->dev.ctx) + s->prm.budget_ms;
     unsigned attempt;
     int r = MFI_E_IO;
-    s->budget_end = end;
-    s->budget_on = 1;
+    wl_deadline_set(&s->budget, now_ms(s), s->prm.budget_ms);
     for (attempt = 1; attempt <= s->prm.retries; attempt++) {
         r = take_lock(s);
         if (r == MFI_OK) {
@@ -202,20 +201,18 @@ static int run(mfi_signer *s, const char *what, int (*fn)(mfi_signer *, const ui
             unlock_dev(s);
         }
         if (r == MFI_OK) {
-            s->budget_on = 0;
+            wl_deadline_clear(&s->budget);
             return MFI_OK;
         }
         if (r == MFI_E_PROTO || r == MFI_E_ARG) /* retrying cannot help */
             break;
-        if (attempt == s->prm.retries || due(s->dev.now_ms(s->dev.ctx), end))
-            break;
-        if ((int32_t)(end - s->dev.now_ms(s->dev.ctx)) <= 100) /* no time left for the pause and another attempt */
+        if (attempt == s->prm.retries || wl_deadline_left_ms(&s->budget, now_ms(s)) <= 100) /* no time for the pause and another attempt */
             break;
         s->n_retry++;
         wlcp_log(WL_WARN, "mfi: %s failed (error %d), retry %u of %u", what, r, attempt, s->prm.retries - 1);
         s->dev.sleep_ms(s->dev.ctx, 100);
     }
-    s->budget_on = 0;
+    wl_deadline_clear(&s->budget);
     s->n_fail++;
     wlcp_log(WL_ERROR, "mfi: %s gave up (error %d)", what, r);
     return r;

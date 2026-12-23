@@ -324,9 +324,13 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
     if (!ss)
         return "err no session";
     ev = &ss->ev;
-    if (!strcmp(w[0], "keyframe"))
-        return q(events_force_keyframe(ev, n > 1 && !strcmp(w[1], "alt") ? t->c->alt.uuid : t->c->main.uuid));
-    if (!strcmp(w[0], "zoom")) { /* the steering-wheel zoom from CP's ZoomHook (issue #13): only for a shown map on the alt display */
+    if (!strcmp(w[0], "keyframe")) {
+        int alt = n > 1 && !strcmp(w[1], "alt");
+        if (alt && !t->c->alt.enable) /* /info named no such display */
+            return "err no second screen";
+        return q(events_force_keyframe(ev, alt ? t->c->alt.uuid : t->c->main.uuid));
+    }
+    if (!strcmp(w[0], "zoom")) { /* the map zoom of another project, e.g. from the steering wheel (issue #13): only for a shown map on the alt display */
         int i, alt = 0;
         if (n != 2 || (strcmp(w[1], "in") && strcmp(w[1], "out")))
             return "err usage: zoom in|out";

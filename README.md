@@ -8,12 +8,11 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
 [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
-[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`); current pre-release:
-[v2.2.3-rc.3](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.3-rc.3) (WL `wl-202612211911`). One card installs the
+[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
-**Supported firmware: MU1161 only.** Other firmware on the same MHI2 hardware is not supported. The Bluetooth bridge library
+**Supported firmware: MU1161 only.** (Experimental profiles for others, not run in a car yet: `firmware/README.md`.) Other firmware on the same MHI2 hardware is not supported. The Bluetooth bridge library
 is matched to the exact MU1161 `btstack` (it stays passive on any other file), and the HMI package checks a fingerprint of
 the MU1161 HMI classes (it switches itself off on a difference). A port to another firmware needs new matches for both and a
 tester with that unit; the receiver (airplayd) and the hotspot side are expected to need fewer changes.
@@ -22,7 +21,7 @@ tester with that unit; the receiver (airplayd) and the hotspot side are expected
 
 Released as part of the companion project's installer since v2.1.0 (2026-12-13) and in daily use in more than one car: the
 author's Passat B8 since late November 2026 and other users' MU1161 units, who report in the companion project's issues. Last
-full car test by the author: 2026-12-20 (v2.2.2 content).
+full car test by the author: 2026-12-23.
 
 Confirmed in the car:
 
@@ -45,25 +44,31 @@ Confirmed in the car:
   own radio plays: the radio is muted for the prompt and gets its sound back after it; with CarPlay music the music is
   paused briefly for a prompt, the same as with wired CarPlay (the factory audio connection for prompts).
 
+New since v2.2.2 (car tests 2026-12-23):
+
+* soft ducking: CarPlay music is lowered under a navigation prompt to the level the phone asks for (25 % when it asks none) and comes
+  back after it. Confirmed with Waze and Apple Maps; Google Maps pauses the music itself, by cable too. airplayd lowers the music it
+  decodes, nothing goes to the car's audio management. When the car's own source plays (radio, USB, car Bluetooth), the prompt goes to the
+  car as before, so the radio is muted for it. `duck_mode = factory` in airplayd's config brings back the v2.2.2 behaviour
+  (`airplayd/IPC.md`, "Ducking");
+* the first wireless session after a short stop of the unit works (4 of 4 starts): the factory hotspot's dnsmasq is made authoritative at
+  every start of the unit (switch `dnsmasq-auth`, on by default now);
+* every wireless session starts with the music paused; the play button starts it.
+
+In the code, not confirmed in a car on their own: any RFCOMM channel the Bluetooth stack gives is used (after a reset of the Bluetooth chip
+wireless CarPlay stayed off until a restart); a phone that stops answering commands is noticed after 15 s and the session ends, never
+during a phone call. Off by default until tested more: after a lost session the car calls the phone once over Bluetooth, so that CarPlay
+comes back by itself (switch file `BT_PAGE_ON`, `bthook/README.md`, "Page after a lost session").
+
 Also in v2.2.2: CarPlayStartSession is sent again over Bluetooth when a wireless session ends before the phone starts
 streaming, and the MFi certificate is read ahead while no phone is connected.
-
-In v2.2.3-rc.3 (pre-release, not yet confirmed in the car; rc.1/rc.2 undid every duck at once, a timer bug fixed in rc.3): soft ducking. When CarPlay music plays, it is lowered under a
-navigation prompt to the level the phone asks for (iOS asks -20 dB, about 10 %; 25 % when it asks none) and comes back after
-it, instead of pausing; airplayd does it itself on the music it decodes, nothing goes to the car's audio management. When the
-car's own source plays (radio, USB, car Bluetooth), the prompt still goes to the car as in v2.2.2, so the radio is muted for
-it. `duck_mode = factory` (airplayd's config or its tuning overlay) brings back the v2.2.2 behaviour for every prompt
-(`airplayd/IPC.md`, "Ducking"); the GEM buttons "WL ducking: soft / factory / off" exist on the experimental card only. On a
-release card soft is the default; the way back to the v2.2.2 behaviour is reinstalling v2.2.2.
 
 Known limits:
 
 * MU1161 only;
-* the first wireless session after a short stop of the unit (the phone still holds its hotspot address) often fails and the
-  second one works: the phone's request for its old address gets no answer from the factory DHCP server. A fix (dnsmasq
-  `dhcp-authoritative`, switch `dnsmasq-auth`) is in the code but OFF in v2.2.2, because the unit runs two dnsmasq processes;
-  it comes back in a later release. After a longer stop (about 30 minutes) the first session works;
 * a second iPhone may take over the wireless session;
+* after a lost session (not one that the phone or the user ended) CarPlay may stay away until the car is tapped in the iPhone's Bluetooth
+  settings, see `BT_PAGE_ON` above;
 * it needs the companion project (below): the HMI package is loaded through its boot list, and the cluster map and the
   settings page use its bridge and its extension API.
 
@@ -97,6 +102,8 @@ unit-side scripts for those paths as write targets.
 ## Layout
 
 ```
+common/      wl_clock.h, the clock and deadline type of the C parts (header only); wl_file.c, small files replaced as a whole
+             (temporary file + rename, every step checked); host tests
 bthook/      LD_PRELOAD library for btstack (the bridge build is the one on the card; log, probe and register builds of the
              earlier development levels), build.sh, check_thunk.py, gen_ids.py, host tests
 wlcpd/       the daemon wlcpd (iAP2 link, messages, authentication, identification, phase state machine, MFi signer, bridge
@@ -108,10 +115,12 @@ unit/        btstack.wrapper.sh, the script that replaces btstack on the unit (o
 hmi/         the HMI package "wl" (Java, patched SI HsmTarget + helpers), build.sh, host tests, DESIGN.md
 card/        wlcp.sh.in (dispatcher template), gen_wlcp.py, build_card.py, build_service_card.py, verify_card.py, write_card.py,
              service/wlcp-service.sh (rescue and logs modes of the service card)
-prebuilt/    the cross-built bridge library, wlcpd, airplayd and wlcp-bonjour (the ones a card carries), the libraries and probes of the
-             earlier development levels + SHA256SUMS + the thunk disassembly
+firmware/    one profile per head unit firmware: hashes, Bluetooth addresses, HMI pins, screen, the cross-built Bluetooth libraries
+             (README.md there: how to add one)
+prebuilt/    the cross-built wlcpd, airplayd and wlcp-bonjour (the ones a card carries), the car probes + SHA256SUMS
 scripts/     wifi-test-mac.sh (laptop side of the Wi-Fi test of earlier cards)
-test/        test_wlcp.sh (unit-side scripts and card tools against a fake unit tree; --quick: the subset every card build runs)
+test/        test_wlcp.sh (runner of parts/, one file per area: unit-side scripts and card tools against a fake unit tree; --quick: the
+             subset every card build runs), lib/ (what the parts share), test_write_card.py, fixtures/
 test.sh      runs everything (also: make test)
 docs/        NOTES.md (origin of the code, unit paths)
 ```
@@ -128,7 +137,7 @@ bash wlcpd/build.sh OUT                      # QNX 6.5 ARMv7 cross build (docker
                                              # builds; OUT must not exist; prints sha256, size and NEEDED
 ```
 
-The prebuilt daemon: `prebuilt/wlcpd`, sha256 `4955fc58e640e426776a3e9719126b2cb680da7152c70c8a5a4b30591a01139c`, 166681 bytes,
+The prebuilt daemon: `prebuilt/wlcpd`, sha256 `ca323bba18a24ef306374280d22296292cffcfb442b272a1f30cb3743d4d30aa`, 172746 bytes,
 NEEDED `libsocket.so.3` and `libc.so.3` (output of `bash wlcpd/build.sh OUT`). A new build is copied to `prebuilt/`,
 added to `SHA256SUMS` and to `PINNED_WLCPD` in `card/wlcp_card.py` on purpose: a card is built only from the pinned file.
 
@@ -323,8 +332,8 @@ update. ONE button installs or updates everything in place; what protects the ca
   A failure after step 3 leaves WL switched off (no ENABLED: every start is the factory btstack) and says so. Never touched: switches
   (except the defaults and the files of removed switches, below), `/mnt/persist/wlcp/pairing`, `/mnt/app/wlcp/logs`, any file of another project. Then: restart the unit.
 * **Default switches (MVP defaults).** A NEW install (no earlier WL install on the unit: btstack is the factory file and there is no
-  `/mnt/app/wlcp/bt`) creates `BT_CLIENT_ON`, `BT_RELEASE_ON` and `DNSMASQ_AUTH_OFF` (dnsmasq-auth OFF, stable default since 2026-12-20). An install over an earlier one keeps every switch as it is,
-  except that it creates those three when absent (so a hand-switched-on `dnsmasq-auth` is OFF again after the next install): whoever wants `BT_CLIENT_ON` off switches it off after each
+  `/mnt/app/wlcp/bt`) creates `BT_CLIENT_ON` and `BT_RELEASE_ON`. An install over an earlier one keeps every switch as it is,
+  except that it creates those two when absent and deletes a `DNSMASQ_AUTH_OFF` that an install of 2026-12-20 to 2026-12-23 created by itself (one written by the switch since then holds `hand` and stays): whoever wants `BT_CLIENT_ON` off switches it off after each
   install. One line per created file. An uninstall followed by an install is a new install (BT_CLIENT_ON on again). `BT_RELEASE_ON`
   has no button since 2026-12-17: always on (whoever deletes it by hand gets it back with the next install).
   **No media switches** (user decision 2026-12-16): picture, sound and microphone are always on (`video_backend = nvss`,
@@ -333,6 +342,17 @@ update. ONE button installs or updates everything in place; what protects the ca
   `METADATA_TRIAL` and the old marker `MEDIA_DEFAULTS_2`), one line per deleted file.
 * **The install record** `/mnt/app/wlcp/bt/INSTALLED`: `version`, `date` and one `file SHA1 SIZE PATH` line per installed file. Used
   only by "Check card and unit" and "WL status" (which file differs), never to refuse anything.
+* **Flag list** `/mnt/app/wlcp/bt/FLAGS` (contract `FLAGS 1`, agreed with the companion project 2026-12-20; generated by
+  `flags_file` in `card/wlcp_card.py` from `SWITCHES`, `INVERTED`, `DEFAULT_ON_FRESH` and its own tables, installed, verified and
+  recorded like every other `bt/` file, deleted by the uninstall). ASCII, LF, one record per line, fields split by `|`:
+  `pkg|wl|VERSION`, `feature|TOKEN` (only features this build has, e.g. `soft-duck`), `dir|/mnt/persist/wlcp`,
+  `flag|NAME|FILE|kill or enable|state after a fresh install|short text` for every switch file (the GEM switches and those without
+  a button: `ENABLED`, `BT_DISABLED`, `BT_RELEASE_ON`, `HMI_APP_DISABLED`, `BT_TRACE_OFF`, `HFP_DROP_ON`, `SI_SEED_OFF`,
+  `RG_SAMPLE_ON`, `WLDRV_TRIAL`), `known|FILE` for every other file WL keeps there (a trailing `*` = a file family such as
+  `gem.log*`), and `conf|CONFIG|KEY|DEFAULT` for a fixed list of safe settings of the installed `airplayd.conf` and `wlcpd.conf` (and `duck_mode`
+  of airplayd's tuning overlay `/mnt/persist/wlcp/airplayd-tune.conf`, the one file the ducking buttons edit)
+  (never an address, key, SSID, passphrase, serial or identity; the host tests check this and each default against the daemons'
+  sources). The companion project's read-only "Flags and settings" view reads it; "WL status" shows `flag list: FLAGS 1, N flags`.
 * **Uninstall** (button "WL uninstall: ..."): ENABLED deleted first (always safe), the guard and its daemons stopped, the factory
   btstack back (verified; refused when neither the live file nor the kept copy is the factory one, with ENABLED already gone),
   `/mnt/app/wlcp/bt` and the staging deleted, the old markers and `BT_DISABLED` deleted. Switches, pairing and logs stay.
@@ -344,11 +364,12 @@ update. ONE button installs or updates everything in place; what protects the ca
   hooked starts per boot (`bt-count`), a hooked start that does not survive 90 s leaves `bt-pending` (removed only after `sleep 90 && kill -0`),
   and the guard's tools (`sleep`, `kill`, `rm`) must be on the launcher's PATH; any of these: `bt-off` and the factory btstack until the
   next boot, and the running guard gets its stop file (a gone guard's daemons are sent SIGTERM by their two pid files).
-* **The bridge library** (`prebuilt/libwlcp_bthook_bridge.so`): the register source built with `-DWLCP_BTHOOK_REGISTER
+* **The bridge library** (`firmware/MU1161/prebuilt/libwlcp_bthook_bridge.so`): the register source built with `-DWLCP_BTHOOK_REGISTER
   -DWLCP_BTHOOK_BRIDGE` (review B S7): it resolves the real tracing symbols, then reads mode and kill switches and decides: both found =
   register and bridge; neither found (a process without `libiplcommon`) = passive, no `_exit`; only one, or its own interposer =
   `_exit(70)` (then the crash guard takes over). Its own switches: `BT_CLIENT_ON` (it opens the iAP2 channel to the phone itself) and
-  `BT_RELEASE_ON` (it drops the phone's Bluetooth iAP2 channel on disableBluetooth), see `bthook/README.md`.
+  `BT_RELEASE_ON` (it drops the phone's Bluetooth iAP2 channel on disableBluetooth) and `BT_PAGE_ON` (after a lost session it calls
+  the phone once), see `bthook/README.md`.
 
 ### wlcp-guard (the supervisor)
 
@@ -367,7 +388,7 @@ update. ONE button installs or updates everything in place; what protects the ca
   gone. A reset request file that cannot be removed is handled once. A failing `sleep` is retried and the guard then waits longer.
 * **Kill switches** read by the guard: `RECEIVER_DISABLED` (airplayd and wlcp-bonjour off, wlcpd keeps running), `MDNSD_DISABLED` (no
   mdnsd for the hotspot), `AUTO_FW_DISABLED` and `FW_WATCH_DISABLED` (firewall), `CLIENT_PAUSE_DISABLED` (client Wi-Fi, below),
-  `DNSMASQ_AUTH_OFF` (dnsmasq left as the factory started it, from the next unit start; created by every install, so OFF by default since 2026-12-20; below).
+  `DNSMASQ_AUTH_OFF` (dnsmasq left as the factory started it, from the next unit start; absent = on, the default since 2026-12-23; below).
   The guard gives wlcpd no `-m` and airplayd no overlay.
 * **Client Wi-Fi off while WL runs** (2026-12-17). The radio's Wi-Fi client (wpa_supplicant 0.6.4 on `mlan0`) shares the chip with
   the hotspot and its scans go off the hotspot channel (picture gaps, lost audio). While the receiver may run, the guard reads
@@ -383,19 +404,19 @@ update. ONE button installs or updates everything in place; what protects the ca
   again during WL it is given back when WL stops. (2) wpa_supplicant 0.6.4 cannot tell a client switched off in the car's menu
   during the pause from the pause itself: WL may then switch it on again when it stops (until the next restart or menu change).
   (3) While WL runs the radio uses no Wi-Fi network as a client (online services through another hotspot).
-* **dnsmasq authoritative on the hotspot** (2026-12-17; **OFF by default since 2026-12-20**, switch `dnsmasq-auth`: car logs of 12-20 show two dnsmasq processes on the radio, so the guard never applied it ("2 processes run: left untouched"), and the one-process path is untested in the car and might restart the wrong instance; every WL install, new or over an earlier one, creates the kill-switch file `DNSMASQ_AUTH_OFF` when absent; `wlcp.sh switch dnsmasq-auth on` still enables it, but the next install sets it OFF again). After a unit start the iPhone joins
+* **dnsmasq authoritative on the hotspot** (2026-12-17; **on by default since 2026-12-23**, switch `dnsmasq-auth`: the unit shows two dnsmasq processes, the server and its child that runs the `dhcp-script` (car 2026-12-23), so until then the guard never applied it ("2 processes run: left untouched"); now the child is told by its parent and not counted. Car 2026-12-23, MU1161: 3 of 3 starts connected at the first attempt, 33 to 35 s after the start, before that the first attempt failed and it took 45 to 46 s). After a unit start the iPhone joins
   the remembered hotspot by itself and asks for its old address (DHCP INIT-REBOOT); the factory dnsmasq has lost its leases
   (`/ramdisk/dnsmasq.leases`) and is not authoritative, so it stays silent, and ~9 s later the phone drops its address and with it
   the AirPlay session being set up (`work/reviews/first-session-10s-20261217.md`). Once per unit start, in the guard's first rounds
   (the guard starts at ~10-15 s of uptime, phones join at ~20 s) and only while the receiver may run: when `pidin -p dnsmasq arg`
-  shows exactly one dnsmasq started without arguments (the factory start; the ULP start `-C /etc/dnsmasq_ulp.conf` or several of
-  them are left untouched) and its include `/tmp/dnsmasq.sdis.conf` (written by the factory startup and the connection manager's
+  shows exactly one dnsmasq server (with more than one process, `pidin -p dnsmasq family` tells which is a child of another) started
+  without arguments (the factory start; the ULP start `-C /etc/dnsmasq_ulp.conf` or several servers are left untouched) and its include `/tmp/dnsmasq.sdis.conf` (written by the factory startup and the connection manager's
   SDIS feature) has no `dhcp-authoritative` line, that one line is appended in place (`>>`: the include keeps its inode, owner and
   mode; a copy of the old content in `/ramdisk/wlcp/dnsmasq-auth.orig`), read back, and that dnsmasq is restarted: SIGTERM to its
   pid (SIGKILL after 3 s), `/eso/bin/apps/dnsmasq` started again without arguments and with no preload; unlike the factory
   `restart_dnsmasq.sh` no station is deauthenticated and the lease file is kept. The new dnsmasq must show in the process list
-  within 6 s; otherwise the include is put back as it was (in place), dnsmasq is started once more and a `WARNING` line says so
-  (dnsmasq is also the radio's DNS: never left down). The restart marker `dnsmasq-auth.restarting` (the old pid) exists until the
+  within 10 s; otherwise the include is put back as it was (in place), dnsmasq is started once more and a `WARNING` line says so
+  (dnsmasq is also the radio's DNS: never left down). The restart marker `dnsmasq-auth.restarting` (the old pid and its children, never taken for a new server) exists until the
   new dnsmasq was seen: a guard that stops then starts dnsmasq and checks it before it ends (the marker gets `state=ok` only with the
   pid of a dnsmasq seen running, else `state=failed`); the orphan watch of a guard that died starts it; a guard that finds the file
   at its start (an earlier guard died) starts dnsmasq once and checks it if none runs (also when the list shows only the old pid
@@ -461,7 +482,7 @@ update. ONE button installs or updates everything in place; what protects the ca
 
 | where | what |
 |---|---|
-| `/mnt/app/wlcp/` | installed files: `bt/real/btstack` (kept factory copy), `bt/libwlcp_bthook_bridge.so`, `bt/wlcpd`, `bt/wlcpd.conf`, `bt/wlcp-guard.sh`, `bt/airplayd`, `bt/airplayd.conf`, `bt/wlcp-bonjour`, `bt/wlcp-bonjour.conf`, `bt/wlcp-fw.sh` (automatic firewall), `bt/wlcpd-mac.conf` (Mac test card only), `bt/INSTALLED` (install record); `logs/` (at most 5 saved WL logs); `.bt-new` / `.bt-old` only while installing |
+| `/mnt/app/wlcp/` | installed files: `bt/real/btstack` (kept factory copy), `bt/libwlcp_bthook_bridge.so`, `bt/wlcpd`, `bt/wlcpd.conf`, `bt/wlcp-guard.sh`, `bt/airplayd`, `bt/airplayd.conf`, `bt/wlcp-bonjour`, `bt/wlcp-bonjour.conf`, `bt/wlcp-fw.sh` (automatic firewall), `bt/wlcpd-mac.conf` (Mac test card only), `bt/oem-icon.png`, `bt/wlcp-wldrv.sh`, `bt/FLAGS` (flag list), `bt/INSTALLED` (install record); `logs/` (at most 5 saved WL logs); `.bt-new` / `.bt-old` only while installing |
 | `/mnt/persist/wlcp/` | switches and markers (no logs: those are in `/mnt/ota/wlcp/logs`): `ENABLED`, `BT_DISABLED` (rescue card), the switch files `RECEIVER_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`, `MDNSD_DISABLED`, `HMI_DISABLED`, `BT_DELETE_WATCH_OFF`, `BT_PRIO_OFF`, `CLIENT_PAUSE_DISABLED`, `BT_TRACE_OFF`, `SI_SEED_OFF`, `DNSMASQ_AUTH_OFF` (exists = off) and `BT_CLIENT_ON`, `BT_RELEASE_ON` (exists = on); `gem.log` (+ `.1`); `pairing/` (`pi`, `pk.hex`, `ltsk`, `peers` and the guard's `.bak` copies: the receiver's identity, written by airplayd; never deleted by a button); `bt-last-phone` (the last iAP2 phone of the bridge library, 0600); `telnet-minutes` (optional, read only). Left by earlier cards and deleted by WL install: `stage-ok.*`, `bt-ok.*`, `bt-trial.*`, `BT_ACCEPT_NO_DAEMON`, and the files of the removed switches `VIDEO_ON`, `AUDIO_ON`, `MIC_ON`, `DISPLAY_ON`, `METADATA_TRIAL`, `MEDIA_DEFAULTS_2`; logs of earlier cards (`wifi-test.log`, `probe.log`) are deleted by "Delete all WL logs" |
 | `/mnt/ota/wlcp/logs/` | every WL log (design decision 2026-11-28: no logs in `/ramdisk`): `wlcpd.log`, `airplayd.log`, `airplayd-stats.log`, `wlcp-bonjour.log` (+ `.old`), `bthook.log` (bridge library), `wlcp-guard.log`, `hmi.log`, `bt-wrapper.log`, `fw-watch.log`, each with its `.1`; made by the guard |
 | `/ramdisk/wlcp/` | volatile files only, no logs: `log-space-ok` (the guard's marker: `/mnt/ota` has 1024 KB free, the scripts and the HMI package log only while it exists); the wrapper's `bt-pending`, `bt-off`, `bt-last`, `bt-count`; the library's markers (`bt-registering`, `bt-release`, `bt-release-trying`, `bt-client-trying`, `bt-reopen`); `wlcpd.pid`, `bt-phone`, `phone-gone`; the guard's `wlcp-guard.pid`, `.state`, `.stop`, `.pidin` (+ `.r`), `<name>.started`; `wlcpd.hb`; `airplayd.pid`, `receiver-state`, `airplayd.hb`; `wlcp-bonjour.pid`, `wlcp-bonjour.hb`; `receiver-ready`, `mac-test`, `hmi-hint`, `hmi/session`, `hmi/request`, `reset.request`, `reset.result`; the watcher's `fw-watch.pid`, `.count`, `.stop`, `.rules`, `fw-watch.tmp.*`; telnet's `inetd-wifi.conf`, `telnet-wifi.pid`, `telnet-wifi.on`, `telnet-wifi.last`; `bt-op.pid` while installing; `client-paused` (the guard switched the Wi-Fi client off); `dnsmasq-auth` (+ `.pidin`, `.orig`, `.restarting`: the guard's dnsmasq change of this unit start) |
@@ -469,7 +490,7 @@ update. ONE button installs or updates everything in place; what protects the ca
 | `/tmp/dnsmasq.sdis.conf` | factory dnsmasq include (RAM): the guard appends the one line `dhcp-authoritative` and restarts the factory dnsmasq `/eso/bin/apps/dnsmasq` once per unit start (kill switch `DNSMASQ_AUTH_OFF`) |
 | `127.0.0.1:57342` | localhost bridge port between the library and `wlcpd` |
 | TCP 5000 5001 6030 6031 7001, UDP 6020 7010 7070-7075, `127.0.0.1:57343..57345` | airplayd (route B): fixed ports the phone reaches on the hotspot (the firewall opens exactly these), loopback HMI ports (`airplayd/IPC.md`) |
-| `/mnt/persist/pmcp/DISABLED` | the ONLY path of another project that is looked at: read only, an extra kill switch |
+| `/mnt/persist/wlcp/ext-disabled.path` | a kill switch for another installer: one line, the absolute path of its switch file; WL is off while that file exists (and when the line is no plain path, `A-Za-z0-9/._-`); the switch file belongs under `/mnt/persist`, which is mounted when `btstack` starts; never made or deleted by this project |
 
 Storage budgets (checked with `df -k` before every write; a write below the floor is refused with a clear result line; the daemons
 check their own log floor of 1024 KB free):
@@ -495,7 +516,7 @@ check their own log floor of 1024 KB free):
 ## Safety model
 
 * **Default off.** The wrapper does anything at all (log, guard, preload) only while `/mnt/persist/wlcp/ENABLED` exists and neither
-  `/mnt/persist/wlcp/BT_DISABLED` nor `/mnt/persist/pmcp/DISABLED` does. Without ENABLED, with a wiped `/mnt/persist/wlcp`, or when
+  `/mnt/persist/wlcp/BT_DISABLED` nor the switch file named in `ext-disabled.path` does. Without ENABLED, with a wiped `/mnt/persist/wlcp`, or when
   `/ramdisk/wlcp` cannot be made, it `exec`s the factory btstack with an untouched environment and writes nothing. WL install
   creates ENABLED as its last step after everything is verified; WL install and the uninstall delete it before anything that is
   live changes. The other project's "remove everything" deletes its whole persist folder, so the absence of its DISABLED file proves
@@ -510,7 +531,7 @@ check their own log floor of 1024 KB free):
   checks with `type` that sleep, kill and rm exist on the launcher's PATH; otherwise the factory btstack starts and nothing is marked.
   The next boot tries the library again. Unverified: that a healthy btstack is started once per boot. The unrecoverable-by-card case is
   the wrapper's `exit 127` when the kept copy is not executable: only the uninstall or the rescue card help.
-* **Kill switches** (factory btstack, no preload, no guard): no `ENABLED`, `/mnt/persist/pmcp/DISABLED`, `/mnt/persist/wlcp/BT_DISABLED`,
+* **Kill switches** (factory btstack, no preload, no guard): no `ENABLED`, the switch file named in `/mnt/persist/wlcp/ext-disabled.path`, `/mnt/persist/wlcp/BT_DISABLED`,
   `/ramdisk/wlcp/bt-off`. The guard's own: `RECEIVER_DISABLED`, `MDNSD_DISABLED`, `AUTO_FW_DISABLED`, `FW_WATCH_DISABLED`.
 * **Verified install and removal.** Every file is hashed against the card before use and again after it is staged; the factory btstack
   is put back only from a copy that verifies (sha1 and size: the unit has sha1sum only; the build maps the sha256 pin to the sha1 of
@@ -528,22 +549,30 @@ check their own log floor of 1024 KB free):
 
 ```
 ./test.sh                        # or: make test.  bthook + wlcpd + unit scripts in ksh and mksh + the GEM card tools
-bash test/test_wlcp.sh           # the FULL unit-script run: every section, ksh and mksh in parallel
-bash test/test_wlcp.sh --quick   # the QUICK subset (static, install, wrapper, service; one shell): card/build_card.py runs it first
+bash test/test_wlcp.sh           # the FULL unit-script run: every part, ksh and mksh in parallel
+bash test/test_wlcp.sh --quick   # the QUICK subset (the parts marked quick; one shell): card/build_card.py runs it first
+bash test/test_wlcp.sh --list    # the parts: name, once or in every shell, quick or not, title
+bash test/test_wlcp.sh --part guard_dnsmasq        # one part (or several: --part again), in ksh and mksh
+bash test/test_wlcp.sh --part guard_dnsmasq mksh   # ... in one shell
 WLCP_MIB=/path/to/M.I.B._More-Incredible-Bash-3.6.0 ./test.sh   # also builds and verifies the two service cards
 python3 -I test/test_write_card.py   # write_card.py on fake card folders (test_wlcp.sh runs it too)
 ```
 
 The unit-script tests run against a fake unit tree in a temp dir with fake tools (uaputl, netstat, pidin, inetd, pfctl, df, sysctl,
-mdnsd ...), a fake btstack (the test build pins it; no firmware file is needed) and fake daemons. Sections:
+mdnsd ...), a fake btstack (the test build pins it; no firmware file is needed) and fake daemons. Every file `test/parts/NAME.sh` is a
+part: it runs alone or in any order, in its own process and directory, and what it leaves running is killed. To add one, add the file:
+three header lines (`# title:`, `# runs: once` or `every shell`, `# quick: yes` or `no`), `use` of the libraries it needs
+(`fake_unit`, `wrapper`, `guard`, `receiver`, `firewall`, `build`, `bplist_tool`), the checks (`ok`, `bad`, `expect_out`, `rc_is`), and
+`part_end` as the last line. A part that ends before that line, or runs no check, fails the run. The parts of one shell run one after
+the other, because the guard tests measure rounds of 50 ms against wall-clock limits. What the parts cover:
 
-* **static:** the generator (reproducible version, exactly the 24 buttons with their labels, the payload and manifest, the switch
+* **generator, builder, pins, unit_rules, cards, bundle** (run once): the generator (reproducible version, exactly the 24 buttons with their labels, the payload and manifest, the switch
   table), the builder's refusals of the templates (identity keys, secrets; no value ever printed; the in-session link keys
   accepted, a mismatch refused), the identity derivation, the bundle (checked with the companion project's loader), the pins of the prebuilt files, every log name of the sources matching the patterns of logs-clear, and the unit-side rules:
   `bash --posix -n`, `ksh -n`, `mksh -n`; no printf, tr, cut, rmdir; no double quote in backticks inside double quotes
-  (`test/check_backticks.py`); no apostrophe in `${x:-..}`; only `/mnt/persist/pmcp/DISABLED` of the other project, read only; no
+  (`test/check_backticks.py`); no apostrophe in `${x:-..}`; no path of another project; no
   write to the protected factory files; no slay, pkill, killall.
-* **install:** WL install from zero, over the current install, over an install of an earlier development level (old wrapper, BT_BOOT,
+* **install, update, uninstall, install_identity, joint_installer, logs, switches, duck, wldrv:** WL install from zero, over the current install, over an install of an earlier development level (old wrapper, BT_BOOT,
   old libraries, stage-ok / bt-ok / bt-trial markers), over a factory btstack with an old `bt/`, after a power cut at each step of
   the switch-over (WL is off, running it again finishes), a failure while staging (nothing changed), the refusals (no verified factory
   btstack, a corrupt card file, low space, unreadable df), the default switches (new install, update), BT_DISABLED, the uninstall
@@ -554,12 +583,12 @@ mdnsd ...), a fake btstack (the test build pins it; no firmware file is needed) 
   the next boot), no library, no guard, a wlcpd that does not listen, a gone guard's daemons, the log cap.
 * **service:** the rescue card (with a running guard and wlcpd, corrupt or missing copy, low space, unwritable switch, the hash check
   of a clean unit, a cut install) and WL install after it; the logs card.
-* FULL only: **telnet** (on, off, refusals, timer, sessions, failing kill), **rx** (wlcp-guard with fake daemons: start order, no
+* FULL only: **telnet** (on, off, refusals, timer, sessions, failing kill), **guard_\*, receiver** (wlcp-guard with fake daemons: start order, no
   preload, backoff, latch, stop file, SIGTERM/SIGKILL, kill switches, reset, mdnsd rules, pairing backup, gate, hang watchdog,
   descriptors, Mac mode, old switch files ignored; the receiver end to end through the installed wrapper: status, reset button,
-  latch, logs, factory start, WL install over a RUNNING install, uninstall, orphans, rescue), **fw** (the automatic firewall under the
+  latch, logs, factory start, WL install over a RUNNING install, uninstall, orphans, rescue), **firewall_guard, firewall_watcher** (the automatic firewall under the
   guard and the watcher alone: reloads of every base, NAT tie-break, unknown and ambiguous rules, the limit, kill switch, one
-  instance, close, log cap, load anchors of the car's pf.conf), the Mac test card, **rcc** (awk through `on -f mmx`, the exit status
+  instance, close, log cap, load anchors of the car's pf.conf), **mac_test** (the Mac test card), **rcc** (awk through `on -f mmx`, the exit status
   probe, df with a header or a wrapped row).
 
 The last line gives the number of passed checks and the duration. On the author's Mac the quick run takes about 1.5 minutes and the full run a few minutes.
@@ -760,9 +789,9 @@ bash bthook/build.sh /path/to/new-dir          # needs docker with the qnx65-arm
 
 Two identical builds are compared byte for byte, the export lists are checked (plain library: none; register and bridge
 libraries: exactly the two interposed C++ symbols), the ARM thunk is checked structurally (`check_thunk.py`). The btstack identity table
-(`bthook_ids*.h`) is checked against a research copy of the MU1161 btstack when `WLCP_BTSTACK` (a path you set; there is no
-default inside the repository) exists; that file is never committed. Copy the results to `prebuilt/`, update
-`SHA256SUMS` and `PINNED_BRIDGE_LIB` (the one library a card carries) in `card/wlcp_card.py` on purpose: a card is built only from
+(`firmware/MU1161/bthook_ids*.h`) is checked against a research copy of the MU1161 btstack when `WLCP_BTSTACK` (a path you set; there is no
+default inside the repository) exists; that file is never committed. Copy the results to `firmware/MU1161/prebuilt/`, update
+its `SHA256SUMS` and `bridge_lib` (the one library a card carries) in `firmware/MU1161/profile.json` on purpose: a card is built only from
 the pinned hashes.
 
 ```
@@ -840,12 +869,11 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
 11. "WL switch NAME on/off (toggles /mnt/persist/wlcp/FILE; shows every switch)" for NAME / FILE: receiver / RECEIVER_DISABLED,
     auto-fw / AUTO_FW_DISABLED (not on a `--no-auto-fw` card), fw-watch / FW_WATCH_DISABLED, mdnsd / MDNSD_DISABLED, hmi /
     HMI_DISABLED, bt-delete / BT_DELETE_WATCH_OFF, bt-prio / BT_PRIO_OFF, client-wifi / CLIENT_PAUSE_DISABLED, bt-client /
-    BT_CLIENT_ON, dnsmasq-auth / DNSMASQ_AUTH_OFF (OFF by default: every install creates the file when absent; the guard itself treats an absent file as on; from the next restart)
+    BT_CLIENT_ON, bt-page / BT_PAGE_ON (off by default), dnsmasq-auth / DNSMASQ_AUTH_OFF (on by default; OFF by hand stays over an install; from the next restart)
     (BT_RELEASE_ON has no button: always on, created by every install). Without a button: `wlcp.sh switch NAME on` / `off` sets
     that state without toggling (idempotent, nothing written when it is already so; any other third argument is refused with
     `WLCP_FAIL=SWITCH_ARGUMENT_UNKNOWN_...`), for scripts and other cards such as the RC rescue button (`switch dnsmasq-auth off`)
-12. The ducking mode of airplayd (user decision 2026-12-21), one button per mode (experimental card only; on a release card soft is
-    the default and the way back to v2.2.2 is reinstalling v2.2.2 or `duck_mode` in the tuning overlay):
+12. The ducking mode of airplayd (user decision 2026-12-21), one button per mode:
     "WL ducking: soft - lower music under prompts (default; from the next WL Reset or restart)",
     "WL ducking: factory - v2.2.2, music pauses (from the next WL Reset or restart)",
     "WL ducking: off - no ducking (from the next WL Reset or restart)".
@@ -859,7 +887,8 @@ GEM buttons, directly on the screen `=>M.I.B.<=` (hold MENU ~10 s -> =>M.I.B.<=)
     applies after "WL Reset Wireless CarPlay" (it restarts airplayd) or the next unit restart. Result line:
     `RESULT=DUCK_MODE effective=MODE (...)`; `effective` is `off` whatever the button when the installed `airplayd.conf` says
     `duck_relay = no`. "WL status" shows `ducking: MODE (tune overlay|default...)` and airplayd's own `ducking:` line of its
-    last start (the installed `airplayd.conf` never sets `duck_mode`, so the overlay's mode is the one in force).
+    last start; the flag list carries `conf|/mnt/persist/wlcp/airplayd-tune.conf|duck_mode|soft` (the installed `airplayd.conf`
+    never sets `duck_mode`, so that is the mode in force).
 
 Gone since the later simplification: the Wi-Fi tests, CarPlay cable diagnostics, the BT level buttons and BT confirm / try
 again, the firewall buttons (the automatic firewall stays), WL wifi shape, the video and code probes and display back.

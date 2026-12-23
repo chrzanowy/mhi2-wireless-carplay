@@ -28,7 +28,7 @@ void hmi_audio_init(hmi_audio *a, unsigned port, unsigned refresh_ms)
 
 void hmi_audio_close(hmi_audio *a)
 {
-    hmi_audio_unduck(a, 0, "exit", a->last_ms);
+    hmi_audio_unduck(a, 0, "exit", 0);
     if (a->fd >= 0)
         close(a->fd);
     a->fd = -1;
@@ -64,7 +64,7 @@ int hmi_audio_parse(const char *name)
 
 static void send_text(hmi_audio *a, const char *text, uint64_t now_ms)
 {
-    a->last_ms = now_ms;
+    wl_deadline_set(&a->refresh, now_ms, a->refresh_ms);
     if (a->fd < 0)
         return;
     a->datagrams++;
@@ -120,7 +120,7 @@ int hmi_audio_manual(hmi_audio *a, int kind, int on, uint64_t now_ms)
     return 0;
 }
 
-static int refresh_due(const hmi_audio *a) { return a->fd >= 0 && (wants(a) || a->repeats > 0); }
+static int refresh_on(const hmi_audio *a) { return a->fd >= 0 && (wants(a) || a->repeats > 0); }
 
 void hmi_audio_tick(hmi_audio *a, uint64_t now_ms)
 {
@@ -128,7 +128,7 @@ void hmi_audio_tick(hmi_audio *a, uint64_t now_ms)
     size_t n = 0;
     int k;
     unsigned w = wants(a);
-    if (!refresh_due(a) || now_ms - a->last_ms < a->refresh_ms)
+    if (!refresh_on(a) || !wl_deadline_due(&a->refresh, now_ms))
         return;
     for (k = 1; k < HA_KINDS; k++)
         if (w & (1u << k))
@@ -141,11 +141,7 @@ void hmi_audio_tick(hmi_audio *a, uint64_t now_ms)
 
 int hmi_audio_timeout_ms(const hmi_audio *a, uint64_t now_ms)
 {
-    uint64_t due;
-    if (!refresh_due(a))
-        return -1;
-    due = a->last_ms + a->refresh_ms;
-    return due <= now_ms ? 0 : (int)(due - now_ms);
+    return refresh_on(a) ? wl_deadline_left_ms(&a->refresh, now_ms) : -1;
 }
 
 int hmi_audio_granted(hmi_audio *a, const char *kind, const char *seq)

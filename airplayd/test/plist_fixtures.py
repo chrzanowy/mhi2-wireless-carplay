@@ -182,7 +182,8 @@ check(refused > len(base) - 10, 'every truncation refused')
 # /info from a config, read by plistlib
 conf = os.path.join(TMP, 'info.conf')
 with open(conf, 'w') as f:
-    f.write('name = "Test Car"\ndevice_id = 02:00:00:00:00:01\nbt_id = 02:00:00:00:00:02\ninfo_pk = yes\n')
+    f.write('name = "Test Car"\ndevice_id = 02:00:00:00:00:01\nbt_id = 02:00:00:00:00:02\ninfo_pk = yes\n'
+            'alt_enable = yes\nalt_safe_x = 240\nalt_safe_y = 60\nalt_safe_w = 320\nalt_safe_h = 340\n')
 out = os.path.join(TMP, 'info.bplist')
 rc, msg = run('info', conf, out)
 check(rc == 0, '/info built (%s)' % msg)
@@ -201,7 +202,7 @@ check(all(k in info['displays'][0] for k in ('uuid', 'widthPixels', 'heightPixel
                                               'features', 'primaryInputDevice')), '/info display keys')
 alt = info['displays'][1]
 check((alt['widthPixels'], alt['heightPixels'], alt['widthPhysical'], alt['heightPhysical'], alt['maxFPS']) == (800, 480, 240, 144, 40),
-      '/info alt display as the wired path: 800x480, 240x144 mm, 40 fps')
+      '/info alt display default: 800x480, 240x144 mm, 40 fps')
 check(alt.get('initialViewArea') == 0 and len(alt.get('viewAreas', [])) == 1, '/info alt viewAreas with initialViewArea 0')
 va = alt['viewAreas'][0]
 check((va['originXPixels'], va['originYPixels'], va['widthPixels'], va['heightPixels']) == (0, 0, 800, 480) and

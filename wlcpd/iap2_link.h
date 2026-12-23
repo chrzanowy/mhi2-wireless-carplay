@@ -12,6 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wl_clock.h"
+
 #define IAP2_SOF0 0xFF
 #define IAP2_SOF1 0x5A
 #define IAP2_HDR_LEN 9
@@ -69,7 +71,7 @@ typedef struct {
     size_t len;
     uint8_t seq;
     uint8_t tries;
-    uint32_t sent_at;
+    uint64_t sent_at;
 } iap2_txslot;
 
 typedef struct {
@@ -87,12 +89,11 @@ typedef struct {
     size_t rx_cap, rx_len;
     iap2_txslot win[IAP2_MAX_WINDOW];
     unsigned win_head, win_count;
-    int ack_pending;
+    wl_deadline ack;       /* armed = an ACK is owed, sent at the latest then */
     unsigned ack_count;
-    uint32_t ack_due;
-    uint32_t syn_at;
+    uint64_t syn_at;
     int detect_mode, detect_peer;
-    uint32_t detect_at;
+    wl_deadline detect;    /* the next detect sequence (detect_mode) */
     unsigned syn_tries;
     /* SYN resend timing (iap2_link_set_syn_timing): 0/0 = the retransmission values of `own` */
     int syn_timing_set;
@@ -130,7 +131,7 @@ void iap2_link_wifi_params(iap2_link_params *p);
 void iap2_link_set_syn_timing(iap2_link *l, unsigned resend_ms, unsigned max_syns);
 /* Detect mode: send the six detect bytes now and every 1000 ms while the link is idle; a detect sequence from the peer is not
  * echoed in this mode (we already sent ours) and starts our SYN at once (both references enter negotiation on the peer's marker). */
-void iap2_link_detect_start(iap2_link *l, uint32_t now);
+void iap2_link_detect_start(iap2_link *l, uint64_t now);
 
 /* Defaults for Bluetooth: version 1, 4 outstanding, 4096 byte packets, 2000 ms retransmit, 22 ms cumulative ack,
  * 30 retries, one control session (id 1, type 0, version 2). Values follow the unit's USB driver where it has them. */
@@ -141,18 +142,18 @@ int iap2_link_init(iap2_link *l, const iap2_link_params *own, const iap2_link_cb
 void iap2_link_free(iap2_link *l);
 
 /* Initiate synchronisation (send SYN). A peer SYN arriving without this call is answered with SYN+ACK. */
-int iap2_link_start(iap2_link *l, uint32_t now);
+int iap2_link_start(iap2_link *l, uint64_t now);
 /* Feed received bytes (any chunking). Returns the number of bytes taken: n, except when a detect sequence ends the link
  * (restart_on_detect, IAP2_WHY_PEER_DETECT): then the bytes after it are not taken (they belong to the next link, the caller
  * feeds them into the new one). */
-size_t iap2_link_input(iap2_link *l, const uint8_t *data, size_t n, uint32_t now);
+size_t iap2_link_input(iap2_link *l, const uint8_t *data, size_t n, uint64_t now);
 /* Run timers. Returns milliseconds until the next deadline, or -1 when no timer is armed. */
-int iap2_link_poll(iap2_link *l, uint32_t now);
+int iap2_link_poll(iap2_link *l, uint64_t now);
 /* Send one payload on a session (data packet with ack). IAP2_ERR_FULL when the window is full. With zero_ack (the session
  * link in the Wi-Fi profile) the packet is sent and not kept:
  * nothing waits for its acknowledgement and the window never fills. */
-int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, size_t len, uint32_t now);
-int iap2_link_send_control(iap2_link *l, const uint8_t *payload, size_t len, uint32_t now);
+int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, size_t len, uint64_t now);
+int iap2_link_send_control(iap2_link *l, const uint8_t *payload, size_t len, uint64_t now);
 size_t iap2_link_max_payload(const iap2_link *l);
 int iap2_link_send_rst(iap2_link *l);
 iap2_link_state iap2_link_get_state(const iap2_link *l);

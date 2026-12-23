@@ -91,14 +91,6 @@ int iap2_build_packet(uint8_t *out, size_t cap, uint8_t ctrl, uint8_t seq, uint8
     return (int)total;
 }
 
-static int due(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
-
-static int until(uint32_t now, uint32_t deadline)
-{
-    int32_t d = (int32_t)(deadline - now);
-    return d < 0 ? 0 : (int)d;
-}
-
 static void tx_raw(iap2_link *l, const uint8_t *p, size_t n)
 {
     l->st_tx_pkts++;
@@ -197,7 +189,7 @@ int iap2_link_parse_syn(const uint8_t *p, size_t len, iap2_link_params *out)
     return 0;
 }
 
-static void send_syn(iap2_link *l, uint32_t now)
+static void send_syn(iap2_link *l, uint64_t now)
 {
     uint8_t pl[10 + 3 * IAP2_MAX_SESSIONS], pk[IAP2_HDR_LEN + sizeof pl + 1];
     int n = build_syn_payload(&l->own, pl);
@@ -212,12 +204,12 @@ static void send_ack(iap2_link *l)
     uint8_t pk[IAP2_HDR_LEN];
     iap2_build_packet(pk, sizeof pk, IAP2_CTRL_ACK, l->send_seq, l->recv_seq, 0, NULL, 0);
     l->ack_sent = l->recv_seq;
-    l->ack_pending = 0;
+    wl_deadline_clear(&l->ack);
     l->ack_count = 0;
     tx_raw(l, pk, sizeof pk);
 }
 
-int iap2_link_start(iap2_link *l, uint32_t now)
+int iap2_link_start(iap2_link *l, uint64_t now)
 {
     if (l->state != IAP2_LINK_IDLE && l->state != IAP2_LINK_DEAD)
         return IAP2_ERR_STATE;
@@ -232,10 +224,10 @@ int iap2_link_start(iap2_link *l, uint32_t now)
 
 #define DETECT_RESEND_MS 1000
 
-void iap2_link_detect_start(iap2_link *l, uint32_t now)
+void iap2_link_detect_start(iap2_link *l, uint64_t now)
 {
     l->detect_mode = 1;
-    l->detect_at = now + DETECT_RESEND_MS;
+    wl_deadline_set(&l->detect, now, DETECT_RESEND_MS);
     tx_raw(l, iap2_detect_seq, 6);
 }
 
@@ -253,7 +245,7 @@ static void pick_control(iap2_link *l)
 
 /* Peer SYN without ACK: answer with SYN+ACK. Our proposal is adjusted to what the peer asks for. The session list is the
  * peer's, restricted to the types we offer (guess: the real phone behaviour over Bluetooth is not captured yet). */
-static void answer_syn(iap2_link *l, uint8_t peer_seq, const iap2_link_params *peer, uint32_t now)
+static void answer_syn(iap2_link *l, uint8_t peer_seq, const iap2_link_params *peer, uint64_t now)
 {
     iap2_link_params r = l->own;
     uint8_t pl[10 + 3 * IAP2_MAX_SESSIONS], pk[IAP2_HDR_LEN + sizeof pl + 1];
@@ -283,7 +275,7 @@ static void answer_syn(iap2_link *l, uint8_t peer_seq, const iap2_link_params *p
     l->rx_data = 0;
     l->send_seq = l->init_seq;
     l->ack_sent = peer_seq;
-    l->ack_pending = 0;
+    wl_deadline_clear(&l->ack);
     l->ack_count = 0;
     pick_control(l);
     pn = build_syn_payload(&r, pl);
@@ -295,7 +287,7 @@ static void answer_syn(iap2_link *l, uint8_t peer_seq, const iap2_link_params *p
         set_state(l, IAP2_LINK_UP, IAP2_WHY_SYNC_OK);
 }
 
-static void handle_syn_ack(iap2_link *l, uint8_t seq, uint8_t ack, const uint8_t *pl, size_t plen, uint32_t now)
+static void handle_syn_ack(iap2_link *l, uint8_t seq, uint8_t ack, const uint8_t *pl, size_t plen, uint64_t now)
 {
     iap2_link_params p;
     (void)now;
@@ -332,14 +324,14 @@ static unsigned win_limit(const iap2_link *l)
 
 static iap2_txslot *win_at(iap2_link *l, unsigned i) { return &l->win[(l->win_head + i) % IAP2_MAX_WINDOW]; }
 
-static void retransmit_slot(iap2_link *l, iap2_txslot *s, uint32_t now)
+static void retransmit_slot(iap2_link *l, iap2_txslot *s, uint64_t now)
 {
     s->pkt[6] = l->recv_seq; /* refresh the ack field and the header checksum */
     s->pkt[8] = iap2_cksum(s->pkt, 8);
     s->sent_at = now;
     s->tries++;
     l->st_retrans++;
-    l->ack_pending = 0;
+    wl_deadline_clear(&l->ack);
     l->ack_sent = l->recv_seq;
     tx_raw(l, s->pkt, s->len);
 }
@@ -357,7 +349,7 @@ static void process_ack(iap2_link *l, uint8_t ack)
     }
 }
 
-static void handle_eak(iap2_link *l, const uint8_t *pl, size_t plen, uint32_t now)
+static void handle_eak(iap2_link *l, const uint8_t *pl, size_t plen, uint64_t now)
 {
     unsigned i;
     size_t k;
@@ -372,7 +364,7 @@ static void handle_eak(iap2_link *l, const uint8_t *pl, size_t plen, uint32_t no
     }
 }
 
-static void handle_packet(iap2_link *l, const uint8_t *h, const uint8_t *pl, size_t plen, uint32_t now)
+static void handle_packet(iap2_link *l, const uint8_t *h, const uint8_t *pl, size_t plen, uint64_t now)
 {
     uint8_t ctrl = h[4], seq = h[5], ack = h[6], sess = h[7];
     l->st_rx_pkts++;
@@ -422,19 +414,16 @@ static void handle_packet(iap2_link *l, const uint8_t *h, const uint8_t *pl, siz
     l->rx_data++;
     if (++l->ack_count >= l->neg.max_cumack) {
         /* deliver first, the callback may send and thereby piggyback the ack */
-        l->ack_pending = 1;
-        l->ack_due = now;
-    } else if (!l->ack_pending) {
-        l->ack_pending = 1;
-        l->ack_due = now + l->neg.cumack_ms;
-    }
+        wl_deadline_set(&l->ack, now, 0);
+    } else if (!l->ack.armed)
+        wl_deadline_set(&l->ack, now, l->neg.cumack_ms);
     if (l->cb.on_data)
         l->cb.on_data(l->cb.ctx, sess, pl, plen);
-    if (l->ack_pending && l->ack_count >= l->neg.max_cumack && l->state == IAP2_LINK_UP)
+    if (l->ack.armed && l->ack_count >= l->neg.max_cumack && l->state == IAP2_LINK_UP)
         send_ack(l);
 }
 
-size_t iap2_link_input(iap2_link *l, const uint8_t *data, size_t n, uint32_t now)
+size_t iap2_link_input(iap2_link *l, const uint8_t *data, size_t n, uint64_t now)
 {
     size_t n0 = n;
     while (n) {
@@ -518,36 +507,37 @@ size_t iap2_link_input(iap2_link *l, const uint8_t *data, size_t n, uint32_t now
     return n0;
 }
 
-int iap2_link_poll(iap2_link *l, uint32_t now)
+int iap2_link_poll(iap2_link *l, uint64_t now)
 {
-    int next = -1, d;
+    int next = -1;
+    wl_deadline dl;
     if (l->detect_mode && l->state == IAP2_LINK_IDLE) {
-        if (due(now, l->detect_at)) {
+        if (wl_deadline_due(&l->detect, now)) {
             tx_raw(l, iap2_detect_seq, 6);
-            l->detect_at = now + DETECT_RESEND_MS;
+            wl_deadline_set(&l->detect, now, DETECT_RESEND_MS);
         }
-        return until(now, l->detect_at);
+        return wl_deadline_left_ms(&l->detect, now);
     }
     if (l->state == IAP2_LINK_SYN_SENT) {
         unsigned every = l->syn_timing_set ? l->syn_resend_ms : l->own.retrans_ms;
         unsigned most = l->syn_timing_set ? l->syn_max : l->own.max_retrans;
-        uint32_t dl = l->syn_at + every;
-        if (due(now, dl)) {
+        wl_deadline_set(&dl, l->syn_at, every);
+        if (wl_deadline_due(&dl, now)) {
             if ((most || !l->syn_timing_set) && l->syn_tries >= most) {
                 set_state(l, IAP2_LINK_DEAD, IAP2_WHY_SYN_TIMEOUT);
                 return -1;
             }
             send_syn(l, now);
-            dl = l->syn_at + every;
+            wl_deadline_set(&dl, l->syn_at, every);
         }
-        return until(now, dl);
+        return wl_deadline_left_ms(&dl, now);
     }
     if (l->state != IAP2_LINK_UP)
         return -1;
     if (l->win_count) {
         iap2_txslot *s = win_at(l, 0);
-        uint32_t dl = s->sent_at + l->neg.retrans_ms;
-        if (due(now, dl)) {
+        wl_deadline_set(&dl, s->sent_at, l->neg.retrans_ms);
+        if (wl_deadline_due(&dl, now)) {
             unsigned i;
             if (s->tries >= l->neg.max_retrans) {
                 win_clear(l);
@@ -556,23 +546,16 @@ int iap2_link_poll(iap2_link *l, uint32_t now)
             }
             for (i = 0; i < l->win_count; i++)
                 retransmit_slot(l, win_at(l, i), now);
-            dl = s->sent_at + l->neg.retrans_ms;
+            wl_deadline_set(&dl, s->sent_at, l->neg.retrans_ms);
         }
-        next = until(now, dl);
+        next = wl_deadline_left_ms(&dl, now);
     }
-    if (l->ack_pending) {
-        if (due(now, l->ack_due))
-            send_ack(l);
-        else {
-            d = until(now, l->ack_due);
-            if (next < 0 || d < next)
-                next = d;
-        }
-    }
-    return next;
+    if (wl_deadline_due(&l->ack, now))
+        send_ack(l); /* clears it */
+    return wl_sooner_ms(next, wl_deadline_left_ms(&l->ack, now));
 }
 
-int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, size_t len, uint32_t now)
+int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, size_t len, uint64_t now)
 {
     iap2_txslot *s;
     int t;
@@ -586,7 +569,7 @@ int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, siz
             return IAP2_ERR;
         l->send_seq++;
         t = iap2_build_packet(pk, IAP2_HDR_LEN + len + 1, IAP2_CTRL_ACK, l->send_seq, l->recv_seq, session_id, payload, len);
-        l->ack_pending = 0;
+        wl_deadline_clear(&l->ack);
         l->ack_count = 0;
         l->ack_sent = l->recv_seq;
         tx_raw(l, pk, (size_t)t);
@@ -606,14 +589,14 @@ int iap2_link_send(iap2_link *l, uint8_t session_id, const uint8_t *payload, siz
     s->tries = 0;
     s->sent_at = now;
     l->win_count++;
-    l->ack_pending = 0;
+    wl_deadline_clear(&l->ack);
     l->ack_count = 0;
     l->ack_sent = l->recv_seq;
     tx_raw(l, s->pkt, s->len);
     return 0;
 }
 
-int iap2_link_send_control(iap2_link *l, const uint8_t *payload, size_t len, uint32_t now)
+int iap2_link_send_control(iap2_link *l, const uint8_t *payload, size_t len, uint64_t now)
 {
     if (!l->have_control)
         return IAP2_ERR_STATE;

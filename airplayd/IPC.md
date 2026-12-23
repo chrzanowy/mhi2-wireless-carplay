@@ -55,7 +55,7 @@ and after every return), and `airplayd stopped listening: <reason>` whenever the
 iPhone: device node`, `wired iPhone: /fs entry`, `wired iPhone: PPS device object`, `no address on the hotspot interface`, `daemon stops`. (A changed hotspot address rebinds without these lines.)
 
 State file `receiver_state_path` (default `/ramdisk/wlcp/receiver-state`, empty = not written), written by airplayd with
-`.new` + rename at every change, removed at exit, at most 256 bytes, `key=value` lines, LF, unknown keys to be ignored:
+`.new` + rename at every change (a failed write is tried again every 500 ms), removed at exit, at most 256 bytes, `key=value` lines, LF, unknown keys to be ignored:
 
     v=1
     state=listening|yielded|idle
@@ -166,6 +166,7 @@ with audio): if that line never appears in a long session, `yes` can be consider
 | `/mnt/persist/wlcp/phones` (`phones_path`) | wlcpd → airplayd | wlcpd's map Bluetooth address → pairing, read at a session SETUP |
 | `/mnt/persist/wlcp/forget.pending` (`forget_pending_path`) | wlcpd → airplayd | pairings to remove at the next start |
 | `/ramdisk/wlcp/airplayd.err` (`err_path`) | airplayd → wlcpd | the last error for the settings app |
+| `second-screen.conf` (`second_screen_path`) | another project → airplayd | section "Second screen"; read once at start, never written |
 
 57343, 57344 and 57345 are the ports of our own range; the configuration refuses a `ctl_port` equal to `hmi_nudge_port` or
 `listen_port`, and a `hmi_audio_port` equal to any of the three. Datagrams from any address other than 127.0.0.1 are ignored on both ports.
@@ -243,8 +244,8 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `siri [down\|up]` | `requestSiri` 2 and 3; or only 2 or only 3 |
 | `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true (every time). When the value differs from what the phone last got on that control connection (the `/info` value, or the last change; unknown = differs), also `uiAppearanceUpdate` and `mapAppearanceUpdate` `{uuid, appearanceMode 0 light / 1 dark, appearanceSetting 1}` for every display `/info` declares (main; alt when `alt_enable`), with the uuids of `/info`: the displays declare their appearance in `/info`, and `setNightMode` alone changed nothing on the phone (car 2026-12-17). Command names and params from the stock CarPlay SDK on MIB2 (reverse-engineering notes, not yet confirmed by a phone). Log: one INFO line `night N: setNightMode + uiAppearanceUpdate/mapAppearanceUpdate ...` per change, and the phone's reply to each of these three commands by name (`events: phone answered <status> to <type> cseq <n>`, INFO for 200, WARN otherwise). `status` ends in `night=0\|1\|?` |
 | `ui [URL]`, `showui [URL]` | `requestUI` (params.url when given) |
-| `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display |
-| `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
+| `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display; `err no second screen` when that is off |
+| `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (another project's steering-wheel zoom, issue #13); `err no map stream` without one |
 | `modes screen\|audio take\|untake\|borrow\|unborrow [user\|nice]` | `changeModes` for that resource; the optional word is the HMI's transfer priority (`user` → transferPriority 500 userInitiated, `nice` → 100 niceToHave); without it a take is 100 and a borrow 500 (as before). Constraints unchanged (take: take/borrow/unborrow 100; borrow: unborrow 500) |
 | `hid touch\|knob\|media\|telephony HEX` | `hidSendReport` with these report bytes (diagnostics) |
 | `status` | nothing; the answer is `session=none\|offered\|up screen=.. audio=.. speech=.. call=.. turns=.. video=off\|waiting\|open\|busy cluster=off\|idle\|active\|busy\|preempted audio=<stream types or none> mic=on\|off hmiaudio=<wants or none>/<granted> hmi=started\|stopped duck=soft\|factory\|off ducked=on\|off duckpath=soft\|factory\|none` (`duck` = the mode in force, `ducked` = a duck in force now, `duckpath` = the path the last duck took, section "Ducking") |
@@ -480,7 +481,7 @@ TEARDOWN (review A-W1): for 110 the decoder is released, the layer hidden and th
 owner is given back. [unverified: whether a real phone reconnects 110/111 without a new SETUP after a Wi-Fi drop; if it does,
 the stream stays dark until the phone sets it up again]
 
-The event channel's queue and loss (issue #11 tester 2026-12-16: touch and the AID map froze while picture and sound went on):
+The event channel's queue and loss (issue #11 tester 2026-12-16: touch and the cluster map froze while picture and sound went on):
 
 - Commands wait in a queue as plist bodies; the request line, headers and CSeq are written when a command is sealed, so the
   CSeq the phone sees has no gaps. Sealed bytes are never dropped (the nonces count on); commands are sealed only while fewer
@@ -492,10 +493,14 @@ The event channel's queue and loss (issue #11 tester 2026-12-16: touch and the A
   the count in the channel's end lines. `changeModes`, `requestUI`, `requestSiri` and `iAPSendMessage` are never dropped.
 - Fail fast: a frame that does not open, a message that does not parse, a send error or an input overflow drop the channel
   (`events: <why>, channel dropped ...`); the phone closing it, or the socket taking none of our bytes for `events_stall_s`
-  (10 s), and a second session SETUP on the same pair-verify (the phone's new connection would be refused), too. Each marks the
+  (10 s; not during a phone call, then counted from its end), the phone answering none of our commands for `events_silent_s` (15 s; `events: the phone answers no command ...` names the
+  first unanswered one; during a phone call only logged, dropped 15 s after its end), and a second session SETUP on the same pair-verify (the phone's new connection would be refused), too. Each marks the
   channel lost (a lost channel takes no more commands): the phone cannot reopen it on the same pair-verify, so a recorded session ends
   `events_lost_end_s` (3 s) later (`control ...: the event channel is lost (<why>, <ms> ms ago) ...: session ended`) and the
-  phone starts a new one. [unverified: that a real phone starts a new session at once after we close the control connection]
+  phone starts a new one. Its Bluetooth link is down by then (it dropped it when the session began), so the
+  phone does not come back by itself (car 2026-12-23): for a session lost this way (also: nothing from the phone any more, unless it closed the
+  event channel itself) the Bluetooth reopen request has the line `page=1` (`bthook/README.md`, "Page after a lost session"). A session that
+  the phone or the HMI ended, a phone that left the hotspot, the cable and the first listen never set it.
 
 ## In-session iAP2 link (airplayd ↔ wlcpd)
 
@@ -554,7 +559,7 @@ Not an interface; listed because the log lines and the exit status are seen from
 
 - Threads: the `poll()` loop (control, pairing, events and touch, HMI, iAP2 link, heartbeat, presence, the command ports, and the
   receive of the two TCP screen streams), video (110: decrypt, records, H.264, every libKD / NvSS / dmdt call), cluster (111
-  into the AID ring, owner idle / retake timers) and audio (reads the UDP data sockets of 100/101/102 itself through a dup:
+  into the second screen's ring, owner idle / retake timers) and audio (reads the UDP data sockets of 100/101/102 itself through a dup:
   decrypt, jitter buffer, decode, the sink; microphone pacing and send). Each media thread has an explicit stack
   (`thread_stack_kb`, default 256, 64..4096) and blocks every signal.
 - Queues: the screen bytes go to their thread through a bounded queue (`video_queue_kb` 512, 128..16384; `cluster_queue_kb` 128,
@@ -632,6 +637,30 @@ is logged and never stops the daemon. On other systems nothing is set and one li
     asymmetry of the timing round trip); on 110 one sample per queue item (its last complete frame).
   - `rtt_ms n p50 max`: the raw delay (round trip less the phone's own time) of each timing response.
   A `session <id> end:` summary (without the latency fields).
+
+## Second screen
+
+The phone can send a second picture (an "alt" display, stream 111), for example a map for an instrument cluster. airplayd does not know
+who shows it. It is off unless another project puts a file at `second_screen_path` (default `/mnt/persist/wlcp/second-screen.conf`):
+
+```
+alt_enable = yes
+cluster_src_dir = /ramdisk/example-src
+cluster_ring_path = /ramdisk/example-ring.bin
+cluster_idr_path = /ramdisk/example-idr.request
+# optional: alt_uuid alt_url alt_width alt_height alt_width_mm alt_height_mm alt_fps alt_primary_input alt_features
+#           alt_safe_x alt_safe_y alt_safe_w alt_safe_h alt_keyframe_frames cluster_retake_ms cluster_owner_idle_ms
+```
+
+- Only these keys (`alt_scale_path` of an older version is skipped). `alt_enable = yes` needs the three `cluster_` paths: the owner directory, the frame ring and the keyframe request
+  file of the consumer (contract: `cluster/vendor/`).
+- The other project writes the file (temporary name in the same directory, then rename) and deletes it; WL never does either.
+- Read once at airplayd start, before the tuning overlay, whose values win (`airplayd -n` does not
+  read it). No file: what airplayd.conf says, which on every card is no second
+  screen (`alt_enable` is never set there), and the phone is not told of one. A damaged file (unknown key, bad value, a path missing, more than 4 KB, not a regular file, cannot be opened): nothing of it is taken, the
+  second screen is off, the rest runs.
+- Log, one line: `second screen on`, `second screen off (no file)`, `second screen off`, or the WARN
+  `second screen off: <path> is damaged (<reason>)`.
 
 ## Not here (yet)
 

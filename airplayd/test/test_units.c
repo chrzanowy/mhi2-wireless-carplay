@@ -31,6 +31,15 @@
 #include "tcheck.h"
 #include "wlcp_log.h"
 
+/* fsync of everything linked into this test, wl_file.c included (the executable's symbol comes before the C library's): counted */
+static unsigned g_syncs;
+int fsync(int fd)
+{
+    (void)fd;
+    g_syncs++;
+    return 0;
+}
+
 static char g_dir[256];
 
 static void path(char *out, const char *name) { snprintf(out, 300, "%s/%s", g_dir, name); }
@@ -52,15 +61,26 @@ static void ephemeral(ap_conf *c)
     c->event_port = c->timing_port = c->keepalive_port = c->screen_port = c->alt_screen_port = c->audio_port_base = c->data_port = 0;
 }
 
+/* a second screen with a safe area, as another project's file sets it */
+static void second_on(ap_conf *c)
+{
+    c->alt.enable = 1;
+    c->alt.safe_x = 240;
+    c->alt.safe_y = 60;
+    c->alt.safe_w = 320;
+    c->alt.safe_h = 340;
+}
+
 static void conf_tests(void)
 {
     ap_conf c;
     char err[200], p[300];
     ap_conf_defaults(&c);
     CHECK(ap_conf_validate(&c, err, sizeof err) == 0, "defaults are valid (%s)", err);
-    CHECK(c.alt.safe_x == 240 && c.alt.safe_y == 60 && c.alt.safe_w == 320 && c.alt.safe_h == 340 && !c.main.safe_w &&
-              c.alt_keyframe_frames == 0,
-          "defaults: alt safe area 240/60/320/340, no main safe area, periodic alt keyframe off");
+    CHECK(!c.alt.safe_x && !c.alt.safe_y && !c.alt.safe_w && !c.alt.safe_h && !c.main.safe_w && c.alt_keyframe_frames == 0,
+          "defaults: no safe area on either display, periodic alt keyframe off");
+    second_on(&c);
+    CHECK(ap_conf_validate(&c, err, sizeof err) == 0, "second screen with a safe area is valid (%s)", err);
     c.alt.safe_w = 600;
     CHECK(ap_conf_validate(&c, err, sizeof err) == -1 && strstr(err, "alt_safe"), "alt safe area outside the display refused (%s)", err);
     c.alt.safe_w = 0;
@@ -113,6 +133,50 @@ static void conf_tests(void)
         put_file("tune-dm.conf", "duck_mode = loud\n");
         CHECK(ap_conf_load_tune(&t, p, ig, sizeof ig, ap, sizeof ap, err, sizeof err) == -1 && !strcmp(t.duck_mode, "factory"),
               "tuning overlay: a bad duck_mode changes nothing");
+    }
+    { /* the second screen file: off without it, all or nothing */
+        static const char OK[] = "# second screen\nalt_enable = yes\nalt_width = 640\nalt_height = 360\nalt_scale_path = /x/scale\ncluster_src_dir = /x/src\n"
+                                 "cluster_ring_path = /x/ring\ncluster_idr_path = /x/idr\n";
+        static const char *const bad[] = {
+            "alt_enable = yes\n",                                                                  /* no paths */
+            "alt_enable = yes\ncluster_src_dir = /x\ncluster_ring_path = /x/r\n",                  /* one missing */
+            "alt_enable = yes\ncluster_src_dir = x\ncluster_ring_path = /r\ncluster_idr_path = /i\n", /* a relative path */
+            "alt_enable = maybe\n", "alt_enable = no\nmain_width = 800\n", "alt_enable = no\nname = X\n",
+            "alt_enable = no\ncluster_create_ring = yes\n", "alt_enable\n", "alt_enable = no\nalt_uuid = 1\nalt_width = 1\n"};
+        ap_conf t, ref;
+        size_t bi, ki;
+        ap_conf_defaults(&t);
+        ref = t;
+        CHECK(!t.alt.enable && !strcmp(t.second_screen_path, "/mnt/persist/wlcp/second-screen.conf"),
+              "second screen: off by default");
+        path(p, "second-none.conf");
+        CHECK(ap_conf_load_second(&t, p, err, sizeof err) == 1 && !memcmp(&t, &ref, sizeof t), "second screen: no file, nothing changed");
+        put_file("second.conf", OK);
+        path(p, "second.conf");
+        CHECK(ap_conf_load_second(&t, p, err, sizeof err) == 0 && t.alt.enable && t.alt.width == 640 && !strcmp(t.cluster_ring_path, "/x/ring") &&
+                  t.main.width == ref.main.width,
+              "second screen: a good file switches it on, the retired alt_scale_path is skipped (%s)", err);
+        for (bi = 0; bi < sizeof bad / sizeof bad[0]; bi++) {
+            t = ref;
+            t.alt.enable = 1; /* also when the configuration itself had it on */
+            put_file("second.conf", bad[bi]);
+            err[0] = 0;
+            CHECK(ap_conf_load_second(&t, p, err, sizeof err) == -1 && err[0] && !memcmp(&t, &ref, sizeof t),
+                  "second screen: damaged file %u: off, nothing of it taken (%s)", (unsigned)bi, err);
+        }
+        t = ref;
+        t.alt.enable = 1;
+        put_file("second.conf", OK);
+        chmod(p, 0);
+        if (geteuid() != 0) {
+            CHECK(ap_conf_load_second(&t, p, err, sizeof err) == -1 && !memcmp(&t, &ref, sizeof t), "second screen: unreadable file: off (%s)", err);
+            CHECK(ap_conf_load_tune(&t, p, NULL, 0, NULL, 0, err, sizeof err) == 1 && !memcmp(&t, &ref, sizeof t),
+                  "tuning overlay: an unreadable file counts as none");
+        }
+        chmod(p, 0600);
+        for (ki = 0; ap_conf_second_keys()[ki]; ki++)
+            CHECK(!strncmp(ap_conf_second_keys()[ki], "alt_", 4) || !strncmp(ap_conf_second_keys()[ki], "cluster_", 8), "second screen key %s",
+                  ap_conf_second_keys()[ki]);
     }
     put_file("d.conf", "night_mode = maybe\n");
     path(p, "d.conf");
@@ -184,7 +248,9 @@ static void ident_tests(void)
     path(pk, "pairing/pk.hex");
     path(sk, "pairing/ltsk");
     path(peers, "pairing/peers");
+    g_syncs = 0;
     CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0, "identity created (%s)", err);
+    CHECK(g_syncs == 3, "pi, ltsk and pk.hex are on the flash before their rename (%u fsync)", g_syncs);
     CHECK(strlen(a.pi) == 36 && a.pi[14] == '4', "pi is a version 4 UUID");
     f = fopen(pk, "r");
     CHECK(f && fgets(buf, sizeof buf, f) && strlen(buf) == 65, "pk.hex: 64 hex + newline");
@@ -203,7 +269,9 @@ static void ident_tests(void)
     memset(id, 'p', sizeof id);
     memset(key, 0x42, sizeof key);
     CHECK(h.find_peer(h.ctx, id, sizeof id, got) != 0, "unknown peer");
+    g_syncs = 0;
     CHECK(h.save_peer(h.ctx, id, sizeof id, key) == 0, "peer saved");
+    CHECK(g_syncs == 1, "peers is on the flash before its rename (%u fsync)", g_syncs);
     CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0 && a.npeers == 1, "peer file read back");
     h = ap_ident_hooks(&a);
     CHECK(h.find_peer(h.ctx, id, sizeof id, got) == 0 && !memcmp(got, key, 32), "peer found after a restart");
@@ -233,7 +301,7 @@ static void ident_tests(void)
 
 /* ---- pairing guard (guard.h) ---- */
 static uint64_t g_fake_ms;
-static uint64_t fake_mono(void) { return g_fake_ms; }
+static uint64_t fake_mono(void *ctx) { (void)ctx; return g_fake_ms; }
 static uint8_t g_fake_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static int g_fake_mac_ok;
 static int fake_mac(uint32_t ip, uint8_t mac[6])
@@ -313,7 +381,7 @@ static void guard_tests(void)
     CHECK(guard_parse_record("v=1\nt=1\nwifi_ts_ms=9z\n", 22, &r) == -1, "record with a bad wifi_ts_ms refused");
     path(rp, "bt-phone");
     guard_init(&g, rp, 120, 5);
-    g.mono_ms = fake_mono;
+    g.clock.now_ms = fake_mono;
     g.mac_of = fake_mac;
     g_fake_ms = 1000000;
     CHECK(guard_window(&g, 0x0a000005u, &why) == -1 && why, "no record: pair-setup refused (%s)", why ? why : "-");
@@ -362,7 +430,7 @@ static void guard_tests(void)
     CHECK(guard_parse_record("v=1 bt=- id=- ts_ms=5 wifi_ts_ms=4 mac=02:11:22:33:44:55\n", 56, &r) == 0 && r.key[0] == 0 &&
               r.have_wifi_t && r.wifi_t == 4 && r.have_mac, "unknown phone (bt=- id=-): no key; wifi_ts_ms and mac parsed");
     guard_init(&g, rp, 120, 5);
-    g.mono_ms = fake_mono;
+    g.clock.now_ms = fake_mono;
     g.mac_of = fake_mac;
     {
         uint64_t hand = g_fake_ms;
@@ -509,6 +577,11 @@ static void info_tests(void)
     int found_aac = 0;
     ap_conf_defaults(&c);
     memset(pk, 7, sizeof pk);
+    n = info_build(&c, "x", pk, out, sizeof out);
+    CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK && bp_count(&d, bp_dict_get(&d, bp_root(&d), "displays")) == 1,
+          "no second screen by default: /info has the main display only");
+    second_on(&c);
+    memset(pk, 7, sizeof pk);
     n = info_build(&c, "11111111-2222-4333-8444-555555555555", pk, out, sizeof out);
     CHECK(n > 3000 && n < 12000, "/info built (%ld bytes)", n);
     CHECK(bp_open(&d, out, (size_t)n, NULL) == BP_OK, "/info parses");
@@ -527,7 +600,7 @@ static void info_tests(void)
     CHECK(bp_get_uint(&d, e, "widthPixels", &v) == 0 && v == 800 && bp_get_uint(&d, e, "heightPixels", &v) == 0 && v == 480 &&
               bp_get_uint(&d, e, "widthPhysical", &v) == 0 && v == 240 && bp_get_uint(&d, e, "heightPhysical", &v) == 0 && v == 144 &&
               bp_get_uint(&d, e, "maxFPS", &v) == 0 && v == 40,
-          "alt display default as the wired path: 800x480, 240x144 mm, 40 fps");
+          "alt display default: 800x480, 240x144 mm, 40 fps");
     {
         bp_obj va = bp_dict_get(&d, e, "viewAreas"), a0, sa;
         uint64_t x, y, w, h;
@@ -834,6 +907,7 @@ static void session_tests(void)
     memset(shared, 3, sizeof shared);
     memset(&cb, 0, sizeof cb);
     ap_conf_defaults(&c);
+    second_on(&c);
     ephemeral(&c);
     strcpy(c.listen_addr, "127.0.0.1");
     session_init(&s, &c, &cb, 0x7f000001u, shared);
@@ -852,7 +926,7 @@ static void session_tests(void)
           "timing, event and keep-alive ports; timing client on");
     CHECK(bp_count(&d, bp_dict_get(&d, r, "enabledFeatures")) == 1 &&
               bp_str_eq(&d, bp_array_at(&d, bp_dict_get(&d, r, "enabledFeatures"), 0), "altScreen"),
-          "enabledFeatures = [altScreen] by default");
+          "enabledFeatures = [altScreen] with a second screen");
     CHECK(session_feedback(&s, out, sizeof out, 0) == 0, "feedback without audio: empty body");
     /* stream SETUP: 110 + 102 + an unknown 130 + 120 */
     bpw_init(&w, nodes, 64, arena, sizeof arena);
@@ -915,6 +989,47 @@ static void session_tests(void)
     CHECK(session_teardown(&s, body, (size_t)n) == 0 && !s.st[0].used && s.st[1].used && s.active, "TEARDOWN of the screen only");
     CHECK(session_teardown(&s, NULL, 0) == 1 && !s.active && !s.st[1].used && s.tfd < 0 && s.ev.lfd < 0, "TEARDOWN of the session");
     CHECK(!memcmp(s.shared, shared, 32), "the verified secret survives a session TEARDOWN");
+    session_close(&s);
+}
+
+/* no second screen (the default): not offered in the session SETUP; a phone that sets up 111 all the same is answered, not refused */
+static void session_without_second_tests(void)
+{
+    ap_conf c;
+    ap_session s;
+    ap_callbacks cb;
+    uint8_t shared[32], body[1024], out[4096];
+    bp_writer w;
+    bpw_node nodes[32];
+    char arena[256];
+    uint32_t r, arr, st;
+    long n, k;
+    bp_doc d;
+    memset(shared, 3, sizeof shared);
+    memset(&cb, 0, sizeof cb);
+    ap_conf_defaults(&c);
+    ephemeral(&c);
+    strcpy(c.listen_addr, "127.0.0.1");
+    session_init(&s, &c, &cb, 0x7f000001u, shared);
+    bpw_init(&w, nodes, 32, arena, sizeof arena);
+    r = bpw_dict(&w);
+    bpw_put_uint(&w, r, "timingPort", 9);
+    n = bpw_serialize(&w, r, body, sizeof body);
+    k = session_setup(&s, body, (size_t)n, out, sizeof out, ap_now_ns());
+    CHECK(k > 0 && bp_open(&d, out, (size_t)k, NULL) == BP_OK && bp_count(&d, bp_dict_get(&d, bp_root(&d), "enabledFeatures")) == 0,
+          "no second screen: enabledFeatures without altScreen");
+    bpw_init(&w, nodes, 32, arena, sizeof arena);
+    r = bpw_dict(&w);
+    arr = bpw_array(&w);
+    st = bpw_dict(&w);
+    bpw_put_uint(&w, st, "type", 111);
+    bpw_put_uint(&w, st, "streamConnectionID", 5);
+    bpw_add(&w, arr, st);
+    bpw_put(&w, r, "streams", arr);
+    n = bpw_serialize(&w, r, body, sizeof body);
+    k = session_setup(&s, body, (size_t)n, out, sizeof out, ap_now_ns());
+    CHECK(k > 0 && s.active, "no second screen: SETUP 111 answered, the session goes on");
+    session_teardown(&s, NULL, 0);
     session_close(&s);
 }
 
@@ -1204,6 +1319,32 @@ static int fake_nolink(const char *a, const char *b)
     return -1;
 }
 
+static const char OTHER_PI[] = "11111111-2222-4333-8444-555555555555";
+static int racing_link(const char *a, const char *b)
+{
+    put_file("race/pi", "11111111-2222-4333-8444-555555555555\n"); /* wlcp-bonjour was a moment faster */
+    return link(a, b);
+}
+
+/* pi appears between the look for it and its creation: that one is taken, never replaced (both daemons must announce one pi) */
+static void pi_race_tests(void)
+{
+    ap_ident a;
+    char d[300], pi[300], pk[300], sk[300], peers[300], tmp[330], err[200];
+    struct stat st;
+    path(d, "race");
+    mkdir(d, 0700);
+    path(pi, "race/pi");
+    path(pk, "race/pk.hex");
+    path(sk, "race/ltsk");
+    path(peers, "race/peers");
+    snprintf(tmp, sizeof tmp, "%s.tmp%ld", pi, (long)getpid());
+    ap_ident_link = racing_link;
+    CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0 && !strcmp(a.pi, OTHER_PI), "pi made by another meanwhile: taken (%s)", err);
+    CHECK(stat(tmp, &st) != 0, "pi made by another meanwhile: no temporary file left");
+    ap_ident_link = link;
+}
+
 /* a file system without hard links (the unit's /mnt/persist, seen in the car): pi is created by rename, the identity loads */
 static void nolink_tests(void)
 {
@@ -1220,6 +1361,9 @@ static void nolink_tests(void)
     CHECK(ap_ident_load(&b, pi, pk, sk, peers, err, sizeof err) == 0 && !strcmp(a.pi, b.pi), "no hard links: the same pi read back");
     ap_ident_link = link;
 }
+
+static int t_call;
+static int t_in_call(void *ctx, const ap_session *ss) { return ss && *(int *)ctx; }
 
 /* the control connection's idle check counts everything from the phone, not only control bytes (with the screen taken by the car the
    phone may send only keep-alive beacons); and the audio receive buffer helper */
@@ -1253,11 +1397,15 @@ static void idle_tests(void)
     cc.sess.last_activity_ns = t0 + 25 * S; /* a keep-alive beacon */
     ctrl_conn_tick(&cc, t0 + 50 * S);
     CHECK(!cc.dead, "idle: a beacon 25 s after the last control byte keeps the session at 50 s");
+    cc.sess.last_activity_ns = t0 + 51 * S; /* the audio thread's stamp, newer than this round's clock */
+    ctrl_conn_tick(&cc, t0 + 50 * S);
+    CHECK(!cc.dead, "idle: bytes that came after this round's clock are no silence");
     cc.sess.ev.last_rx_ns = t0 + 60 * S; /* event channel */
     ctrl_conn_tick(&cc, t0 + 85 * S);
     CHECK(!cc.dead, "idle: event-channel bytes count too");
     ctrl_conn_tick(&cc, t0 + 91 * S);
     CHECK(cc.dead, "idle: nothing at all for 31 s closes it");
+    CHECK(cc.lost == cc.sess.recorded, "idle: a recorded session that fell silent is a lost one");
     ctrl_conn_close(&cc, "test");
     /* visit 6 live drive (2026-12-04): the phone closed the event channel -> gone after gone_after_events_s (3) of silence and one
        unanswered timing request since the close, not after gone_silence_s (15) and gone_timing_miss */
@@ -1278,6 +1426,7 @@ static void idle_tests(void)
     cc.sess.tc.sent = 21;                             /* one request after the close, no answer */
     ctrl_conn_tick(&cc, t0 + 57 * S + 500000000ull);
     CHECK(cc.dead, "gone: closed by the phone, 4.5 s of silence, 1 request unanswered -> gone (without the 15 s / 3 requests)");
+    CHECK(!cc.lost, "gone: the phone closed it itself: not a lost session");
     ctrl_conn_close(&cc, "test");
     /* the phone answers after the close: not gone; the rule off: not gone either; a close by us never sets the field */
     CHECK(ctrl_conn_open(&cc, &env, -1, 0x7f000001u, t0) == 0, "gone: open 2");
@@ -1331,6 +1480,41 @@ static void idle_tests(void)
           "events_lost_end_s 0..60, events_stall_s 0..120");
     c.events_lost_end_s = 3;
     c.events_stall_s = 10;
+    CHECK(c.events_silent_s == 15 && ap_conf_set(&c, "events_silent_s", "121", err, sizeof err) != 0, "events_silent_s default 15, 0..120");
+    {   /* the tick: only a recorded session, and the call state comes from the hook */
+        ap_env e2 = env;
+        e2.in_call = t_in_call;
+        e2.cmd_ctx = &t_call;
+        CHECK(ctrl_conn_open(&cc, &e2, -1, 0x7f000001u, t0) == 0, "silent: open");
+        cc.verified = 1;
+        cc.sess.ev.fd = 1000000;                      /* "connected": never read or written here */
+        cc.sess.ev.ack_due = 3;
+        cc.sess.ev.ack_wait_ns = t0;
+        cc.sess.last_activity_ns = t0 + 19 * S;
+        ctrl_conn_tick(&cc, t0 + 20 * S);
+        CHECK(!cc.sess.ev.ack_logged, "silent: an unrecorded session is left alone");
+        CHECK(cc.sess.ev.ack_wait_ns == t0 + 20 * S, "silent: the wait counts from RECORD at the earliest");
+        cc.sess.ev.ack_wait_ns = t0;
+        cc.sess.recorded = 1;
+        CHECK(ctrl_conn_timeout_ms(&cc, t0 + S) >= 0 && ctrl_conn_timeout_ms(&cc, t0 + S) <= 1000, "silent: the loop ticks at least every second");
+        t_call = 1;
+        ctrl_conn_tick(&cc, t0 + 20 * S);
+        CHECK(cc.sess.ev.ack_logged && !cc.sess.ev.lost_ns && !cc.dead, "silent: in a call: only logged");
+        cc.sess.ev.olen = 100;                        /* and it stopped reading as well */
+        cc.sess.ev.out_wait_ns = t0;
+        ctrl_conn_tick(&cc, t0 + 20 * S);
+        CHECK(!cc.sess.ev.lost_ns && !cc.dead, "silent: in a call: the stall rule waits too");
+        cc.sess.ev.olen = 0;
+        cc.sess.ev.out_wait_ns = 0;
+        t_call = 0;
+        cc.sess.last_activity_ns = t0 + 35 * S;
+        ctrl_conn_tick(&cc, t0 + 35 * S);
+        CHECK(cc.sess.ev.lost_ns && !cc.dead, "silent: 15 s after the call: the channel is lost");
+        cc.sess.last_activity_ns = t0 + 38 * S;
+        ctrl_conn_tick(&cc, t0 + 38 * S);
+        CHECK(cc.dead && cc.lost, "silent: the session ends 3 s later, as a lost one (the phone may be paged)");
+        ctrl_conn_close(&cc, "test");
+    }
     /* car 2026-12-17: the phone gave up a first session between SETUP and RECORD and nothing reached us; before RECORD a session ends
        after setup_gone_s (4) of silence with setup_gone_miss timing requests unanswered in a row, once the phone answered one;
        review 2026-12-17: off by default (setup_gone_miss 0), the dnsmasq fix of wlcp-guard removes the main trigger */
@@ -1732,8 +1916,12 @@ static void events_iap_tests(void)
         pump(&e, 50);
         CHECK(e.bad_replies - bad0 == 4 && e.iap_bad == 3 && e.iap_bad_unlogged == 2 && e.iap_bad_last == 400,
               "iAP: 3 non-200 iAP replies counted apart from the keyframe's (%lu, %lu)", e.iap_bad, e.iap_bad_unlogged);
-        events_iap_report(&e, ap_now_ns());
+        events_iap_report(&e, ap_now_ns() + 5000000000ull); /* a clock newer than that of the rounds below (iaps.c: a fresh one) */
         CHECK(e.iap_bad_unlogged == 0, "iAP: the summary empties the unlogged count");
+        CHECK(events_iap_send(&e, g_bpkt, plen) == 0 && big_read(&e, &d, &cs[0], 2000) == 0, "iAP: one more packet read");
+        big_reply(cs[0], 400);
+        pump(&e, 50);
+        CHECK(e.iap_bad == 4 && e.iap_bad_unlogged == 1, "iAP: a round older than the last summary keeps the log's rate limit (no wrap)");
     }
     close(g_bph.fd);
     events_close(&e);
@@ -1758,7 +1946,17 @@ static int ev_connect_phone(ap_events *e, fake_phone *ph, const uint8_t shared[3
     return events_connected(e) ? 0 : -1;
 }
 
-/* issue #11 tester 2026-12-16 (touch and the AID map froze, picture and sound went on): stale droppable commands give way to newer
+static void phone_answer(ap_events *e, fake_phone *ph, unsigned cseq)
+{
+    char m[96];
+    uint8_t s[256];
+    int n = snprintf(m, sizeof m, "RTSP/1.0 200 OK\r\nCSeq: %u\r\nContent-Length: 0\r\n\r\n", cseq);
+    long k = frame_seal_stream(&ph->wr, (const uint8_t *)m, (size_t)n, s, sizeof s);
+    CHECK(k > 0 && write(ph->fd, s, (size_t)k) == k, "phone answer %u written", cseq);
+    pump(e, 50);
+}
+
+/* issue #11 tester 2026-12-16 (touch and the cluster map froze, picture and sound went on): stale droppable commands give way to newer
    ones in pend, the CSeq the phone sees stays gapless, nothing else is dropped; a phone that closes the channel or a stalled
    socket mark it lost */
 static void events_drop_tests(void)
@@ -1896,14 +2094,68 @@ static void events_drop_tests(void)
     for (i = 0; i < 4000 && !e.out_wait_ns; i++)
         events_iap_send(&e, g_bpkt, mkpkt(g_bpkt, 0x40, g_bpay, 4000));
     CHECK(e.out_wait_ns != 0 && e.olen > 0, "stall: the socket stopped taking bytes (%lu in out)", (unsigned long)e.olen);
-    events_check(&e, e.out_wait_ns + 9000000000ull, 10000);
+    events_check(&e, e.out_wait_ns + 9000000000ull, 10000, 0);
     CHECK(events_connected(&e) && !e.lost_ns, "stall: 9 s waiting: still connected");
-    events_check(&e, e.out_wait_ns + 10000000000ull, 0);
+    events_check(&e, e.out_wait_ns + 10000000000ull, 0, 0);
     CHECK(events_connected(&e), "stall: stall_ms 0 = off");
-    events_check(&e, e.out_wait_ns + 10000000000ull, 10000);
+    events_check(&e, e.out_wait_ns + 60000000000ull, 10000, 1);
+    CHECK(events_connected(&e), "stall: a phone call is on: the channel stays");
+    events_check(&e, e.out_wait_ns + 69000000000ull, 10000, 0);
+    CHECK(events_connected(&e), "stall: 9 s after the call: not yet");
+    events_check(&e, e.out_wait_ns + 70000000000ull, 10000, 0);
     CHECK(!events_connected(&e) && e.lost_ns && strstr(e.lost_why, "stalled") != NULL, "stall: 10 s: dropped and lost (%s)", e.lost_why);
     close(ph.fd);
     events_close(&e);
+
+    /* silence (car 2026-12-23): the phone takes the bytes but answers nothing. Logged and dropped after silent_ms; never during a
+       call, then silent_ms after its end; an answer ends the wait; all answered = no wait */
+    for (i = 0; i < 4; i++) {
+        const uint64_t MS = 1000000ull;
+        uint64_t w;
+        memset(&e, 0, sizeof e);
+        events_init(&e);
+        CHECK(events_open(&e, "127.0.0.1", 0, 0x7f000001u, shared) == 0 && ev_connect_phone(&e, &ph, shared) == 0, "silence %d: phone connects", (int)i);
+        CHECK(!e.ack_wait_ns && !e.ack_due, "silence %d: nothing sent, nothing waited for", (int)i);
+        events_force_keyframe(&e, NULL);
+        events_request_ui(&e, NULL);
+        w = e.ack_wait_ns;
+        CHECK(w && e.ack_due == 2 && e.sent == 2, "silence %d: two commands wait for an answer (%u)", (int)i, e.ack_due);
+        CHECK(e.names[(e.cseq - 1) % EV_NAME_RING] == 2 && e.names[e.cseq % EV_NAME_RING] == 8, "silence %d: remembered by name", (int)i);
+        events_silence_check(&e, w + 14999 * MS, 15000, 0);
+        CHECK(events_connected(&e) && !e.ack_logged, "silence %d: 14.999 s: nothing", (int)i);
+        if (i == 0) {
+            events_silence_check(&e, w + 60000 * MS, 0, 0);
+            CHECK(events_connected(&e), "silence: 0 = off");
+            events_silence_check(&e, w + 15000 * MS, 15000, 0);
+            CHECK(!events_connected(&e) && e.lost_ns && !strcmp(e.lost_why, "no answer to 2 commands for 15 s") && !e.ack_wait_ns,
+                  "silence: 15 s: dropped and lost (%s)", e.lost_why);
+        } else if (i == 1) {
+            events_silence_check(&e, w + 15000 * MS, 15000, 1);
+            events_silence_check(&e, w + 180000 * MS, 15000, 1);
+            CHECK(events_connected(&e) && e.ack_logged, "silence: in a call: logged, kept for 3 minutes");
+            events_silence_check(&e, w + 194999 * MS, 15000, 0);
+            CHECK(events_connected(&e), "silence: 14.999 s after the call: kept");
+            events_silence_check(&e, w + 195000 * MS, 15000, 0);
+            CHECK(!events_connected(&e) && e.lost_ns, "silence: 15 s after the call: dropped");
+        } else if (i == 2) {
+            events_silence_check(&e, w + 15000 * MS, 15000, 1);
+            CHECK(e.ack_logged, "silence: logged in the call");
+            phone_answer(&e, &ph, 1);
+            CHECK(e.ack_due == 1 && e.ack_wait_ns > w && !e.ack_logged, "silence: one answer: the wait starts again");
+            phone_answer(&e, &ph, 2);
+            CHECK(!e.ack_due && !e.ack_wait_ns, "silence: all answered: no wait");
+            events_silence_check(&e, w + 900000 * MS, 15000, 0);
+            CHECK(events_connected(&e), "silence: all answered: never dropped");
+        } else {
+            events_silence_check(&e, w + 1000 * MS, 15000, 1);  /* a call that ended before the silence is long enough */
+            events_silence_check(&e, w + 15000 * MS, 15000, 0);
+            CHECK(events_connected(&e), "silence: 14 s after a call: kept");
+            events_silence_check(&e, w + 16000 * MS, 15000, 0);
+            CHECK(!events_connected(&e), "silence: 15 s after a call: dropped");
+        }
+        close(ph.fd);
+        events_close(&e);
+    }
 }
 
 
@@ -2240,6 +2492,20 @@ static void app_tests(void)
                   stat(ps, &st) == 0 && (st.st_mode & 0777) == 0600, "peer-seen: v=1, peer, bt, name percent-encoded, ts_ms; 0600");
         CHECK(appf_peer_seen_write(ps, "abcd", "", "", 78) == 0 && slurp_eq("app/peer-seen", "v=1\npeer=abcd\nbt=-\nname=-\nts_ms=78\n"),
               "peer-seen without bt and name: -");
+        {   /* bt-release / bt-reopen, and what a caller's log line gets when it cannot be written */
+            char rq[300], nw[310];
+            path(rq, "app/bt-release");
+            snprintf(nw, sizeof nw, "%s.new", rq);
+            g_syncs = 0;
+            CHECK(appf_request_write(rq, 4200000001ull, 0) == 0 && !g_syncs && slurp_eq("app/bt-release", "v=1\nts_ms=4200000001\n") && stat(rq, &st) == 0 &&
+                      (st.st_mode & 0777) == 0644 && stat(nw, &st) != 0, "request file: v=1, ts_ms; 0644; no .new left");
+            CHECK(mkdir(nw, 0755) == 0 && appf_request_write(rq, 5, 0) == -1 && errno == EEXIST && slurp_eq("app/bt-release", "v=1\nts_ms=4200000001\n"),
+                  "request file not written: -1 with errno, the old one stays");
+            CHECK(appf_request_write("", 5, 0) == -1, "request file: no path");
+            CHECK((remove(nw), appf_request_write(rq, 7, 1)) == 0 && slurp_eq("app/bt-release", "v=1\nts_ms=7\npage=1\n"), "request file: page=1");
+            remove(nw);
+            remove(rq);
+        }
         appf_err_set(ep, "E_PAIR_REFUSED", "window", 1000);
         CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_PAIR_REFUSED\nts_ms=1000\ndetail=window\n"), "err file: E_PAIR_REFUSED");
         appf_err_set(ep, "E_PAIR_REFUSED", "window", 1500);
@@ -2250,6 +2516,14 @@ static void app_tests(void)
         CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=1700\ndetail=idle\n"), "err file: E_SESSION_TIMEOUT");
         appf_err_clear(ep);
         CHECK(stat(ep, &st) != 0, "err file removed when cleared (RECORD)");
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 5);
+        CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=5\ndetail=idle\n"),
+              "err file: after a clear the first one is written, also in the first second of the clock");
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 2000);
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 1990);
+        CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=2000\ndetail=idle\n"),
+              "err file: the same code with a clock read just before the last one is not rewritten");
+        appf_err_clear(ep);
         appf_err_set("", "E_UNKNOWN_PEER", "verify", 1800);
         CHECK(stat(ep, &st) != 0, "err_path empty: nothing written");
     }
@@ -2259,7 +2533,7 @@ static void app_tests(void)
         char rp[300], rec[300], bt[18];
         path(rp, "app/bt-phone");
         guard_init(&g, rp, 120, 5);
-        g.mono_ms = fake_mono;
+        g.clock.now_ms = fake_mono;
         g.mac_of = fake_mac;
         g_fake_ms = 5000000;
         CHECK(guard_phone_bt(&g, 0x0a000005u, bt) == -1 && !bt[0], "record bt: no record");
@@ -2312,10 +2586,12 @@ int main(void)
     events_iap_tests();
     events_drop_tests();
     session_tests();
+    session_without_second_tests();
     reconnect_tests();
     emfile_tests();
     idle_tests();
     nolink_tests();
+    pi_race_tests();
     split_tests();
     wlcp_log_close();
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_dir);

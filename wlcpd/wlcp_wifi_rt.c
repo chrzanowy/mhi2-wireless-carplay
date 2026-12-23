@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 #define OUT_CAP 4096
@@ -31,14 +32,6 @@ static void setwhy(char *why, size_t cap, const char *what, const char *arg)
 {
     if (why && cap)
         snprintf(why, cap, "%s: %s", arg, what);
-}
-
-/* 64-bit milliseconds: a 32-bit long overflows after 24.8 days of uptime */
-static uint64_t now_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
 }
 
 static void nap(long ms)
@@ -88,13 +81,14 @@ int wlcp_wifi_rt_busy(void) { return wlcp_wifi_rt_reap_abandoned() != 0; }
 static void reap(pid_t pid)
 {
     int st;
-    uint64_t end = now_ms() + REAP_WAIT_MS;
+    wl_deadline end;
+    wl_deadline_set(&end, wl_mono_ms(), REAP_WAIT_MS);
     g_kill(pid, SIGKILL);
     for (;;) {
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid || (w < 0 && errno != EINTR))
             return;
-        if (now_ms() >= end)
+        if (wl_deadline_due(&end, wl_mono_ms()))
             break;
         nap(5);
     }
@@ -114,14 +108,14 @@ static void reap(pid_t pid)
 
 /* the loop round (see wlcp_wifi_rt.h) */
 static struct {
-    int on, started, bg_used, deferred;
-    uint64_t end;
+    int on, bg_used, deferred;
+    wl_deadline end; /* of the round's uaputl time; armed by its first request */
 } g_round;
 
 void wlcp_wifi_rt_round_begin(void)
 {
     g_round.on = 1;
-    g_round.started = 0;
+    wl_deadline_clear(&g_round.end);
     g_round.bg_used = 0;
 }
 void wlcp_wifi_rt_round_end(void) { memset(&g_round, 0, sizeof g_round); }
@@ -140,24 +134,23 @@ int wlcp_wifi_rt_deferred(void) { return g_round.deferred; }
  * of the request starts the clock, later calls get what is left. Nested public calls share the clock of the outer one. */
 static struct {
     int depth, defer;
-    uint64_t end;
+    wl_deadline end;
 } g_req;
 #define ROUND_MIN_MS 100 /* a request is not started with less than this left of the round's budget */
 
 static void req_begin(const wlcp_conf *c)
 {
     if (g_req.depth++ == 0) {
-        uint64_t t = now_ms();
-        g_req.end = t + c->uaputl_timeout_ms;
+        uint64_t t = wl_mono_ms();
+        wl_deadline_set(&g_req.end, t, c->uaputl_timeout_ms);
         g_req.defer = 0;
         g_round.deferred = 0;
         if (g_round.on) { /* the round's shared budget: the first request of the round starts its clock */
-            if (!g_round.started) {
-                g_round.started = 1;
-                g_round.end = t + c->uaputl_timeout_ms;
-            } else if (t + ROUND_MIN_MS > g_round.end)
+            if (!g_round.end.armed)
+                g_round.end = g_req.end;
+            else if (wl_deadline_left_ms(&g_round.end, t) < ROUND_MIN_MS)
                 g_req.defer = 1;
-            if (g_round.end < g_req.end)
+            if (g_round.end.at_ms < g_req.end.at_ms)
                 g_req.end = g_round.end;
         }
     }
@@ -169,7 +162,7 @@ static int run_one(const char *path, const char *arg, unsigned timeout_ms, char 
 {
     int pfd[2];
     pid_t pid;
-    uint64_t deadline;
+    wl_deadline deadline;
     size_t n = 0;
     int eof = 0, st = 0, done = 0;
     char *argv[3];
@@ -192,8 +185,8 @@ static int run_one(const char *path, const char *arg, unsigned timeout_ms, char 
     if (g_req.depth > 0)
         deadline = g_req.end;
     else
-        deadline = now_ms() + timeout_ms;
-    if (now_ms() >= deadline) { /* nothing left of the request's (or the round's) time */
+        wl_deadline_set(&deadline, wl_mono_ms(), timeout_ms);
+    if (wl_deadline_due(&deadline, wl_mono_ms())) { /* nothing left of the request's (or the round's) time */
         setwhy(why, whycap, "timeout", arg);
         return -1;
     }
@@ -232,8 +225,7 @@ static int run_one(const char *path, const char *arg, unsigned timeout_ms, char 
     while (!eof) {
         fd_set rs;
         struct timeval tv;
-        uint64_t t = now_ms();
-        long left = t >= deadline ? 0 : (long)(deadline - t);
+        int left = wl_deadline_left_ms(&deadline, wl_mono_ms());
         int r;
         if (left <= 0)
             goto timed_out;
@@ -286,7 +278,7 @@ static int run_one(const char *path, const char *arg, unsigned timeout_ms, char 
             memset(buf, 0, OUT_CAP);
             setwhy(why, whycap, "wait failed", arg);
             return -1;
-        } else if (now_ms() >= deadline) {
+        } else if (wl_deadline_due(&deadline, wl_mono_ms())) {
             reap(pid);
             memset(buf, 0, OUT_CAP);
             setwhy(why, whycap, "timeout", arg);

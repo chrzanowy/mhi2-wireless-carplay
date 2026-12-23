@@ -22,7 +22,7 @@ import org.dsi.ifc.carplay.ResourceRequest;
  * on (never off). A Throwable of our own code switches phase 2 off for this start (phase 1 goes on); a failing factory
  * call is logged.
  */
-final class CpRuntime implements Runnable {
+final class CpRuntime implements MusicPause.Audio, Runnable {
     public static final int CTL_PORT = 57344;
     public static final int AUDIO_PORT = 57345;
     static final int QUEUE_MAX = 80;
@@ -186,6 +186,8 @@ final class CpRuntime implements Runnable {
     private String hsLast = "";
     private DatagramSocket tx;
     private int sendErrors;
+    /** poll thread: the user's touches, knob, siri and button commands so far (MusicPause) */
+    private int inputs;
 
     // ---- audio receive thread ----
     private DatagramSocket rx;
@@ -654,6 +656,7 @@ final class CpRuntime implements Runnable {
                         hmiNight(line.charAt(6) - '0', now);
                         continue;
                     }
+                    if (userInput(line)) inputs++;
                     send(line);
                     if (line.startsWith("showui")) {
                         hmiHolds = false;   // the HMI itself asks for CarPlay
@@ -664,6 +667,27 @@ final class CpRuntime implements Runnable {
                 Object[] mr = (Object[]) items[i];
                 modeChange(s, (ResourceRequest[]) mr[0], (String) mr[1], now);
             }
+        }
+    }
+
+    static boolean userInput(String line) {
+        return line.startsWith("touch ") || line.startsWith("knob ") || line.startsWith("button ") || line.startsWith("siri ");
+    }
+
+    // ---- MusicPause.Audio (poll thread) ----
+
+    public int inputs() {
+        return inputs;
+    }
+
+    public void pause() {
+        send("button pause");
+    }
+
+    /** The streams airplayd wants now (bit = AUDIOTYPE_*). */
+    public int wants() {
+        synchronized (lock) {
+            return wantMask;
         }
     }
 
@@ -1515,11 +1539,5 @@ final class CpRuntime implements Runnable {
 
     boolean ducked() {
         return ducked;
-    }
-
-    int wants() {
-        synchronized (lock) {
-            return wantMask;
-        }
     }
 }

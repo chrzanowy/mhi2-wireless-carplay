@@ -39,6 +39,7 @@
 #define EV_IAP_RING 128u           /* iAP requests in pend at most (more = no room) */
 #define EV_CSEQ_MAP 4096u          /* CSeq values remembered as iAPSendMessage or not (for the replies) */
 #define EV_IAP_BAD_LOG_MS 30000u   /* non-200 replies to iAPSendMessage: the first logged, then a summary at most this often */
+#define EV_NAME_RING 256u          /* the last sealed commands by kind, to say in the log which one the phone did not answer */
 #define EV_WATCH_RING 8u           /* day/night commands (setNightMode, ui/mapAppearanceUpdate) awaiting a reply logged by name */
 
 typedef struct {
@@ -75,6 +76,13 @@ typedef struct {
        Set when the phone closes it, when we drop it (bad frame or message, send error, input overflow) and when it stalls. */
     uint64_t lost_ns;
     char lost_why[64];
+    /* the phone answers every command in order. ack_wait_ns: since when the oldest unanswered one waits (0 = all answered);
+       ack_due: how many wait on this connection; ack_logged: the silence was logged. */
+    uint64_t ack_wait_ns;
+    unsigned ack_due;
+    int ack_logged;
+    uint64_t call_ns;       /* the last check that saw a phone call: silence and stall count from its end */
+    uint8_t names[EV_NAME_RING];
     uint64_t out_wait_ns;   /* out holds bytes the socket did not take since then (0 = out empty or moving) */
     uint8_t iap_cseq[EV_CSEQ_MAP / 8]; /* bit set = that CSeq (mod EV_CSEQ_MAP) was an iAPSendMessage */
     unsigned long iap_bad, iap_bad_unlogged; /* non-200 replies to iAPSendMessage: all, not yet in a log line */
@@ -125,5 +133,9 @@ void events_iap_report(ap_events *e, uint64_t now);
 void events_add_poll(ap_events *e, ap_pollset *ps);
 /* Stall check (ctrl_conn tick): bytes waited in out for stall_ms with nothing taken by the socket -> the channel is dropped and
    marked lost ("stalled"). stall_ms 0 = off. */
-void events_check(ap_events *e, uint64_t now, unsigned stall_ms);
+void events_check(ap_events *e, uint64_t now, unsigned stall_ms, int in_call);
+/* Silence check (ctrl_conn tick): the phone reads our commands but answers none for silent_ms -> logged with the first unanswered
+   command; the channel is dropped and marked lost ("no answer ..."), but never during a phone call (in_call) and not before
+   silent_ms after its end: picture and sound go on meanwhile. An answer in between ends the wait. silent_ms 0 = off. */
+void events_silence_check(ap_events *e, uint64_t now, unsigned silent_ms, int in_call);
 #endif

@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include "events.h"
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 static const uint8_t DETECT[6] = {0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10};
@@ -116,7 +117,7 @@ static uint64_t ms_ns(unsigned ms) { return (uint64_t)ms * 1000000ull; }
 static unsigned retry_after_link(iaps_link *l, uint64_t now)
 {
     unsigned ms = IAPS_RETRY_MS, i;
-    if (now - l->up_ns >= ms_ns(IAPS_LONG_LINK_MS)) {
+    if (wl_elapsed_ns(now, l->up_ns) >= ms_ns(IAPS_LONG_LINK_MS)) {
         l->short_links = 0;
         return ms;
     }
@@ -331,11 +332,11 @@ void iaps_tick(iaps_link *l, ap_session *ready, uint64_t now)
     }
     if (l->state == IAPS_WAIT && now >= l->next_try_ns)
         try_connect(l, now);
-    if (l->state == IAPS_CONNECTING && now - l->connect_ns >= ms_ns(IAPS_CONNECT_MS))
+    if (l->state == IAPS_CONNECTING && wl_elapsed_ns(now, l->connect_ns) >= ms_ns(IAPS_CONNECT_MS))
         connect_failed(l, ETIMEDOUT, now);
     if (l->state == IAPS_UP) {
         pump(l, now);
-        if (l->state == IAPS_UP && l->stall_ns && now - l->stall_ns >= ms_ns(IAPS_STALL_MS)) {
+        if (l->state == IAPS_UP && l->stall_ns && wl_elapsed_ns(now, l->stall_ns) >= ms_ns(IAPS_STALL_MS)) {
             wlcp_log(WL_WARN, "iAP2 session link: the event channel took no packet for %u s", IAPS_STALL_MS / 1000u);
             drop_socket(l, "event channel cannot keep up", now);
         }

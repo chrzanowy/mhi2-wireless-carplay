@@ -19,7 +19,7 @@ ffmpeg -hide_banner -encoders 2>/dev/null | grep -q ' libopus ' && ffmpeg -hide_
     || { echo "SKIPPED: ffmpeg lacks the aac or libopus encoder"; exit 77; }
 
 B="$H/build"
-make -s -C "$H" CODECS="$CODECS" SODIUM="$SODIUM" "$B/audio_relay" "$B/test_audio" "$B/fakephone" "$B/test_nvaudio" || exit 1
+make -s -C "$H" CODECS="$CODECS" SODIUM="$SODIUM" "$B/audio_relay" "$B/test_audio" "$B/fakephone" "$B/test_nvaudio" "$B/test_alog" || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/audio-test.XXXXXX")
 DPID=
 cleanup() { [ -n "$DPID" ] && kill "$DPID" 2>/dev/null; rm -rf "$T"; }
@@ -48,6 +48,9 @@ grep -E "FAIL|checks|SNR" "$T/unit.out"
 # ---- 2b. nvaudio threads
 "$B/test_nvaudio" "$B/fake_nva.so" > "$T/nva.out" 2>&1 || fail "test_nvaudio"
 grep -E "FAIL|checks" "$T/nva.out" | sed 's/^/nvaudio: /'
+
+# ---- 2c. log time stamp
+"$B/test_alog" "$T/alog.txt" || fail "test_alog"
 
 # ---- 3. microphone: ffmpeg decodes what the relay sent (opened with the phone-side key)
 F -i "$T/mic_out.ogg" -ar 16000 -c:a pcm_s16le "$T/mic_dec.wav" || fail "ffmpeg cannot decode the microphone stream"

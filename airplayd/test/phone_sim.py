@@ -331,7 +331,7 @@ conf = os.path.join(WORK, 'airplayd.conf')
 with open(conf, 'w') as f:
     f.write('\n'.join([
         'log_path = ' + LOG, 'pid_path = ' + PID, 'log_level = 3', 'log_floor_kb = 0', 'stats_interval_s = 1',
-        'listen_addr = 127.0.0.1', 'listen_port = %d' % PORT, 'ctl_port = %d' % CTL, 'idle_timeout_s = 20',
+        'alt_enable = yes', 'listen_addr = 127.0.0.1', 'listen_port = %d' % PORT, 'ctl_port = %d' % CTL, 'idle_timeout_s = 20',
         'pi_file = %s/pi' % PAIRDIR, 'pk_file = %s/pk.hex' % PAIRDIR, 'ltsk_file = %s/ltsk' % PAIRDIR,
         'peers_file = %s/peers' % PAIRDIR, 'bt_phone_path = ' + BTPHONE, 'wired_ipod_dev = ', 'wired_fs_dir = ' + FSDIR,
         'iap2_session = yes', 'iap2_session_port = %d' % IAPP,  # nobody listens there until the in-session iAP2 part

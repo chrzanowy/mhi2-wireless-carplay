@@ -914,6 +914,12 @@ static void ct_stop(ap_media *m, const char *reason)
     m->ct_on = 0;
 }
 
+/* no try to take the ring back before cluster_retake_ms (at least CLUSTER_RETAKE_MIN_MS) */
+static void ct_retake_later(ap_media *m, uint64_t now_ms)
+{
+    wl_deadline_set(&m->ct_retake, now_ms, m->c->cluster_retake_ms < CLUSTER_RETAKE_MIN_MS ? CLUSTER_RETAKE_MIN_MS : m->c->cluster_retake_ms);
+}
+
 /* a connection on 111: the key is the one of the latest SETUP of 111, never a configured one. A connection that replaces an
    earlier one (reconnect after a Wi-Fi drop, or a new SETUP) keeps the ring owner when it is still ours: no gap in ownership;
    the receive state starts over (nonce counter 0). */
@@ -935,13 +941,13 @@ static void ct_start(ap_media *m, const uint8_t key[32], uint64_t now_ms)
         m->ct_last_start = cluster_producer_start(&m->cp);
         tlog(WL_INFO, "cluster: alt screen connected: %s", start_text(m->ct_last_start));
     }
-    m->ct_last_try = now_ms;
+    ct_retake_later(m, now_ms);
 }
 
 /* queued data older than queue_max_age_ms (main and alt screen) */
 static int item_stale(const ap_media *m, const mw_item *it, uint64_t now)
 {
-    return m->c->queue_max_age_ms && it->t_ns && now > it->t_ns && now - it->t_ns > (uint64_t)m->c->queue_max_age_ms * 1000000ull;
+    return m->c->queue_max_age_ms && it->t_ns && wl_elapsed_ns(now, it->t_ns) > (uint64_t)m->c->queue_max_age_ms * 1000000ull;
 }
 
 /* main screen: as item_stale, but the time the data waited only because the video thread was opening the decoder does not count.
@@ -993,17 +999,16 @@ static int ct_tick(void *ctx, uint64_t now_ns)
     ap_media *m = ctx;
     uint64_t now_ms = ms_of(now_ns);
     int was;
-    unsigned retake_ms = m->c->cluster_retake_ms < CLUSTER_RETAKE_MIN_MS ? CLUSTER_RETAKE_MIN_MS : m->c->cluster_retake_ms;
     test_stall(m, 1, "cluster");
     if (!m->ct_on)
         return -1;
     was = m->cp.state;
     cluster_producer_tick(&m->cp);
     if (was == CPS_ACTIVE && m->cp.state == CPS_PREEMPTED)
-        m->ct_last_try = now_ms;
-    if ((m->cp.state == CPS_BUSY || m->cp.state == CPS_PREEMPTED) && now_ms - m->ct_last_try >= retake_ms) {
+        ct_retake_later(m, now_ms);
+    if ((m->cp.state == CPS_BUSY || m->cp.state == CPS_PREEMPTED) && !wl_deadline_waiting(&m->ct_retake, now_ms)) {
         int r = cluster_producer_start(&m->cp);
-        m->ct_last_try = now_ms;
+        ct_retake_later(m, now_ms);
         if (r != m->ct_last_start || r == CP_OK)
             tlog(WL_INFO, "cluster: retake: %s", start_text(r));
         m->ct_last_start = r;
@@ -1293,7 +1298,7 @@ static void mixed_duck(ap_media *m, int duck, unsigned ms, double vol)
             hmi_audio_duck(&m->hau, ms, vol, now);
         }
         m->duck_path = m->duck_last = path;
-        m->sduck_due_ms = now + m->c->duck_soft_max_ms; /* the safety deadline, the only place it is set (a repeated duck renews it) */
+        wl_deadline_set(&m->sduck_due, now, m->c->duck_soft_max_ms); /* the only place it is set (a repeated duck renews it) */
         return;
     }
     if (m->duck_path == MEDIA_DUCK_SOFT)
@@ -1612,7 +1617,7 @@ void media_note_input(ap_media *m, uint64_t delay_ns)
 #define TOUCH_IDLE_NS 250000000ull
 void media_note_touch_down(ap_media *m, uint64_t now_ns)
 {
-    if (!m->st.on || !m->vw.started || !m->video_on || (m->v_last_data_ns && now_ns - m->v_last_data_ns < TOUCH_IDLE_NS))
+    if (!m->st.on || !m->vw.started || !m->video_on || (m->v_last_data_ns && wl_elapsed_ns(now_ns, m->v_last_data_ns) < TOUCH_IDLE_NS))
         return;
     mw_lock(&m->vw);
     if (!m->vpub.touch_t0_ns)
@@ -1686,7 +1691,7 @@ static void cb_session_end(void *ctx, ap_session *ss)
     if (ss != m->hmi_ss)
         return;
     stats_end(m, ap_now_ns());
-    wlcp_log(WL_INFO, "hmi: session %s ended, session file removed", m->hmi.id);
+    wlcp_log(WL_INFO, "hmi: session %s ended", m->hmi.id);
     hmi_clear(&m->hmi);
     m->hmi_ss = NULL;
     modes_reset(&m->modes);
@@ -2159,6 +2164,19 @@ void media_free(ap_media *m)
     }
 }
 
+int media_in_call(const ap_media *m, const ap_session *ss)
+{
+    int i;
+    if (ss != m->hmi_ss)
+        return 0;
+    if (m->modes.call == MODE_PHONE)
+        return 1;
+    for (i = 0; i < 3; i++)
+        if (m->hau_kind[i] == HA_PHONE && m->hau_ss[i] == ss)
+            return 1;
+    return 0;
+}
+
 void media_phone_command(ap_media *m, ap_session *ss, const char *type, const bp_doc *d, bp_obj params)
 {
     if (!strcmp(type, "modesChanged") || !strcmp(type, "changeModes")) {
@@ -2219,7 +2237,7 @@ void media_phone_command(ap_media *m, ap_session *ss, const char *type, const bp
 void media_hmi_poll(ap_media *m, uint64_t now_ns)
 {
     int r = hmi_poll_request(&m->hmi);
-    m->hmi_last_poll_ms = ms_of(now_ns);
+    wl_deadline_set(&m->hmi_poll, ms_of(now_ns), 500);
     if (r == HMI_REQ_NONE || !m->hmi_ss)
         return;
     if (r == HMI_REQ_CONNECT) {
@@ -2253,15 +2271,15 @@ static void stuck_check(ap_media *m, int ix, uint64_t now)
     mworker *w = ix == 0 ? &m->vw : ix == 1 ? &m->cw : &m->aw;
     int *flag = ix == 0 ? &m->stuck_v : ix == 1 ? &m->stuck_c : &m->stuck_a;
     uint64_t stamp = mw_busy_stamp(w), lim = (uint64_t)m->c->thread_stuck_s * 1000000000ull;
-    uint64_t busy = stamp && now > stamp ? now - stamp : 0;
+    uint64_t busy = stamp ? wl_elapsed_ns(now, stamp) : 0;
     ap_session *ss[MEDIA_AUDIO_SLOTS + 1];
     int n = 0, i, j;
     if (*flag) {
         if (stamp != m->stuck_stamp[ix]) {
             *flag = 0;
             wlcp_log(WL_INFO, "media: %s thread moves again (that step ended after about %llu ms): new streams on it accepted again",
-                     w->c.name, (unsigned long long)((now - m->stuck_stamp[ix]) / 1000000u));
-        } else if (now - m->stuck_at_ns[ix] >= (uint64_t)m->c->thread_stuck_exit_s * 1000000000ull) {
+                     w->c.name, (unsigned long long)(wl_elapsed_ns(now, m->stuck_stamp[ix]) / 1000000u));
+        } else if (wl_elapsed_ns(now, m->stuck_at_ns[ix]) >= (uint64_t)m->c->thread_stuck_exit_s * 1000000000ull) {
             char why[64];
             snprintf(why, sizeof why, "the same step %llu s after the first report", (unsigned long long)m->c->thread_stuck_exit_s);
             stuck_exit(m, w->c.name, why);
@@ -2319,8 +2337,6 @@ void media_tick(ap_media *m, uint64_t now_ns)
             mw_lock(&m->aw);
             rx = m->apub[i].gen == m->au[i].gen ? m->apub[i].last_rx_ns : 0;
             mw_unlock(&m->aw);
-            if (rx > now_ns) /* stamped after this round's clock: the idle check computes now - last */
-                rx = now_ns;
             if (rx > m->au[i].ss->last_activity_ns)
                 m->au[i].ss->last_activity_ns = rx;
             audio_sync_counts(m, i, NULL); /* the "stats" lines and the stream's close line see the audio thread's counts */
@@ -2329,14 +2345,12 @@ void media_tick(ap_media *m, uint64_t now_ns)
         stuck_check(m, i, now_ns);
     hmi_tick(&m->hmi, now_ms);
     hmi_audio_tick(&m->hau, now_ms);
-    /* a deadline, compared only: now_ms (this loop round's clock, read before the round's events) may be older than the duck's
-       own clock; a difference of the two wrapped and fired the safety 0-1 ms after every duck (car 2026-12-21, issue #11) */
-    if (m->duck_path != MEDIA_DUCK_NONE && now_ms >= m->sduck_due_ms) {
+    if (m->duck_path != MEDIA_DUCK_NONE && wl_deadline_due(&m->sduck_due, now_ms)) {
         char why[48];
         snprintf(why, sizeof why, "no unduck within %u ms", m->c->duck_soft_max_ms);
         duck_safety(m, why); /* the prompt's own path: the soft gain back to 1.0, or our unduck to the HMI */
     }
-    if (now_ms - m->hmi_last_poll_ms >= 500)
+    if (!wl_deadline_waiting(&m->hmi_poll, now_ms))
         media_hmi_poll(m, now_ns);
     if (m->st.on && now_ns >= m->st.next_ns) {
         stats_line(m, now_ns, 0);
@@ -2348,23 +2362,16 @@ void media_tick(ap_media *m, uint64_t now_ns)
 int media_timeout_ms(const ap_media *m, uint64_t now_ns)
 {
     int t = 500, h; /* the liveness check of the media threads runs at least this often */
+    uint64_t now_ms = ms_of(now_ns);
     if (m->st.on) {
         h = now_ns >= m->st.next_ns ? 0 : (int)((m->st.next_ns - now_ns) / 1000000u) + 1;
         if (h < t)
             t = h;
     }
-    h = hmi_timeout_ms(&m->hmi, ms_of(now_ns));
-    if (h >= 0 && h < t)
-        t = h;
-    h = hmi_audio_timeout_ms(&m->hau, ms_of(now_ns));
-    if (h >= 0 && h < t)
-        t = h;
-    if (m->duck_path != MEDIA_DUCK_NONE) {
-        uint64_t now_ms = ms_of(now_ns);
-        h = now_ms >= m->sduck_due_ms ? 0 : (int)(m->sduck_due_ms - now_ms);
-        if (h < t)
-            t = h;
-    }
+    t = wl_sooner_ms(t, hmi_timeout_ms(&m->hmi, now_ms));
+    t = wl_sooner_ms(t, hmi_audio_timeout_ms(&m->hau, now_ms));
+    if (m->duck_path != MEDIA_DUCK_NONE)
+        t = wl_sooner_ms(t, wl_deadline_left_ms(&m->sduck_due, now_ms));
     return t;
 }
 

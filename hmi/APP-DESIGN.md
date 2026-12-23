@@ -188,7 +188,8 @@ against the same fixture files (`test/fixtures/settings`). The guard reads it ev
 fork) and publishes what it found in `/ramdisk/wlcp/app-state` (2.7); wlcpd reads the flash file only when that signature
 changes, or every 30 s while the file exists; without a live guard wlcpd looks every 30 s (inode, size, mtime, ctime) and
 reads it again every 60 s. A read error (not a missing file) keeps the last settings. Write rule (CP's for settings files): lock
-`settings.lock` (create-exclusive, stale after 5 s), write `settings.new`, fsync, rename, read back and compare; on mismatch
+`settings.lock` (create-exclusive; stale after 5 s, or dated 5 s or more ahead of a clock read after its date: the clock was set
+back), write `settings.new`, fsync, rename, read back and compare; the HMI's own writers take turns (a mutex); on mismatch
 the old file stays and E_SETTINGS is shown. Size ≤ 1 KB, readers refuse larger. Install and uninstall never touch `settings`,
 `phones` or `pairing/`. The GEM status button ("WL status") lists `settings`, `status` (without the name) and the number of
 `phones` entries (never an address).
@@ -554,6 +555,7 @@ Rules both sides keep:
 | `SettingsEntry` | implements `MenuExtension`; load-safe shell that creates `AppView` by name (phase B) |
 | `AppView` | the page logic behind it: checks kill switches; rebuilds rows from `AppModel` in each callback |
 | `AppRuntime` | one instance per JVM: worker thread, snapshot (one volatile reference), work queue |
+| `Clock`, `MonoClock` | time for timers that no change of the unit's clock moves (`AppRuntime`, `AppView`, `WlRuntime`); file dates and log stamps stay on wall time |
 | `AppModel` | pure: `(Status, Settings, pending choices, view)` → rows (label, kind, value, enabled, action id); host-tested |
 | `SettingsFile`, `StatusFile`, `ResetPort` | parsers / writers on a shared `KvFile` (versioned key=value, size cap, `.new` + rename) extending `WlFiles` |
 | `BtTrustedPublisher` | `BtPort.trusted()` (phone module's full list, read 30 s after its target appeared) → `bt-trusted` (2.4); its own guard; off with `BT_DELETE_WATCH_OFF` (done 2026-11-30) |

@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "iap2_auth.h"
+#include "wl_clock.h"
 
 /* registers (protocol major 2) */
 #define MFI_REG_VERSION 0x00 /* 4 bytes: device version, firmware version, protocol major, minor */
@@ -35,7 +36,7 @@ typedef struct {
     int (*write)(void *ctx, uint8_t reg, const uint8_t *data, size_t len); /* one transaction [reg][data...] */
     int (*read)(void *ctx, uint8_t reg, uint8_t *buf, size_t len);         /* one transaction, len <= 128 */
     void (*sleep_ms)(void *ctx, unsigned ms);
-    uint32_t (*now_ms)(void *ctx);
+    wl_clock clock;
     /* Optional (NULL = the operations bound themselves). Called right before every lock / write / read / unlock with the
      * longest time that one operation may block; the device must give up after it (the QNX layer arms a kernel timeout on
      * its devctl). This is what keeps a stuck bus owner from holding the caller past budget_ms. */
@@ -62,8 +63,7 @@ typedef struct {
     mfi_params prm;
     uint8_t cert[MFI_CERT_MAX];
     size_t cert_len; /* 0 = not cached yet */
-    uint32_t budget_end; /* end of the running call (set by run()) */
-    int budget_on;
+    wl_deadline budget; /* end of the running call (set by run(), armed only while it runs) */
     unsigned n_sign, n_cert_read, n_retry, n_fail;
 } mfi_signer;
 

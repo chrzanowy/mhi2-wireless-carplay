@@ -457,6 +457,21 @@ source". The stock CarPlay Java code never drops A2DP itself.
   naming is the trigger, the fix is to skip the priorised-device naming while a session is live (not done yet), not to raise
   the A2DP limits.
 
+## Music paused at the start of a session
+
+Car, 2026-12-23: with music playing, CarPlay music started right after connecting and stopped a few seconds later. In 4 of
+4 sessions the phone closed the media stream (TEARDOWN 102) 2.41 to 2.48 s after our A2DP request: iOS pauses the playing
+app when an audio output goes away. The drop has to stay (issue #11). User decision the same day: no start and stop and no
+gap; every wireless session starts paused, the user starts the music.
+
+- `MusicPause` sends one `button pause` (airplayd's media report) when CarPlay music starts within 6 s of the session going
+  live. The stream opened 0.1 to 1 s after that; the HMI granted it the speakers about 2 s later, so ideally nothing is heard.
+- One pause per session id. Not sent once the user touched the screen, a knob or a button in the session. wl never starts
+  the music itself. A session that comes back after a lost connection has a new id and starts paused too.
+- Music started by the user in the first seconds (before the A2DP drop took effect, about 5.5 s) is still paused by iOS.
+- `CpRuntime` is behind `MusicPause.Audio`. Log: `hmi.log`, ` | music `: `pause sent to the phone`.
+- Open (car): that the phone takes the pause this early in a session, and that nothing is heard before it.
+
 ## Bluetooth delete watch and bt-trusted (APP-DESIGN.md 2.4, 2.6)
 
 User decision 2026-11-29: a phone deleted in the car's Bluetooth menu loses its wireless CarPlay pairing at once; "delete
@@ -685,6 +700,8 @@ A3. Read the `btrc reconnect indicator` lines together with the `a2dp` lines: an
     own reconnect) brings A2DP back; with the limit reached the music goes silent again (open point above).
 A4. After the session ends, and at the next ignition (wired CarPlay or no CarPlay), Bluetooth audio connects again for that
     phone: the drop leaves no lasting "media off" on the unit or the phone.
+A5. Music playing on the phone before it connects: nothing is heard in CarPlay after connecting and the player shows pause
+    (`music` line); play starts it and it goes on.
 
 Bluetooth delete watch (switch `BT_DELETE_WATCH_OFF` absent = on; GEM "WL switch bt-delete on/off"). Before the test keep a
 copy of `/mnt/persist/wlcp/pairing/peers`, `peers.bak`, `/mnt/persist/wlcp/phones` and `forget.pending` (if present) on the Mac

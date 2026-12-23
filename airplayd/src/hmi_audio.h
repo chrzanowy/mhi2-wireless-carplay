@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #include "bplist.h"
+#include "wl_clock.h"
 
 enum { HA_NONE = 0, HA_ALERT = 1, HA_MEDIA = 2, HA_PHONE = 3, HA_SPEECH = 4, HA_KINDS = 5 };
 
@@ -31,7 +32,7 @@ typedef struct {
     int granted;              /* what the HMI granted last (HA_*) */
     unsigned long seq;        /* of the last datagram sent */
     char grant_seq[16];       /* seq the last grant answered */
-    uint64_t last_ms;
+    wl_deadline refresh;      /* the next "wants": refresh_ms after the last datagram of any kind */
     int repeats;              /* "wants none" refreshes still due */
     int hmi_started;          /* the HMI called startService on the stand-in */
     unsigned hmi_w, hmi_h;

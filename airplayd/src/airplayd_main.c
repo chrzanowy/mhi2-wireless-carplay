@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * airplayd: our own wireless CarPlay receiver (route B). Milestone 1: pairing, encrypted control channel, /info, SETUP, RECORD,
  * TEARDOWN, /feedback, /command, timing client and event channel. Milestone 2 (media.h): main screen to the video sink, alt
- * screen into the AID ring, audio relays and the microphone, the phone's modes, the HMI session file and its requests, and the
+ * screen into the ring of its consumer, audio relays and the microphone, the phone's modes, the HMI session file and its requests, and the
  * input commands of the loopback command port (ctl.h, IPC.md).
  *
  *   airplayd [-c CONFIG] [-n]
@@ -41,6 +41,8 @@
 #include "media.h"
 #include "pcrypto.h"
 #include "presence.h"
+#include "wl_clock.h"
+#include "wl_file.h"
 #include "wlcp_log.h"
 
 #ifdef __QNX__
@@ -348,6 +350,8 @@ static void end_session(void *ctx, ap_session *ss, const char *why)
         }
 }
 
+static int cb_in_call(void *ctx, const ap_session *ss) { return media_in_call(ctx, ss); }
+
 static void cb_phone_command(void *ctx, ap_session *ss, const char *type, const bp_doc *d, bp_obj params)
 {
     if (!strcmp(type, "iAPSendMessage")) {
@@ -428,6 +432,20 @@ static void close_all_conns(const char *why)
         ctrl_conn_close(&g_conns[i], why);
 }
 
+/* the state file as g_rx says. A failed write is tried again at every presence check: wlcp-bonjour and the supervisor would take
+   the old state for the present one, for as long as the state does not change */
+static int g_rx_unwritten;
+static void rx_state_write(void)
+{
+    int bad = presence_write_state(g_conf.receiver_state_path, RX_NAME[g_rx], g_rx == RX_LISTENING ? g_env.bind_addr : NULL,
+                                   g_conf.listen_port) != 0;
+    if (bad && !g_rx_unwritten)
+        wlcp_log(WL_WARN, "receiver state file not written (errno %d), tried again every %d ms", errno, PRESENCE_CHECK_MS);
+    else if (!bad && g_rx_unwritten)
+        wlcp_log(WL_INFO, "%s", "receiver state file written again");
+    g_rx_unwritten = bad;
+}
+
 /* The supervisor (unit/wlcp-guard.sh) keys the 0x4301 gate file on these two log lines: "airplayd started: port N" only after
    a successful listen (again after every return), "airplayd stopped listening: <reason>" whenever the listener is closed. */
 /* back from the cable (another receiver: the car opens iAP2 over Bluetooth again a few seconds after the wired session ended): when the
@@ -435,29 +453,39 @@ static void close_all_conns(const char *why)
    (client mode, only with BT_CLIENT_ON); wlcpd then sends CarPlayStartSession as on any Bluetooth link. v=1, ts_ms, .new+rename */
 static int g_was_yielded;
 static uint64_t g_reopen_due_ns; /* V5-9: a reopen request is due then (0 = none) */
+static int g_reopen_page; /* the request may page the phone: its session was lost, neither the phone nor the user ended it */
+static const char *g_reopen_again; /* the due request is another try of this one, which could not be made */
+#define REOPEN_RETRY_MS 2000
+
+static void reopen_cancel(void)
+{
+    g_reopen_due_ns = 0;
+    g_reopen_page = 0;
+    g_reopen_again = NULL;
+}
+
+/* A request that cannot be made is due again after REOPEN_RETRY_MS (reopen_tick), logged once. The receiver state comes first: the
+   bridge library drops a request while the state file does not say listening. */
 static void bt_reopen_request(const char *why)
 {
-    char tmp[AP_PATH_MAX + 8], line[64];
-    int fd, n, ok;
-    if (!g_conf.bt_reopen_path[0])
-        return;
-    if (snprintf(tmp, sizeof tmp, "%s.new", g_conf.bt_reopen_path) >= (int)sizeof tmp)
-        return;
-    n = snprintf(line, sizeof line, "v=1\nts_ms=%llu\n", (unsigned long long)(ap_now_ns() / 1000000u));
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        wlcp_log(WL_WARN, "receiver: %s, Bluetooth reopen request not written (errno %d)", why, errno);
+    int waits = g_rx_unwritten;
+    if (!g_conf.bt_reopen_path[0]) {
+        reopen_cancel(); /* nowhere to write it: not due again every round */
         return;
     }
-    ok = n > 0 && write(fd, line, (size_t)n) == n;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, g_conf.bt_reopen_path) != 0) {
-        unlink(tmp);
-        wlcp_log(WL_WARN, "receiver: %s, Bluetooth reopen request not written", why);
+    if (waits || appf_request_write(g_conf.bt_reopen_path, ap_now_ns() / 1000000u, g_reopen_page)) {
+        if (!g_reopen_again && waits)
+            wlcp_log(WL_WARN, "receiver: %s, Bluetooth reopen request waits for the receiver state file", why);
+        else if (!g_reopen_again)
+            wlcp_log(WL_WARN, "receiver: %s, Bluetooth reopen request not written (errno %d), tried again every %d ms", why, errno,
+                     REOPEN_RETRY_MS);
+        g_reopen_again = why;
+        g_reopen_due_ns = ap_now_ns() + REOPEN_RETRY_MS * 1000000ull;
         return;
     }
-    wlcp_log(WL_INFO, "receiver: %s: Bluetooth reopen request written (the bridge library acts only with BT_CLIENT_ON)", why);
+    wlcp_log(WL_INFO, "receiver: %s: Bluetooth reopen request written%s (the bridge library acts only with BT_CLIENT_ON)", why,
+             g_reopen_page ? ", the phone may be paged" : "");
+    reopen_cancel();
 }
 
 static int conns_used(void)
@@ -482,12 +510,14 @@ static void reopen_schedule(uint64_t now, const char *why)
 
 static void reopen_tick(uint64_t now)
 {
+    if (g_reopen_again && conns_used())
+        reopen_cancel(); /* a phone is here: the late request is void, also when that phone has left again by the time it is due */
     if (!g_reopen_due_ns || now < g_reopen_due_ns)
         return;
-    g_reopen_due_ns = 0;
     if (g_rx != RX_LISTENING || conns_used())
-        return; /* a phone came back by itself, or the cable took the receiver */
-    bt_reopen_request("no wireless session");
+        reopen_cancel(); /* a phone came back by itself, or the cable took the receiver */
+    else
+        bt_reopen_request(g_reopen_again ? g_reopen_again : "no wireless session");
 }
 
 static int g_was_listening;
@@ -503,19 +533,17 @@ static void rx_state(int st, const char *why)
     if (st == RX_YIELDED)
         g_was_yielded = 1;
     g_rx = st;
-    if (presence_write_state(g_conf.receiver_state_path, RX_NAME[st], st == RX_LISTENING ? g_env.bind_addr : NULL,
-                             g_conf.listen_port))
-        wlcp_log(WL_WARN, "%s", "receiver state file not written");
+    rx_state_write();
     if (st == RX_LISTENING && g_was_yielded) { /* after the state file: the guard's receiver-ready follows it */
         g_was_yielded = 0;
-        g_reopen_due_ns = 0;
+        reopen_cancel();
         bt_reopen_request("back from the cable");
     } else if (st == RX_LISTENING && !g_was_listening)
         reopen_schedule(ap_now_ns(), "first listen of this run");
     if (st == RX_LISTENING)
         g_was_listening = 1;
     else
-        g_reopen_due_ns = 0;
+        reopen_cancel();
 }
 
 static void rx_unbind(const char *why)
@@ -533,25 +561,14 @@ static uint64_t g_hb_ns, g_hb_n;
 static int g_hb_warned;
 static void heartbeat(uint64_t now)
 {
-    char tmp[AP_PATH_MAX + 8], buf[32];
-    int fd, n, ok = 0;
-    if (!g_conf.heartbeat_path[0] || (g_hb_ns && now - g_hb_ns < (uint64_t)HB_MS * 1000000ull))
+    char buf[32];
+    int n, ok;
+    if (!g_conf.heartbeat_path[0] || (g_hb_ns && wl_elapsed_ns(now, g_hb_ns) < (uint64_t)HB_MS * 1000000ull))
         return;
     g_hb_ns = now ? now : 1;
     g_hb_n++;
-    if (snprintf(tmp, sizeof tmp, "%s.new", g_conf.heartbeat_path) < (int)sizeof tmp) {
-        n = snprintf(buf, sizeof buf, "%llu\n", (unsigned long long)g_hb_n);
-        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            ok = write(fd, buf, (size_t)n) == n;
-            if (close(fd) != 0)
-                ok = 0;
-            if (!ok || rename(tmp, g_conf.heartbeat_path) != 0) {
-                unlink(tmp);
-                ok = 0;
-            }
-        }
-    }
+    n = snprintf(buf, sizeof buf, "%llu\n", (unsigned long long)g_hb_n);
+    ok = wl_file_replace(g_conf.heartbeat_path, buf, (size_t)n, 0644, WL_FILE_NOSYNC) == 0;
     if (!ok && !g_hb_warned) {
         g_hb_warned = 1;
         wlcp_log(WL_WARN, "%s", "heartbeat file not written (the supervisor's hang watchdog will see no heartbeat)");
@@ -652,7 +669,7 @@ have_kind:
         need = g_cable_gone_ns + (uint64_t)g_conf.wired_quiet_s * 1000000000ull;
         if (first)
             wlcp_log(WL_INFO, "receiver: %s gone, back in %llu ms", presence_kind(g_yield_kind),
-                     (unsigned long long)(need > now ? (need - now) / 1000000u : 0));
+                     (unsigned long long)(wl_elapsed_ns(need, now) / 1000000u));
         if (now < need)
             return;
         g_cable_gone_ns = 0;
@@ -770,6 +787,13 @@ int main(int argc, char **argv)
         wlcp_log_close();
         return E_RUNTIME;
     }
+    { /* before the tuning overlay, which may change some of its values */
+        int sr = ap_conf_load_second(&g_conf, g_conf.second_screen_path, err, sizeof err);
+        if (sr < 0)
+            wlcp_log(WL_WARN, "second screen off: %s is damaged (%s)", g_conf.second_screen_path, err);
+        else
+            wlcp_log(WL_INFO, "second screen %s", g_conf.alt.enable ? "on" : sr ? "off (no file)" : "off");
+    }
     if (g_conf.tune_path[0]) { /* tuning without a card: a whitelist of keys, a damaged file changes nothing */
         char ig[160], ap[400];
         int tr = ap_conf_load_tune(&g_conf, g_conf.tune_path, ig, sizeof ig, ap, sizeof ap, err, sizeof err);
@@ -834,6 +858,7 @@ int main(int argc, char **argv)
     g_env.cb = &g_cbs;
     iaps_init(&g_iaps, g_conf.iap2_session, g_conf.iap2_session_port);
     g_env.phone_command = cb_phone_command;
+    g_env.in_call = cb_in_call;
     g_env.cmd_ctx = &g_media;
     guard_init(&g_guard, g_conf.bt_phone_path, g_conf.pair_window_s, g_conf.auth_setup_gap_s);
     g_env.guard = &g_guard;
@@ -925,16 +950,19 @@ int main(int argc, char **argv)
         heartbeat(now);
         media_tick(&g_media, now);
         {
-            int before = conns_used(), hmi = 0;
+            int before = conns_used(), hmi = 0, lost = 0;
             for (i = 0; i < MAX_CONNS; i++) {
                 ctrl_conn_tick(&g_conns[i], now);
                 if (g_conns[i].used && g_conns[i].dead) {
                     hmi |= g_conns[i].hmi_drop;
+                    lost |= g_conns[i].lost;
                     ctrl_conn_close(&g_conns[i], g_conns[i].hmi_drop ? "HMI disconnect" : "connection ended");
                 }
             }
-            if (before && !conns_used() && !hmi && g_rx == RX_LISTENING)
-                reopen_schedule(now, "the wireless session ended");
+            if (before && !conns_used() && !hmi && g_rx == RX_LISTENING) {
+                reopen_schedule(now, lost ? "the wireless session was lost" : "the wireless session ended");
+                g_reopen_page = lost && g_reopen_due_ns; /* its Bluetooth link is down since the session began: only a page brings it back */
+            }
             reopen_tick(now);
             if (g_rx == RX_LISTENING && !conns_used())
                 cert_prefetch();
@@ -943,6 +971,8 @@ int main(int argc, char **argv)
         if (now >= g_next_check) {
             phone_gone_check();
             rx_check(now);
+            if (g_rx_unwritten)
+                rx_state_write();
             g_next_check = now + PRESENCE_CHECK_MS * 1000000ull;
         }
         if (g_conf.stats_interval_s && now >= next_stats) {
@@ -967,8 +997,7 @@ int main(int argc, char **argv)
     if (stuck) { /* nothing phone-facing is bound any more: said before the bounded stop of the threads (wlcp-bonjour withdraws) */
         wlcp_log(WL_INFO, "receiver %s -> idle (media thread stuck, restarting)", RX_NAME[g_rx]);
         g_rx = RX_IDLE;
-        if (presence_write_state(g_conf.receiver_state_path, RX_NAME[RX_IDLE], NULL, g_conf.listen_port))
-            wlcp_log(WL_WARN, "%s", "receiver state file not written");
+        rx_state_write();
     }
     media_free(&g_media);
     if (g_conf.receiver_state_path[0])

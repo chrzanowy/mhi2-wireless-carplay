@@ -113,7 +113,7 @@ anch() { "$PFCTL" -a wlan_data -sr > "$1" 2>/dev/null; }
 # NV FILE OUT: OUT = the -nvf output NV of the pf file FILE cut to its main ruleset (FW_MAIN of the fw definitions: the rules of
 # its "load anchor" lines, which -sr does not show, are cut off by content); false when that cannot be done safely
 mainonly() {
-    : > "$T.anc" 2>/dev/null || return 1
+    ( : > "$T.anc" ) 2>/dev/null || return 1
     awk "$FW_LOADS" "$2" > "$T.ld" 2>/dev/null || { rm -f "$T.ld" "$T.anc"; return 1; }
     while read _a; do
         case "$_a" in /*) ;; *) rm -f "$T.ld" "$T.anc"; return 1 ;; esac
@@ -304,7 +304,7 @@ close_main() {
     [ -d "$D" ] || exit 0
     if [ -z "$PFCTL" ]; then wlog "close: no pfctl found: nothing loaded"; exit 1; fi
     if [ -f "$PIDF" ]; then
-        { : > "$STOP"; } 2>/dev/null
+        ( : > "$STOP" ) 2>/dev/null
         _i=0
         while [ -f "$PIDF" ] && [ $_i -lt 10 ]; do sleep 1; _i=$((_i + 1)); done
         if [ -f "$PIDF" ]; then

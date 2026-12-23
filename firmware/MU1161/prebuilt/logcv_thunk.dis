@@ -14,11 +14,11 @@
     106c:	e35c0000 	cmp	ip, #0	; 0x0
     1070:	112fff1c 	bxne	ip
     1074:	e92d401f 	push	{r0, r1, r2, r3, r4, lr}
-    1078:	eb0008c1 	bl	3384 <wlcp_resolve_real>
+    1078:	eb0008eb 	bl	342c <wlcp_resolve_real>
     107c:	e1a0c000 	mov	ip, r0
     1080:	e8bd401f 	pop	{r0, r1, r2, r3, r4, lr}
     1084:	e35c0000 	cmp	ip, #0	; 0x0
     1088:	112fff1c 	bxne	ip
     108c:	e3a00000 	mov	r0, #0	; 0x0
     1090:	e12fff1e 	bx	lr
-    1094:	0000a82c 	.word	0x0000a82c
+    1094:	0000a8dc 	.word	0x0000a8dc

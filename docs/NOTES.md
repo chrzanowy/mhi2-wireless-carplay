@@ -47,7 +47,7 @@ longer need any other project's install state; no log folder and nothing else is
 | `/ramdisk/wlcp/` | `wlcpd.log`, `wlcpd.pid`, `wlcpd.started`, `bt-wrapper.log`, `bthook.log`, `bt-pending`, `bt-off`, `bt-registering`, `bt-trial.<set>`, `bt-last`, `bt-count`, `bt-probe-ok`, `telnet-wifi.*`, `tel-timer.*`, `wt-run.log`, `wt.tmp`, `wt-running`, `bt-op.pid` |
 | `/ramdisk/wlcp/dnsmasq-auth`, `.pidin`, `.orig`, `.restarting` | wlcp-guard: marker of the dnsmasq change of this unit start (state, dnsmasq pid, redo count), its process list, the include as it was, the old pid during a restart (RAM, gone at the next unit start) |
 | `/tmp/dnsmasq.sdis.conf` | factory include of `/etc/dnsmasq.conf` (touched by startup.sh, written by the connection manager's SDIS feature): wlcp-guard appends the one line `dhcp-authoritative` in place (inode, owner, mode kept) and restarts the factory dnsmasq, only in its first 120 rounds of the first guard of a unit start (RAM, factory state at the next unit start; OFF by default since 2026-12-20 (every install creates the kill switch `/mnt/persist/wlcp/DNSMASQ_AUTH_OFF`; two dnsmasq processes seen in the car, one-process path untested), card `switch dnsmasq-auth`, acts from the next unit start) |
-| `/mnt/persist/pmcp/DISABLED` | other project's kill switch, read only (the only path of that project that is read) |
+| `/mnt/persist/wlcp/ext-disabled.path` | the path of another installer's switch file (WL off while that exists), read only |
 | `/dev/shmem/iap2.log` (MMX) | factory iAP2 driver log, read for the wl-diag excerpt |
 | `/proc/<btstack pid>/as` | RFCOMM slot table read by wl-diag (dd/xxd from the M.I.B. tree on the card; read only) |
 | `127.0.0.1:57342` | bridge between the library and the daemon `wlcpd` |
@@ -64,7 +64,8 @@ longer need any other project's install state; no log folder and nothing else is
   build equal what `wlcp.sh` prints in `WL_INSTALL_OK`, prefixes `WL_INSTALL_OK `/`WLCP_FAIL=`/`WLCP_UNINSTALL_OK`, listed in the manifest.
   `shell` + `command`/`uninstall_command` and each `wl-screen.json` button's `rel` are relative to the card root; the CP installer
   adds the medium (`sda0`, `sdb0`, `usb0_0`); the absolute `script` stays for v1 consumers.
-* Ducking mode without telnet (2026-12-21): GEM buttons "WL ducking: soft / factory / off" (`wlcp.sh duck MODE`) edit only the `duck_mode` line of `/mnt/persist/wlcp/airplayd-tune.conf` (atomic, checked with airplayd's overlay rules); applies at airplayd's next start (WL Reset or unit restart).
+* Ducking mode without telnet (2026-12-21): GEM buttons "WL ducking: soft / factory / off" (`wlcp.sh duck MODE`) edit only the `duck_mode` line of `/mnt/persist/wlcp/airplayd-tune.conf` (atomic, checked with airplayd's overlay rules); applies at airplayd's next start (WL Reset or unit restart); FLAGS lists `duck_mode` from that file.
+* `/mnt/app/wlcp/bt/FLAGS` (flag list, contract `FLAGS 1` with the CP and AA projects, `card/wlcp_card.py` `flags_file`): every WL switch file, known file, safe conf key and feature token; README "Flag list".
 
 * No file pinned as factory by the other project (`ipod-drvr-iap2.so`, `iap2.cfg`, `lsd.sh`, the `dio_manager` launcher target,
   `gal`) is a write target. The later CarPlay work starts its own `dio_manager` instance instead of wrapping the launcher's.

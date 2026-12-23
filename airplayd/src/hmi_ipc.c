@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "wl_file.h"
 #include "wlcp_log.h"
 
 static void mkdir_parent(const char *path)
@@ -79,6 +80,13 @@ static int read_request(const char *path, req_file *r)
     return r->v == 1 && r->have_seq && r->hmi[0] && r->req[0] ? 0 : -1;
 }
 
+/* our file away; one that cannot be removed stays noted (on_disk) and hmi_tick tries again */
+static void remove_file(hmi_ipc *h)
+{
+    if (h->on_disk && (unlink(h->session_path) == 0 || errno == ENOENT || errno == ENOTDIR))
+        h->on_disk = 0;
+}
+
 void hmi_init(hmi_ipc *h, const char *session_path, const char *request_path, unsigned refresh_ms)
 {
     req_file r;
@@ -90,7 +98,8 @@ void hmi_init(hmi_ipc *h, const char *session_path, const char *request_path, un
         h->refresh_ms = 5000;
     if (h->session_path[0]) {
         mkdir_parent(h->session_path);
-        unlink(h->session_path); /* a file of an earlier run describes no session of ours */
+        h->on_disk = 1; /* a file of an earlier run describes no session of ours */
+        remove_file(h);
     }
     if (h->request_path[0] && read_request(h->request_path, &r) == 0) {
         h->have_seen = 1;
@@ -194,31 +203,19 @@ static void hint_update(hmi_ipc *h)
     h->hint = want;
 }
 
-/* .new + rename */
-static int put_file(hmi_ipc *h, const char *buf, int n, uint64_t now_ms)
+static int put_file(hmi_ipc *h, const char *buf, int n)
 {
-    char tmp[220];
-    FILE *f;
-    snprintf(tmp, sizeof tmp, "%s.new", h->session_path);
-    f = fopen(tmp, "w");
-    if (!f) {
+    int r = wl_file_replace(h->session_path, buf, (size_t)n, 0666, WL_FILE_NOSYNC);
+    if (r && errno == ENOENT) { /* the directory is not there (yet, or any more) */
         mkdir_parent(h->session_path);
-        f = fopen(tmp, "w");
+        r = wl_file_replace(h->session_path, buf, (size_t)n, 0666, WL_FILE_NOSYNC);
     }
-    if (!f || fwrite(buf, 1, (size_t)n, f) != (size_t)n) {
-        if (f)
-            fclose(f);
-        unlink(tmp);
-        h->write_errors++;
-        return -1;
-    }
-    if (fclose(f) || rename(tmp, h->session_path)) {
-        unlink(tmp);
+    if (r) {
         h->write_errors++;
         return -1;
     }
     h->writes++;
-    h->last_write_ms = now_ms;
+    h->on_disk = 1;
     return 0;
 }
 
@@ -228,6 +225,7 @@ static int write_file(hmi_ipc *h, uint64_t now_ms)
     int n;
     if (!h->session_path[0])
         return 0;
+    wl_deadline_set(&h->rewrite, now_ms, h->refresh_ms); /* a failed write too waits for its turn: no busy loop on a full ramdisk */
     hint_update(h);
     /* modereq=prio: the command port takes the HMI's transfer priority as a 4th word of "modes" (IPC.md); the HMI package
        echoes the phone's answer to a screen request only with it */
@@ -235,43 +233,34 @@ static int write_file(hmi_ipc *h, uint64_t now_ms)
                  h->name[0] ? h->name : "iPhone", h->bt, h->extra, h->extra[0] ? "\n" : "", h->hint ? "hotspot=want\n" : "");
     if (n < 0 || n > 1024)
         return -1;
-    if (put_file(h, buf, n, now_ms))
-        return -1;
-    h->hint_file = 0; /* a file without a session was replaced */
-    return 0;
+    return put_file(h, buf, n);
 }
 
 /* without a session: the hint alone, or no file */
 static void hint_tick(hmi_ipc *h, uint64_t now_ms)
 {
     static const char HINT_ONLY[] = "v=1\nhotspot=want\n";
-    h->hint_checked = 1;
-    h->hint_check_ms = now_ms;
+    wl_deadline_set(&h->idle_step, now_ms, h->refresh_ms);
     hint_update(h);
-    if (h->hint) {
-        if (put_file(h, HINT_ONLY, (int)sizeof HINT_ONLY - 1, now_ms) == 0)
-            h->hint_file = 1;
-    } else if (h->hint_file) {
-        unlink(h->session_path);
-        h->hint_file = 0;
-    }
+    if (h->hint)
+        put_file(h, HINT_ONLY, (int)sizeof HINT_ONLY - 1);
+    else
+        remove_file(h);
 }
 
 void hmi_set_hint_path(hmi_ipc *h, const char *path)
 {
     snprintf(h->hint_path, sizeof h->hint_path, "%s", path ? path : "");
-    h->hint_checked = 0;
+    wl_deadline_clear(&h->idle_step);
 }
 
 void hmi_close(hmi_ipc *h)
 {
-    if ((h->state != HMI_NONE || h->hint_file) && h->session_path[0])
-        unlink(h->session_path);
+    remove_file(h);
+    h->on_disk = 0; /* no later try */
     h->state = HMI_NONE;
     h->id[0] = 0;
-    h->hint_file = 0;
-    h->hint_checked = 1; /* nothing more is written */
-    h->hint_path[0] = 0;
+    h->hint_path[0] = 0; /* nothing more is written */
 }
 
 int hmi_publish(hmi_ipc *h, int state, const char *name, const char *bt, const char *extra, uint64_t now_ms)
@@ -310,35 +299,40 @@ int hmi_publish(hmi_ipc *h, int state, const char *name, const char *bt, const c
 
 void hmi_clear(hmi_ipc *h)
 {
-    if (h->state != HMI_NONE && h->session_path[0])
-        unlink(h->session_path);
+    remove_file(h);
     h->state = HMI_NONE;
     h->id[0] = 0;
-    h->hint_checked = 0; /* with a hint the file without a session follows at once */
+    wl_deadline_clear(&h->idle_step); /* the file without a session (a hint), or a removal that failed, follows at once */
+}
+
+/* what the file needs next: its refresh while a session is shown, else the look at the hint file or a removal that failed
+   before; NULL = nothing */
+static const wl_deadline *next_step(const hmi_ipc *h)
+{
+    if (!h->session_path[0])
+        return NULL;
+    if (h->state != HMI_NONE)
+        return &h->rewrite;
+    return h->hint_path[0] || h->on_disk ? &h->idle_step : NULL;
 }
 
 void hmi_tick(hmi_ipc *h, uint64_t now_ms)
 {
-    if (h->state != HMI_NONE) {
-        if (now_ms - h->last_write_ms >= h->refresh_ms)
-            write_file(h, now_ms);
-    } else if (h->hint_path[0] && h->session_path[0] && (!h->hint_checked || now_ms - h->hint_check_ms >= h->refresh_ms))
+    const wl_deadline *d = next_step(h);
+    if (!d || wl_deadline_waiting(d, now_ms))
+        return;
+    if (h->state != HMI_NONE)
+        write_file(h, now_ms);
+    else
         hint_tick(h, now_ms);
 }
 
 int hmi_timeout_ms(const hmi_ipc *h, uint64_t now_ms)
 {
-    uint64_t due;
-    if (h->state == HMI_NONE) {
-        if (!h->hint_path[0] || !h->session_path[0])
-            return -1;
-        if (!h->hint_checked)
-            return 0;
-        due = h->hint_check_ms + h->refresh_ms;
-        return due <= now_ms ? 0 : (int)(due - now_ms);
-    }
-    due = h->last_write_ms + h->refresh_ms;
-    return due <= now_ms ? 0 : (int)(due - now_ms);
+    const wl_deadline *d = next_step(h);
+    if (!d)
+        return -1;
+    return wl_deadline_waiting(d, now_ms) ? wl_deadline_left_ms(d, now_ms) : 0;
 }
 
 int hmi_poll_request(hmi_ipc *h)

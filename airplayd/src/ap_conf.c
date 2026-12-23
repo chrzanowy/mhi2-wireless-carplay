@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,6 +62,7 @@ static const key_def KEYS[] = {
     {"setup_gone_miss", U(setup_gone_miss, 0, 20)},
     {"events_lost_end_s", U(events_lost_end_s, 0, 60)},
     {"events_stall_s", U(events_stall_s, 0, 120)},
+    {"events_silent_s", U(events_silent_s, 0, 120)},
     {"udp_rcvbuf", U(udp_rcvbuf, 0, 4194304)},
     {"ctl_port", U(ctl_port, 0, 65535)},
     {"event_port", U(event_port, 0, 65535)},
@@ -152,6 +154,7 @@ static const key_def KEYS[] = {
     {"alt_width_mm", DU(alt, width_mm, 1, 2000)},
     {"alt_height_mm", DU(alt, height_mm, 1, 2000)},
     {"alt_fps", DU(alt, fps, 1, 60)},
+    {"second_screen_path", S(second_screen_path)},
     {"alt_primary_input", DU(alt, primary_input, 0, 255)},
     {"alt_features", DU(alt, features, 0, 255)},
     {"alt_safe_x", DU(alt, safe_x, 0, 4096)},
@@ -266,8 +269,9 @@ void ap_conf_defaults(ap_conf *c)
     c->gone_after_events_s = 3; /* visit 6 live drive (2026-12-04): the phone closed the event channel at 53.8 s, we noticed at 68.9 s */
     c->setup_gone_s = 4;        /* car 2026-12-17: the phone gave up a first session after SETUP, we noticed ~9 s later */
     c->setup_gone_miss = 0;     /* off by default (review 2026-12-17): the dnsmasq fix of wlcp-guard removes the main trigger */
-    c->events_lost_end_s = 3;   /* issue #11 tester 2026-12-16: touch and the AID map froze while the picture and audio went on */
+    c->events_lost_end_s = 3;   /* issue #11 tester 2026-12-16: touch and the cluster map froze while the picture and audio went on */
     c->events_stall_s = 10;
+    c->events_silent_s = 15;    /* in 319 statistics lines of all car logs the phone was never more than one answer behind, but in the failure */
     /* the phone-facing ports, IPC.md "Ports": the hotspot firewall opens exactly these */
     c->event_port = 5001;
     c->screen_port = 6030;
@@ -338,20 +342,15 @@ void ap_conf_defaults(ap_conf *c)
     c->main.fps = 30;
     c->main.primary_input = 3;
     c->main.features = 0x0a;
-    c->alt.enable = 1;
+    c->alt.enable = 0; /* no second screen; the project that shows one switches it on (ap_conf_load_second) */
+    strcpy(c->second_screen_path, "/mnt/persist/wlcp/second-screen.conf");
     strcpy(c->alt.uuid, "3d6f1a52-8c4e-4b7a-9f21-5e0c7d9a1b02");
     strcpy(c->alt.url, "maps:/car/instrumentcluster/map");
     c->alt.width = 800;
     c->alt.height = 480;
-    /* the cluster display as the wired path declares it in this car (patched core.so of the sister project, variant
-       map-square-fps40): 800x480, 240x144 mm, 40 fps, safe area 240/60/320/340 */
     c->alt.width_mm = 240;
     c->alt.height_mm = 144;
     c->alt.fps = 40;
-    c->alt.safe_x = 240;
-    c->alt.safe_y = 60;
-    c->alt.safe_w = 320;
-    c->alt.safe_h = 340;
     c->alt.primary_input = 3;
     c->alt.features = 0x02;
     c->ctl_port = 57344;
@@ -371,7 +370,7 @@ void ap_conf_defaults(ap_conf *c)
     c->keyframe_min_ms = 1000;
     c->cluster_enable = 1;
     c->cluster_retake_ms = 1000;
-    c->cluster_owner_idle_ms = 30000; /* visit 6: 5000 handed the AID back to VW during the phone's main-screen setup */
+    c->cluster_owner_idle_ms = 30000; /* visit 6: 5000 handed the cluster back during the phone's main-screen setup */
     c->audio_opus_rtp_clock = 48000;
     c->music_servo_max_ppm = 3000; /* visit 6 live drive (2026-12-04): rate servo of stream 102 */
     c->alt_audio_min_ms = 150; /* visit 6 live drive (2026-12-04): the phone's 80 ms gave 6-33 underruns per voice prompt */
@@ -552,16 +551,29 @@ static const char *const TUNE_KEYS[] = {"prio_main",      "prio_video_thread", "
 
 const char *const *ap_conf_tune_keys(void) { return TUNE_KEYS; }
 
-static int tune_key(const char *k)
+/* what the second screen file may set: the display the phone is told about and where its picture goes, nothing of the main screen */
+static const char *const SECOND_KEYS[] = {"alt_enable", "alt_uuid", "alt_url", "alt_width", "alt_height", "alt_width_mm", "alt_height_mm",
+                                           "alt_fps", "alt_primary_input", "alt_features", "alt_safe_x", "alt_safe_y", "alt_safe_w",
+                                           "alt_safe_h", "alt_keyframe_frames", "cluster_src_dir", "cluster_ring_path",
+                                           "cluster_idr_path", "cluster_retake_ms", "cluster_owner_idle_ms", NULL};
+/* keys of an older version still in such files: skipped, the file stays good (the scale of the second screen, removed: iOS ignores
+   the declared physical size, car 2026-12-23) */
+static const char *const SECOND_RETIRED[] = {"alt_scale_path", NULL};
+
+const char *const *ap_conf_second_keys(void) { return SECOND_KEYS; }
+
+static int key_in(const char *const *keys, const char *k)
 {
     size_t i;
-    for (i = 0; TUNE_KEYS[i]; i++)
-        if (!strcmp(TUNE_KEYS[i], k))
+    for (i = 0; keys[i]; i++)
+        if (!strcmp(keys[i], k))
             return 1;
     return 0;
 }
 
-int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap, char *applied, size_t apcap, char *err, size_t errlen)
+/* one overlay file, see ap_conf_load_tune and ap_conf_load_second (ap_conf.h); strict: a key that is not in keys is an error */
+static int overlay_load(ap_conf *c, const char *path, const char *const *keys, int strict, int (*check)(const ap_conf *, char *, size_t),
+                        char *ignored, size_t igcap, char *applied, size_t apcap, char *err, size_t errlen)
 {
     FILE *f;
     char line[512];
@@ -577,8 +589,12 @@ int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap,
     if (!path || !path[0])
         return 1;
     fd = open(path, O_RDONLY | O_NONBLOCK); /* a FIFO without a writer would block a plain open */
-    if (fd < 0)
-        return 1;
+    if (fd < 0) {
+        if (!strict || errno == ENOENT)
+            return 1;
+        seterr(err, errlen, "%s", "cannot open it"); /* it is there: not the same as no file */
+        return -1;
+    }
     if (fstat(fd, &sb) || !S_ISREG(sb.st_mode)) {
         close(fd);
         seterr(err, errlen, "%s", "not a regular file");
@@ -626,8 +642,14 @@ int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap,
             v[n - 1] = 0;
             v++;
         }
-        if (!tune_key(k)) { /* named, never its value; a name with odd bytes is cut at the first one */
+        if (!key_in(keys, k)) { /* named, never its value; a name with odd bytes is cut at the first one */
             size_t j;
+            if (strict && key_in(SECOND_RETIRED, k))
+                continue;
+            if (strict) {
+                seterr(err, errlen, "line %u: a key that does not belong there", ln);
+                goto out;
+            }
             if (ignored && ig + 2 < igcap) {
                 if (ig)
                     ignored[ig++] = ',';
@@ -659,7 +681,7 @@ int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap,
         seterr(err, errlen, "%s", "read error");
         goto out;
     }
-    if (ap_conf_validate(t, err, errlen))
+    if (ap_conf_validate(t, err, errlen) || (check && check(t, err, errlen)))
         goto out;
     *c = *t;
     r = 0;
@@ -667,6 +689,28 @@ out:
     fclose(f);
     memset(t, 0, sizeof *t);
     free(t);
+    return r;
+}
+
+int ap_conf_load_tune(ap_conf *c, const char *path, char *ignored, size_t igcap, char *applied, size_t apcap, char *err, size_t errlen)
+{
+    return overlay_load(c, path, TUNE_KEYS, 0, NULL, ignored, igcap, applied, apcap, err, errlen);
+}
+
+static int second_check(const ap_conf *c, char *err, size_t errlen)
+{
+    if (c->alt.enable && (!c->cluster_src_dir[0] || !c->cluster_ring_path[0] || !c->cluster_idr_path[0])) {
+        seterr(err, errlen, "%s", "alt_enable = yes needs cluster_src_dir, cluster_ring_path and cluster_idr_path");
+        return -1;
+    }
+    return 0;
+}
+
+int ap_conf_load_second(ap_conf *c, const char *path, char *err, size_t errlen)
+{
+    int r = overlay_load(c, path, SECOND_KEYS, 1, second_check, NULL, 0, NULL, 0, err, errlen);
+    if (r < 0)
+        c->alt.enable = 0;
     return r;
 }
 
@@ -811,13 +855,13 @@ int ap_conf_validate(const ap_conf *c, char *err, size_t errlen)
                             c->hmi_session_path, c->hmi_request_path, c->hmi_hint_path, c->wired_ipod_dev, c->wired_fs_dir,
                             c->wired_pps_dir, c->receiver_state_path, c->bt_phone_path, c->heartbeat_path, c->phone_gone_path,
                             c->bt_release_path, c->bt_reopen_path, c->peer_seen_path, c->policy_path, c->phones_path,
-                            c->forget_pending_path, c->err_path, c->tune_path, c->stats_log_path};
+                            c->forget_pending_path, c->err_path, c->tune_path, c->stats_log_path, c->second_screen_path};
         const char *on[] = {"video_file", "video_kd_lib", "video_nvss_lib", "video_dmdt_path", "cluster_src_dir",
                             "cluster_ring_path", "cluster_idr_path", "audio_wav_dir", "nvaudio_lib", "mic_wav",
                             "hmi_session_path", "hmi_request_path", "hmi_hint_path", "wired_ipod_dev", "wired_fs_dir",
                             "wired_pps_dir", "receiver_state_path", "bt_phone_path", "heartbeat_path", "phone_gone_path",
                             "bt_release_path", "bt_reopen_path", "peer_seen_path", "policy_path", "phones_path",
-                            "forget_pending_path", "err_path", "tune_path", "stats_log_path"};
+                            "forget_pending_path", "err_path", "tune_path", "stats_log_path", "second_screen_path"};
         for (i = 0; i < sizeof op / sizeof op[0]; i++)
             if (op[i][0] && !path_ok(op[i])) {
                 seterr(err, errlen, "%s: absolute path without . or .. expected", on[i]);

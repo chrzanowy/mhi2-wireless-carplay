@@ -92,10 +92,10 @@ static void wait_log(const char *s)
 static void fill_identity(void)
 {
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f[] = {
-#include "../bthook_ids.h"
+#include "bthook_ids.h"
     };
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f2[] = {
-#include "../bthook_ids_reg.h"
+#include "bthook_ids_reg.h"
     };
     unsigned i;
     uint64_t hh = 0xcbf29ce484222325ull;

@@ -39,6 +39,7 @@ typedef struct {
     const ap_callbacks *cb;
     /* commands the phone sends on the control channel (POST /command): its session, type and the params object */
     void (*phone_command)(void *ctx, ap_session *ss, const char *type, const bp_doc *d, bp_obj params);
+    int (*in_call)(void *ctx, const ap_session *ss); /* a phone call is on in this session (NULL: never) */
     void *cmd_ctx;
     ap_guard *guard;      /* NULL: no limits (unit tests) */
     char bind_addr[40];   /* the address the phone-facing sockets bind (the hotspot address, set by the main loop) */
@@ -63,6 +64,7 @@ typedef struct {
     unsigned requests, refused, not_found, errors, commands;
     int auth_done;  /* /auth-setup answered on this connection */
     int close_after; /* a pairing step failed: closed once its reply is out */
+    int lost;       /* ended here because the phone went silent in a running session (it did not end or close it itself) */
     int hmi_drop;   /* the HMI asked to disconnect: the main loop closes it (never inside a poll callback) */
 } ctrl_conn;
 

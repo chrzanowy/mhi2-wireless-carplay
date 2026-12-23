@@ -40,7 +40,7 @@ static const uint8_t car[96] = {
 static void fill_identity_from_ids(void)
 {
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f[] = {
-#include "../bthook_ids.h"
+#include "bthook_ids.h"
     };
     unsigned i;
     memcpy(g_buf + 0x100000, "\x7f" "ELF", 4);

@@ -447,7 +447,7 @@ public final class TestWl {
             throw new AssertionError("FAIL identity of the stock classes: " + t);
         }
         System.out.println("WL_IDENTITY " + actual);
-        check(Identity.EXPECTED.equals(actual), "identity: EXPECTED " + Identity.EXPECTED + " is the stock MU1161 value " + actual);
+        check(Identity.EXPECTED.equals(actual), "identity: EXPECTED " + Identity.EXPECTED + " is the value of the stock classes " + actual);
 
         Env e = new Env(Identity.LOADED, Identity.EXPECTED);
         e.rt.attach(false);
@@ -1090,6 +1090,15 @@ public final class TestWl {
             }
         }
         check(loggerSet, "the target's logger field found");
+        // MU1418: a list entry asks the factory's global state for the SI target when its method is set (and tells the App-Connect
+        // adapters). Its constructor needs the whole HMI, so the test puts in an empty one: no target there, nobody told.
+        java.lang.reflect.Field state = null;
+        for (java.lang.reflect.Method m : de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended.class.getDeclaredMethods()) {
+            if (!m.getName().equals("getGlobalProperties")) continue;
+            state = m.getReturnType().getDeclaredField("instance");
+            state.setAccessible(true);
+            state.set(null, unsafe.allocateInstance(m.getReturnType()));
+        }
         de.vw.mib.asl.internal.smartphoneintegration.persistence.SmartPhoneIntegrationPersistence p =
                 new de.vw.mib.asl.internal.smartphoneintegration.persistence.SmartPhoneIntegrationPersistence(t);
         java.lang.reflect.Field sp = de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget.class.getDeclaredField("persistence");
@@ -1102,26 +1111,26 @@ public final class TestWl {
             de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended wired =
                     new de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended(
                             new org.dsi.ifc.smartphoneintegration.Device(7, "Wired", 1, "usb-serial-1", 4));
-            wired.setLastConnectionMethod(4);
+            KnownPhone.setLastMethod(wired, 4);
             p.updateLastConnectedDevices(wired);
             writes[0] = 0;
             String r = si.ensureKnown(WlRuntime.DEVICE_ID, "Test iPhone", 2, WlRuntime.CONSENT_ADDRESS, 4);
             de.vw.mib.asl.internal.smartphoneintegration.common.DeviceASLExtended[] l = p.getLastConnectedDevicesList();
             check(r.equals("added with last method 4 (1 other entries)") && l.length == 10 && l[0].getDeviceAddress().equals(WlRuntime.CONSENT_ADDRESS)
-                    && l[0].getLastConnectionMethod() == 4 && !l[0].isBlacklisted() && l[1] == wired && writes[0] == 1,
+                    && KnownPhone.lastMethod(l[0]) == 4 && !KnownPhone.blocked(l[0]) && l[1] == wired && writes[0] == 1,
                     "added at the front, wired kept, the factory write started: " + r + " writes " + writes[0]);
             r = si.ensureKnown(WlRuntime.DEVICE_ID, "Other", 2, WlRuntime.CONSENT_ADDRESS, 4);
             check(r.equals("already listed with last method 4") && writes[0] == 1, "known: nothing written: " + r);
             // the HMI moved the wired phone to the front, then blacklisted ours (e.g. "No" in some factory popup)
             p.updateLastConnectedDevices(wired);
             l = p.getLastConnectedDevicesList();
-            l[1].setBlacklisted(true);
-            l[1].setLastConnectionMethod(8);   // (the factory stores 2 as 4)
+            KnownPhone.setBlocked(l[1], true);
+            KnownPhone.setLastMethod(l[1], 8);   // (the factory stores 2 as 4)
             writes[0] = 0;
             r = si.ensureKnown(WlRuntime.DEVICE_ID, "Test iPhone", 2, WlRuntime.CONSENT_ADDRESS, 4);
             l = p.getLastConnectedDevicesList();
             check(r.equals("repaired (was last method 8, blacklisted; now 4)") && l[0] == wired && l[1].getDeviceAddress().equals(WlRuntime.CONSENT_ADDRESS)
-                    && !l[1].isBlacklisted() && l[1].getLastConnectionMethod() == 4 && writes[0] == 1 && p.isDirty(),
+                    && !KnownPhone.blocked(l[1]) && KnownPhone.lastMethod(l[1]) == 4 && writes[0] == 1 && p.isDirty(),
                     "repaired in place, order kept, written: " + r);
             ConsentList.Entry[] c = ConsentList.read();
             check(c.length == 2 && c[0].address.equals("usb-serial-1") && c[1].address.equals(WlRuntime.CONSENT_ADDRESS) && c[1].lastMethod == 4
@@ -1131,6 +1140,7 @@ public final class TestWl {
             de.vw.mib.asl.internal.smartphoneintegration.common.SmartPhoneIntegrationHelper.setTarget(null);
             sp.set(null, null);
             pf.set(null, null);
+            if (state != null) state.set(null, null);
         }
     }
 

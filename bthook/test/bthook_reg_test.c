@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 void wlcp_bthook_init(void);
@@ -25,6 +26,7 @@ void *wlcp_test_u2p(uint32_t u);
 void wlcp_test_set_port(unsigned p);
 void wlcp_test_set_wait(unsigned ms);
 extern void (*wlcp_test_pump_hook)(void);
+extern void (*wlcp_test_pend_hook)(void);
 unsigned wlcp_test_stat(int i);
 uint8_t *wlcp_test_chan_mem(void);
 uint8_t *wlcp_test_svc_mem(void);
@@ -68,6 +70,15 @@ typedef struct {
     uint32_t (*rf_close)(void *chan);
 } bt_capi;
 bt_capi wlcp_test_capi;
+typedef struct {
+    uint32_t (*add)(void *h, void (*cb)(void *h, uint8_t ev, uint16_t status));
+    uint32_t (*create)(void *h, const uint8_t *addr);
+    uint32_t (*remove)(void *h);
+    uint32_t (*del)(void *h);
+    void (*lock)(void);
+    void (*unlock)(void);
+} bt_papi;
+bt_papi wlcp_test_papi;
 void *wlcp_test_bt_sym;
 uint32_t wlcp_test_addr(const void *p);
 #ifdef WLCP_BTHOOK_BRIDGE
@@ -75,6 +86,7 @@ unsigned wlcp_test_cl(int i);
 unsigned wlcp_test_rel(int i);
 unsigned wlcp_test_ro(void);
 unsigned wlcp_test_latch(void);
+unsigned wlcp_test_pg(int i);
 uint8_t *wlcp_test_cchan_mem(void);
 uint8_t *wlcp_test_tok_mem(void);
 #endif
@@ -83,7 +95,7 @@ uint8_t *wlcp_test_tok_mem(void);
 static uint8_t *g_buf;
 static const char *W;
 static char P_LOG[256], P_GUARD[256], P_OFF[256], P_KILL1[256], P_CLON[256], P_LAST[256], P_CGUARD[256];
-static char P_RELON[256], P_RREQ[256], P_RGUARD[256], P_ROREQ[256], P_RECV[256], P_SESS[256], P_LOCAL[256];
+static char P_RELON[256], P_RREQ[256], P_RGUARD[256], P_ROREQ[256], P_RECV[256], P_SESS[256], P_LOCAL[256], P_PGON[256], P_PGUARD[256];
 
 const void *wlcp_test_ptr(uint32_t addr) { return addr + 96 <= BUFN ? g_buf + addr : NULL; }
 uint32_t wlcp_test_addr(const void *p) { return p != NULL && (const uint8_t *)p >= g_buf && (const uint8_t *)p < g_buf + BUFN ? (uint32_t)((const uint8_t *)p - g_buf) : 0; }
@@ -104,6 +116,41 @@ static void die(const char *fmt, ...)
 #define CHECK(c) do { if (!(c)) die("%s:%d: %s", __FILE__, __LINE__, #c); } while (0)
 
 static void msleep(unsigned ms) { usleep(ms * 1000u); }
+
+/* the library's mutexes (run_test.sh: -Dpthread_mutex_lock=wlcp_test_lock, ..unlock..): no thread ever takes a second one (a log line or
+ * a recursive lock under g_mx) or calls the stack with one held (rec); g_seen_*: g_open / g_pend as the thread finds and leaves them */
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+int pthread_mutex_lock(pthread_mutex_t *m);
+int pthread_mutex_unlock(pthread_mutex_t *m);
+static __thread int g_held, g_seen_on;
+static __thread unsigned g_seen_first, g_seen_last;
+int wlcp_test_lock(pthread_mutex_t *m)
+{
+    int r;
+    if (g_held) die("a second mutex taken with one held");
+    if (g_seen_on == 1) { g_seen_first = wlcp_test_stat(14); g_seen_on = 2; }
+    r = pthread_mutex_lock(m);
+    g_held = 1;
+    return r;
+}
+int wlcp_test_unlock(pthread_mutex_t *m)
+{
+    if (g_seen_on == 2) { g_seen_last = wlcp_test_stat(14); g_seen_on = 3; }
+    g_held = 0;
+    return pthread_mutex_unlock(m);
+}
+
+/* the library's clock (run_test.sh: -Dclock_gettime=wlcp_test_clock): the real one; g_clock_slow_ms holds this thread's next read up */
+#undef clock_gettime
+int clock_gettime(clockid_t id, struct timespec *ts);
+static __thread unsigned g_clock_slow_ms;
+int wlcp_test_clock(clockid_t id, struct timespec *ts)
+{
+    int r = clock_gettime(id, ts);
+    if (g_clock_slow_ms) { unsigned ms = g_clock_slow_ms; g_clock_slow_ms = 0; msleep(ms); }
+    return r;
+}
 
 static __attribute__((unused)) int count_log(const char *s)
 {
@@ -170,6 +217,7 @@ static pthread_mutex_t g_cm = PTHREAD_MUTEX_INITIALIZER;
 static void rec(const char *fmt, ...)
 {
     va_list ap;
+    if (g_held) die("the stack is called with a mutex of the library held");
     pthread_mutex_lock(&g_cm);
     if (g_ncalls < MAXCALL) {
         va_start(ap, fmt);
@@ -271,7 +319,15 @@ static uint32_t f_reg(void *chan, void *svc, uint32_t credit)
     return rc_reg;
 }
 static uint32_t f_dereg(void *chan, void *svc) { (void)chan; (void)svc; rec("dereg"); return rc_dereg; }
-static uint32_t f_respond(void *chan, uint32_t a) { (void)chan; rec("respond%u", (unsigned)a); return rc_respond; }
+static void (*g_refuse_hook)(void);                   /* called once inside our refusal of an open */
+static uint32_t f_respond(void *chan, uint32_t a)
+{
+    void (*h)(void) = a ? NULL : g_refuse_hook;
+    (void)chan;
+    rec("respond%u", (unsigned)a);
+    if (h) { g_refuse_hook = NULL; h(); }
+    return rc_respond;
+}
 static uint32_t f_adv(void *chan, uint32_t n) { (void)chan; rec("adv%u", (unsigned)n); return rc_adv; }
 static uint32_t f_frame(void *chan) { (void)chan; return frame; }
 static uint32_t f_send(void *chan, void *pkt)
@@ -362,13 +418,16 @@ static const uint8_t car[96] = { 0 };
 static void fill_identity(void)
 {
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f[] = {
-#include "../bthook_ids.h"
+#include "bthook_ids.h"
     };
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f2[] = {
-#include "../bthook_ids_reg.h"
+#include "bthook_ids_reg.h"
     };
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f3[] = {
-#include "../bthook_ids_client.h"
+#include "bthook_ids_client.h"
+    };
+    static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f4[] = {
+#include "bthook_ids_page.h"
     };
     unsigned i;
     memcpy(g_buf + 0x100000, "\x7f" "ELF", 4);
@@ -376,6 +435,7 @@ static void fill_identity(void)
     for (i = 0; i < sizeof f / sizeof f[0]; i++) memcpy(g_buf + f[i].a, f[i].b, f[i].len);
     for (i = 0; i < sizeof f2 / sizeof f2[0]; i++) memcpy(g_buf + f2[i].a, f2[i].b, f2[i].len);
     for (i = 0; i < sizeof f3 / sizeof f3[0]; i++) memcpy(g_buf + f3[i].a, f3[i].b, f3[i].len);
+    for (i = 0; i < sizeof f4 / sizeof f4[0]; i++) memcpy(g_buf + f4[i].a, f4[i].b, f4[i].len);
     (void)car;
     { uint64_t hh = 0xcbf29ce484222325ull; uint32_t k; for (k = 0; k < 0x1b981c; k++) { hh ^= g_buf[0x100000 + k]; hh *= 0x100000001b3ull; } wlcp_test_set_text_hash(hh); }
 }
@@ -395,7 +455,32 @@ static void cb(unsigned e, unsigned reason, const void *data, unsigned len, void
     g_cb(g_chan_ptr, p);
 }
 static void cb_handled(void *pkt) { cb(6, 0, NULL, 0, pkt); }
+/* one event whose changes of g_open / g_pend must all lie inside its first locked section */
+static __attribute__((unused)) void cb_locked(unsigned e, unsigned before, unsigned after)
+{
+    CHECK(wlcp_test_stat(14) == before);
+    g_seen_on = 1;
+    cb(e, 0, NULL, 0, NULL);
+    CHECK(g_seen_on == 3 && g_seen_first == before && g_seen_last == after && wlcp_test_stat(14) == after);
+    g_seen_on = 0;
+}
 static volatile int g_hook_ran;
+/* in the worker, after it read its clock: an open indication (as from the stack's thread) stamped later than that clock */
+static __attribute__((unused)) void late_ind(void)
+{
+    if (g_hook_ran) return;
+    g_hook_ran = 1;
+    msleep(5);
+    cb(1, 0, NULL, 0, NULL);
+}
+/* the phone drops the refused request and sends a new one before the worker is done with the refusal; the daemon is there by now */
+static unsigned g_again_port;
+static void drop_and_ask_again(void)
+{
+    cb(4, 0, NULL, 0, NULL);
+    wlcp_test_set_port(g_again_port);
+    cb(1, 0, NULL, 0, NULL);
+}
 static void reset_hook(void) { if (!g_hook_ran) { g_hook_ran = 1; cb(2, 0, NULL, 0, NULL); } }
 
 /* start the library in the given level (default: 2c, "bridge") */
@@ -630,8 +715,10 @@ static uint32_t f_rfopen(void *rm, uint32_t sid, void *chan, uint32_t credit)
 }
 static uint32_t rc_srvclose = 2;                    /* RF_CloseChannel on the server channel (BT release) */
 static int g_rguard_at_close = -1, g_rguard_at_cclose = -1;
+static unsigned g_close_ms;                         /* how long RF_CloseChannel takes */
 static uint32_t f_rfclose(void *chan)
 {
+    if (g_close_ms) msleep(g_close_ms);
     if (chan == g_chan_ptr) {                       /* the registered server channel: only the BT release closes it */
         rec("rf_close_srv");
         g_rguard_at_close = exists(P_RGUARD);
@@ -1030,6 +1117,7 @@ static int client_case(const char *c)
         return 0;
     }
     if (!strcmp(c, "client_open_timeout")) {          /* the open never completes: RF_CloseChannel, wait for event 4, then the next attempt */
+        g_close_ms = 5;                               /* the close is stamped later than the worker step's own clock */
         register_all();
         phone(1, 3, PH_A);
         client_to_query(1);
@@ -1041,6 +1129,7 @@ static int client_case(const char *c)
         msleep(500);
         CHECK(count_calls("sdp_query") == 1 && wlcp_test_cl(0) == 5);     /* CL_CLOSING: the close of a pending open answers 1, we wait */
         CHECK(log_has("RF_CloseChannel (open timeout) rc=1"));
+        CHECK(!log_has("our channel has not closed"));    /* that line is for 60 s without the close event */
         ccb(2, 0, NULL, 0, NULL);                     /* the stack completes the open after all: closed again, never bridged */
         wait_ncalls("rf_close", 2);
         CHECK(wlcp_test_stat(8) == 0 && g_fstate == 4);
@@ -1048,6 +1137,29 @@ static int client_case(const char *c)
         CHECK(count_calls("sdp_query") == 1);
         ccb(4, 0, NULL, 0, NULL);
         wait_ncalls("sdp_query", 2);
+        return 0;
+    }
+    if (!strcmp(c, "client_pend_order")) {            /* the worker runs while the stack's thread is still inside the indication */
+        register_all();
+        g_clock_slow_ms = 300;                        /* several worker rounds (50 ms) while the indication reads the clock */
+        cb(1, 0, NULL, 0, NULL);
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        CHECK(!log_has("connection forgotten"));      /* an unset time must not look like an indication of 30 s ago */
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
+        return 0;
+    }
+    if (!strcmp(c, "client_pend_late")) {             /* the indication comes between the worker's clock and its look at the pending open */
+        register_all();
+        wlcp_test_pend_hook = late_ind;
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        CHECK(g_hook_ran && !log_has("connection forgotten"));
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
         return 0;
     }
     if (!strcmp(c, "client_open_fail")) {             /* the phone refuses our open (event 4 before 2): failed attempt, retry */
@@ -2014,6 +2126,202 @@ static int reopen_case(const char *c)
     }
     return 1;
 }
+/* ---- page after a lost session. The fake connection manager answers as the binary does: register 5 while registered (clears 0x7c bytes),
+ * create 2 (page) / 0 (link up), only with the stack locked and the handler registered; deregister 5 while it has a link ---- */
+static uint8_t *g_h;
+static void (*g_hcb)(void *, uint8_t, uint16_t);
+static int g_locked, g_hreg, g_hlink, g_pguard_at_create, g_del5;
+static uint32_t rc_create = 2;
+static uint8_t g_paged[6];
+static void f_lock(void) { if (g_held) die("the stack is locked with our mutex held"); g_locked++; }
+static void f_unlock(void) { if (--g_locked < 0) die("the stack is unlocked twice"); }
+static uint32_t f_cmadd(void *h, void (*cb_)(void *, uint8_t, uint16_t))
+{
+    rec("cm_add");
+    if (g_hreg) return 5;
+    memset(h, 0, 0x7c);
+    g_h = h; g_hcb = cb_; g_hreg = 1;
+    return 0;
+}
+static uint32_t f_cmcreate(void *h, const uint8_t *addr)
+{
+    rec("cm_create");
+    if (!g_locked) die("the page is not made under the stack's lock");
+    if (h != g_h || !g_hreg) die("the page is made with a handler that is not registered");
+    memcpy(g_paged, addr, 6);
+    g_pguard_at_create = exists(P_PGUARD);
+    g_hlink = rc_create == 2 || rc_create == 0;
+    return rc_create;
+}
+static uint32_t f_cmremove(void *h) { rec("cm_remove"); if (h != g_h || !g_hreg) return 0xd; g_hlink = 0; return 0; }
+static uint32_t f_cmdel(void *h) { rec("cm_del"); if (h != g_h || !g_hreg) return 0xd; if (g_hlink || g_del5) return 5; g_hreg = 0; return 0; }
+static void cm_event(unsigned e, unsigned status, unsigned err) { if (status) { g_h[0x10] = (uint8_t)err; g_hlink = 0; } g_hcb(g_h, (uint8_t)e, (uint16_t)status); }
+#define PGREQ "v=1\nts_ms=888000\npage=1\n"
+static void wait_pg(unsigned v) { int k; for (k = 0; k < 400; k++) { if (wlcp_test_pg(0) == v) return; msleep(10); } die("page state is %u, not %u", wlcp_test_pg(0), v); }
+static int page_case(const char *c)
+{
+    unsigned port = listen_on(0);
+    wlcp_test_set_port(port);
+    g_expect_rm = RDEV_TAB + 0x234u;
+    touch(P_CLON);
+    if (strcmp(c, "page_nophone")) write_last(PH_A);
+    write_recv("listening");
+    if (strcmp(c, "page_off")) touch(P_PGON);
+    if (!strcmp(c, "page_marker")) touch(P_PGUARD);
+    if (!strcmp(c, "page_identity")) g_buf[0x243380] ^= 1;
+    if (!strcmp(c, "page_identity")) {                /* (the text hash differs too then: only the page's own line is looked at) */
+        start();
+        CHECK(log_has("bt page: unavailable: identity mismatch at 0x243380") && log_has("client open mode ON") && wlcp_test_pg(1) == 0);
+        return 0;
+    }
+    register_all();
+    if (!strcmp(c, "page_marker")) {    /* no page in this run; the client mode is not touched by it */
+        CHECK(log_has("bt page: unavailable: marker "));
+        write_ro(PGREQ);
+        wait_log("bt page: request (airplayd ts_ms 888000) ignored: ");
+        phone(1, 3, PH_A);
+        wait_ncalls("sdp_query", 1);
+        CHECK(count_calls("cm_") == 0);
+        return 0;
+    }
+    CHECK(log_has("bt page: available"));
+    if (!strcmp(c, "page_off") || !strcmp(c, "page_nophone") || !strcmp(c, "page_receiver") || !strcmp(c, "page_kill") || !strcmp(c, "page_plain")) {
+        const char *want = !strcmp(c, "page_off") ? "ignored: the phone's link is down and paging is off" : !strcmp(c, "page_nophone") ? "ignored: no stored iAP2 phone" :
+                           !strcmp(c, "page_receiver") ? "ignored: the receiver is not listening" : !strcmp(c, "page_kill") ? "ignored: kill switch present" :
+                           "ignored: the link of the last iAP2 phone is not up";
+        if (!strcmp(c, "page_receiver")) write_recv("yielded");
+        if (!strcmp(c, "page_kill")) touch(P_KILL1);
+        write_ro(strcmp(c, "page_plain") ? PGREQ : ROREQ);          /* plain: a session that the phone or the user ended */
+        wait_log(want);
+        wait_ro_gone();
+        msleep(400);
+        CHECK(count_calls("cm_") == 0 && wlcp_test_pg(0) == 0 && !exists(P_PGUARD));
+        return 0;
+    }
+    if (!strcmp(c, "page_linkup")) {                  /* the link is there: the reopen of before, no page */
+        phone_own_then_close();
+        write_ro(PGREQ);
+        wait_log("bt reopen: request (airplayd ts_ms 888000) accepted: link of phone #");
+        wait_ncalls("sdp_query", 1);
+        CHECK(count_calls("cm_") == 0);
+        return 0;
+    }
+    if (!strcmp(c, "page_busy")) {                    /* another link is being set up: no page before it is done; the phone comes itself: none at all */
+        phone(2, 1, PH_B);
+        write_ro(PGREQ);
+        wait_ro_gone();
+        msleep(400);
+        CHECK(count_calls("cm_") == 0 && wlcp_test_pg(0) == 1);
+        wlcp_test_set_port(1);                        /* (PH_B as the only device becomes the client mode's candidate: no attempt gets going) */
+        phone(2, 3, PH_B);
+        wait_call("cm_create");
+        CHECK(memcmp(g_paged, PH_A, 6) == 0);         /* the stored phone, not the candidate */
+        phone(1, 3, PH_A);
+        cm_event(1, 0, 0);
+        wait_log("bt page: the link is up");
+        wlcp_test_set_port(port);
+        wait_ncalls("sdp_query", 1);
+        CHECK(g_rm_ok && count_calls("cm_create") == 1);
+        return 0;
+    }
+    if (!strcmp(c, "page_comes")) {                   /* the phone comes by itself while the request waits */
+        phone(1, 1, PH_A);
+        write_ro(PGREQ);
+        wait_ro_gone();
+        msleep(200);
+        phone(1, 3, PH_A);
+        wait_log("dropped without a page: the phone is connected already");
+        wait_ncalls("sdp_query", 1);
+        CHECK(count_calls("cm_") == 0);
+        return 0;
+    }
+    if (!strcmp(c, "page_expire")) {                  /* the stack is never quiet */
+        phone(2, 5, PH_B);
+        write_ro(PGREQ);
+        wait_log("dropped without a page: another link is being set up or torn down");
+        CHECK(count_calls("cm_") == 0 && wlcp_test_pg(0) == 0);
+        return 0;
+    }
+    if (!strcmp(c, "page_refused")) rc_create = 0x16;
+    if (!strcmp(c, "page_already")) rc_create = 0;
+    if (!strcmp(c, "page_happy")) { write_sess("open"); }
+    write_ro(PGREQ);
+    wait_call("cm_create");
+    CHECK(g_pguard_at_create && memcmp(g_paged, PH_A, 6) == 0);
+    if (!strcmp(c, "page_refused")) {
+        wait_log("the stack refused the page");
+        wait_pg(0);
+        CHECK(!g_hreg && !exists(P_PGUARD));
+        return 0;
+    }
+    if (!strcmp(c, "page_happy") || !strcmp(c, "page_already")) {
+        if (!strcmp(c, "page_happy")) {
+            wait_pg(2);
+            write_ro(PGREQ);
+            wait_log("ignored: an earlier page is not finished");
+            phone(1, 3, PH_A);
+            cm_event(1, 0, 0);
+        } else phone(1, 3, PH_A);
+        wait_pg(3);
+        CHECK(!exists(P_PGUARD));
+        client_to_query(1);
+        accept_client();
+        sdp_answer(0x46);
+        wait_call("rf_open7");
+        ccb(2, 0, NULL, 0, NULL);
+        wait_log("our channel to phone #");
+        msleep(1800);                                 /* longer than the hold time: the channel keeps the handler */
+        CHECK(g_hreg && count_calls("cm_remove") == 0 && wlcp_test_pg(2) == 0);
+        ccb(4, 19, NULL, 0, NULL);
+        wait_log("bt page: the iAP2 channel is closed; handler removed (rc 0, 0)");
+        CHECK(!g_hreg && count_calls("cm_create") == 1 && count_calls("cm_remove") == 1 && !log_has("112233445566"));
+        return 0;
+    }
+    if (!strcmp(c, "page_timeout")) {                 /* no answer: once per request, one per gap, none after three */
+        int i;
+        cm_event(1, 1, 4);
+        wait_log("the phone did not answer (error 4, page timeout), no retry; handler removed (rc 0, 0)");
+        CHECK(!g_hreg && count_calls("cm_remove") == 0 && !exists(P_PGUARD));
+        write_ro(PGREQ);
+        wait_log("ignored: rate limit");
+        msleep(1000);
+        CHECK(count_calls("cm_create") == 1);
+        for (i = 2; i <= 3; i++) { write_ro(PGREQ); wait_ncalls("cm_create", i); cm_event(1, 1, 4); wait_pg(0); msleep(1100); }
+        write_ro(PGREQ);
+        wait_log("ignored: 3 pages in a row");
+        CHECK(count_calls("cm_create") == 3);
+        phone_own_then_close();                       /* the phone came by itself: the count starts again */
+        phone(1, 0, PH_A);
+        wait_log("link of the last iAP2 phone is down");
+        write_ro(PGREQ);
+        wait_ncalls("cm_create", 4);
+        return 0;
+    }
+    if (!strcmp(c, "page_noevent")) {
+        wait_log("bt page: no result from the stack in time; handler removed (rc 0, 0)");
+        CHECK(!g_hreg && count_calls("cm_remove") == 1 && !exists(P_PGUARD));
+        return 0;
+    }
+    if (!strcmp(c, "page_nochannel") || !strcmp(c, "page_gone")) {     /* link up, but nothing comes of it */
+        cm_event(1, 0, 0);
+        wait_pg(3);
+        if (!strcmp(c, "page_gone")) { cm_event(3, 0, 0); wait_log("bt page: the link is down; handler removed (rc 0, 0)"); }
+        else wait_log("bt page: no iAP2 channel came: the link is given up; handler removed (rc 0, 0)");
+        CHECK(!g_hreg && wlcp_test_pg(2) == 1);
+        return 0;
+    }
+    if (!strcmp(c, "page_stuck") || !strcmp(c, "page_overrun")) {      /* the handler does not leave, or is larger than known: no page ever again */
+        if (!strcmp(c, "page_stuck")) g_del5 = 1; else g_h[0x7c] = 0;
+        cm_event(1, 1, 4);
+        wait_log("bt page: paging stopped for this btstack run");
+        msleep(1100);
+        write_ro(PGREQ);
+        wait_log("ignored: paging stopped for this btstack run");
+        CHECK(count_calls("cm_add") == 1);
+        return 0;
+    }
+    return 1;
+}
 #endif
 
 int main(int argc, char **argv)
@@ -2037,6 +2345,8 @@ int main(int argc, char **argv)
     snprintf(P_RECV, sizeof P_RECV, "%s/recv", W);
     snprintf(P_SESS, sizeof P_SESS, "%s/sess", W);
     snprintf(P_LOCAL, sizeof P_LOCAL, "%s/localaddr", W);
+    snprintf(P_PGON, sizeof P_PGON, "%s/pageon", W);
+    snprintf(P_PGUARD, sizeof P_PGUARD, "%s/pguard", W);
     g_buf = calloc(1, BUFN);
     fill_identity();
     init_allowed();
@@ -2049,6 +2359,8 @@ int main(int argc, char **argv)
     (void)b;
 #ifdef WLCP_BTHOOK_BRIDGE
     wlcp_test_capi = (bt_capi){ f_sdpq, f_parse, f_rfopen, f_rfclose };
+    wlcp_test_papi = (bt_papi){ f_cmadd, f_cmcreate, f_cmremove, f_cmdel, f_lock, f_unlock };
+    if (!strncmp(c, "page_", 5)) return page_case(c) ? 2 : (printf("ok %s\n", c), 0);
     if (!strncmp(c, "client_", 7)) return client_case(c) ? 2 : (printf("ok %s\n", c), 0);
     if (!strncmp(c, "release_", 8)) return release_case(c) ? 2 : (printf("ok %s\n", c), 0);
     if (!strncmp(c, "reopen_", 7)) return reopen_case(c) ? 2 : (printf("ok %s\n", c), 0);
@@ -2286,8 +2598,14 @@ int main(int argc, char **argv)
     } else if (!strcmp(c, "id5")) {
         id_ret = 5;
         start(); trigger();
+        wait_log("registered: RFCOMM channel 5");       /* after a chip reset the stack gave 5 (car 2026-12-23): used, and told to the phone */
+        CHECK(calls_eq(3, "reg", "sdp_add", "sdp_add") && !exists(P_GUARD));
+        CHECK(g_sdp[0].val[1][13] == 5 && wlcp_test_svc_mem()[0] == 5);
+    } else if (!strcmp(c, "id_bad")) {
+        id_ret = 31;
+        start(); trigger();
         wait_log("RF_DeregisterServerChannel rc=0");
-        wait_log("is not the expected 4");
+        wait_log("is not a server channel");
         msleep(50);
         CHECK(calls_eq(2, "reg", "dereg"));
         CHECK(!exists(P_GUARD) && !log_has("registered:"));
@@ -2310,7 +2628,7 @@ int main(int argc, char **argv)
         msleep(50);
         CHECK(calls_eq(6, "reg", "sdp_add", "sdp_add", "sdp_rm2", "sdp_rm1", "dereg") && !exists(P_GUARD) && !log_has("registered:"));
     } else if (!strcmp(c, "dereg_fail")) {         /* rollback that fails is logged, guard still removed, channel stays (callback is permanent) */
-        id_ret = 6; rc_dereg = 0xb;
+        id_ret = 31; rc_dereg = 0xb;
         start(); trigger();
         wait_log("channel stays registered");
         msleep(50);
@@ -2396,6 +2714,22 @@ int main(int argc, char **argv)
         wait_call("respond1");
         cb(2, 0, NULL, 0, NULL);
         CHECK(wlcp_test_stat(8) == 1);
+    } else if (!strcmp(c, "refuse_new_request")) {  /* the new request keeps its pending state: accepted, its daemon connection stays */
+        struct pollfd pf;
+        g_again_port = listen_on(0);
+        wlcp_test_set_port(1);
+        register_all();
+        g_refuse_hook = drop_and_ask_again;
+        cb(1, 0, NULL, 0, NULL);
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        pf.fd = g_cs; pf.events = POLLIN; pf.revents = 0;
+        CHECK(poll(&pf, 1, 0) == 0 && !log_has("daemon socket closed"));    /* the worker did not take it for a closed channel */
+        cb(1, 0, NULL, 0, NULL);
+        CHECK(count_calls("respond0") == 2 && count_calls("respond1") == 1);     /* still pending: another request is refused as busy */
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
     } else if (!strcmp(c, "l2b_reject") || !strcmp(c, "l2b_allow")) {   /* level 2b: registration only, no daemon traffic */
         unsigned port = listen_on(0);
         struct pollfd pf = { g_ls, POLLIN, 0 };
@@ -2446,6 +2780,15 @@ int main(int argc, char **argv)
         msleep(100);
         CHECK(wlcp_test_stat(13) == 0);               /* head - tail: the old code left tail ahead of head, a huge number */
         wlcp_test_pump_hook = NULL;
+    } else if (!strcmp(c, "open_locked")) {          /* g_open / g_pend change only under g_mx, all of an event at once */
+        wlcp_test_set_port(listen_on(0));
+        register_all();
+        cb_locked(1, 0, 1);
+        accept_client();
+        wait_call("respond1");
+        cb_locked(2, 1, 2);
+        wait_stat(9, 1);
+        cb_locked(4, 2, 0);
     } else if (!strcmp(c, "bridge")) {
         unsigned port = listen_on(0);
         uint8_t in[400], pat[400], got[400];

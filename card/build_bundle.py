@@ -9,7 +9,7 @@ which CP pins. Members (regular files only, paths of letters, digits, ".", "_", 
   MANIFEST            "wl-bundle 1", "version YYYYMMDDHHMM", "commit <40 hex>", then "file <sha256> <size> <path>" per member
   wlcp/...            the wlcp/ tree of card/wlcp_card.generate (wlcp.sh, payload/, bin/selftest.bin; without menu/, the WL card's GEM buttons): the same tree as on the
                       WL GEM card; CP puts it under pmcp/payload/wlcp/ and runs wlcp.sh from there (it finds its files from $0)
-  jar/pmcp-wl.jar     the WL HMI hook (built elsewhere; only checked to be a zip file)
+  jar/pmcp-wl.jar     the WL HMI hook (built elsewhere; checked: built for the same firmware)
   NOTICE/...          NOTICE, LICENSE, the LGPL text of airplayd/src/timing.c, the licences of the bundled libraries, the source commit
 Nothing private is in it: the daemons' configs are the templates of card/templates; the per-car identity is made on the unit.
 The version is the stamp of card/wlcp_card.stamp (WLCP_STAMP, else the time of the last commit, Polish time); it names the jar too.
@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import wlcp_card as C  # noqa: E402
@@ -99,6 +100,13 @@ def build(out_dir, jar, allow_dirty=False):
     jar_data = pathlib.Path(jar).read_bytes()
     if jar_data[:4] != b"PK\x03\x04":
         die("--jar is not a zip file (PK\\x03\\x04): %s" % jar)
+    try:
+        with zipfile.ZipFile(io.BytesIO(jar_data)) as z:
+            made = z.read("META-INF/MANIFEST.MF").decode("ascii", "replace").splitlines()
+    except (KeyError, zipfile.BadZipFile):
+        die("--jar has no manifest: %s" % jar)
+    if "Created-By: %s wlcp HMI package wl" % C.FW.name not in made:       # it replaces a class of exactly one firmware
+        die("--jar was not built for %s (hmi/build.sh): %s" % (C.FW.name, jar))
     try:
         commit = git("rev-parse", "HEAD")
         dirty = git("status", "--porcelain")

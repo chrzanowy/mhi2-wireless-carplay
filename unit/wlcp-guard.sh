@@ -18,7 +18,7 @@
 #   latch     5 ends within 10 minutes: that daemon stays stopped until the reset (button "WL Reset Wireless CarPlay" or the HMI
 #             package's request file) or the next boot; one log line says so
 #   stop      the stop file /ramdisk/wlcp/wlcp-guard.stop, SIGTERM, no /mnt/persist/wlcp/ENABLED, /mnt/persist/wlcp/BT_DISABLED or
-#             /mnt/persist/pmcp/DISABLED (read only): every daemon gets SIGTERM, after 5 s SIGKILL, then the guard ends
+#             the switch file named in /mnt/persist/wlcp/ext-disabled.path (another installer's): every daemon gets SIGTERM, after 5 s SIGKILL, then the guard ends
 #   kill switch /mnt/persist/wlcp/RECEIVER_DISABLED (made by hand): airplayd and wlcp-bonjour do not run; wlcpd keeps running
 #   settings  /mnt/persist/wlcp/settings (the settings app, hmi/APP-DESIGN.md 2.1; read every round; missing = defaults = the behaviour
 #             without the app; damaged = defaults, one log line). The parser is the twin of the C one in wlcpd (the shared fixtures in
@@ -45,7 +45,7 @@
 #             wlcpd; one test, no fork per round).
 #             /ramdisk/wlcp/wlcp-guard.err (v=1, code=E_LATCHED|E_STUCK, detail=<daemon>) while airplayd or wlcp-bonjour is
 #             latched or stuck, for wlcpd's status file; removed when that is over
-#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi (.new + rename) or bt (the btstack wrapper at a
+#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi (.new + rename) or bt (.bt + rename; the wrapper at a
 #             hooked restart that finds this guard alive)): stop the three daemons
 #             (SIGTERM, wait, SIGKILL), clear every latch and backoff, delete the HMI session file (airplayd is not running then),
 #             start them again; the answer is /ramdisk/wlcp/reset.result (v=1, seq, result=ok, started=...). Bluetooth and btstack
@@ -99,8 +99,8 @@
 #             mlan0 - 1 instead (ifconfig mlan0, read only), with its own log line.
 #             Recovery from a wrong identity: delete /mnt/persist/wlcp/identity/ (the whole folder) and restart the unit: the guard
 #             makes it again from bt-local-addr (the phones then pair again).
-#   dnsmasq   (the guard: absent switch file = on; every WL install creates DNSMASQ_AUTH_OFF since 2026-12-20, so off by default) once per unit start (RAM marker dnsmasq-auth), only in the first DA_LATE rounds of the first guard of
-#             the unit start and while the receiver may run: the factory hotspot dnsmasq (exactly one, started without arguments) is
+#   dnsmasq   (the guard: absent switch file = on, the default since 2026-12-23) once per unit start (RAM marker dnsmasq-auth), only in the first DA_LATE rounds of the first guard of
+#             the unit start and while the receiver may run: the factory hotspot dnsmasq (exactly one server, started without arguments) is
 #             made authoritative: one line dhcp-authoritative appended in place to its include /tmp/dnsmasq.sdis.conf, then that
 #             dnsmasq restarted (SIGTERM, start without arguments; no deauthentication, the leases kept), checked, never left down;
 #             again (at most DA_REDO times) when the connection manager's SDIS restart drops the line. Kill switch
@@ -110,14 +110,14 @@
 #             wlcp-guard.pidin and ended after PIDIN_MAX rounds; a list that cannot be read (no pidin, a failure, no answer, or a
 #             list without this guard's own pid) is UNKNOWN: nothing is started on it, one log line.
 # Files (all in /ramdisk/wlcp): wlcp-guard.pid (one instance), wlcp-guard.state (one line per daemon: pid, starts, latched),
-# wlcp-guard.stop, <name>.started, reset.request,
+# wlcp-guard.stop, <name>.started, reset.request (+ .cur while it is read),
 # reset.result, hmi-hint, wlcp-guard.pidin, app-state, dnsmasq-auth (+ .pidin, .orig, .restarting); outside it only the one line
 # in /tmp/dnsmasq.sdis.conf. Unit shell: no printf, tr, cut, rmdir; time is counted in rounds of one "sleep 1" (a
 # round is at least one second, so the 10-minute window of the latch is at least 10 minutes; a sleep that fails is retried and the
 # guard then waits longer, so a failing fork cannot make it spin).
 BT=/mnt/app/wlcp/bt
 P=/mnt/persist/wlcp
-AID_OFF=/mnt/persist/pmcp/DISABLED
+EXT_PATH=$P/ext-disabled.path
 R=/ramdisk/wlcp
 TICK=1
 STOPW=5
@@ -355,7 +355,7 @@ g_appstate() {
 g_btclient() {
     case "$S_AC" in
         on) test -e $BTC && return 0
-            { : > $BTC; } 2>/dev/null && glog "settings: auto_connect=on: BT_CLIENT_ON written (the bridge library reads it at the next start of btstack)" ;;
+            ( : > $BTC ) 2>/dev/null && glog "settings: auto_connect=on: BT_CLIENT_ON written (the bridge library reads it at the next start of btstack)" ;;
         off) test -e $BTC || return 0
             rm -f $BTC 2>/dev/null && glog "settings: auto_connect=off: BT_CLIENT_ON removed (read at the next start of btstack)" ;;
     esac
@@ -1156,9 +1156,9 @@ g_fw_end() {
 # it), and dnsmasq reads its config only when it starts (SIGHUP does not re-read it). So, once per unit start (RAM marker
 # dnsmasq-auth), as early as possible in the guard's run (the guard starts with btstack at ~10-15 s of uptime, the phone joins at
 # ~20 s): while the receiver may run (mode rx or mac) and DNSMASQ_AUTH_OFF is absent, "pidin -p dnsmasq arg" (the factory
-# restart_dnsmasq.sh's own query; in the background, ended after PIDIN_MAX rounds) must show exactly ONE dnsmasq, started without
-# arguments (the factory start of startup.sh; the ULP start "-C /etc/dnsmasq_ulp.conf", several of them or an unreadable list: left
-# untouched, one line). When the include has no "dhcp-authoritative" line, that one line is appended IN PLACE (">>": the include keeps
+# restart_dnsmasq.sh's own query; in the background, ended after PIDIN_MAX rounds) must show exactly ONE dnsmasq server (its child
+# that runs the dhcp-script is not counted, see DA_AWK), started without arguments (the factory start of startup.sh; the ULP start
+# "-C /etc/dnsmasq_ulp.conf" or several servers: left untouched, one line; an unreadable list: asked again). When the include has no "dhcp-authoritative" line, that one line is appended IN PLACE (">>": the include keeps
 # its inode, owner and mode; a copy of the old content in dnsmasq-auth.orig) and read back, and dnsmasq is restarted the factory way
 # minus its destructive parts: no deauthentication of stations, the lease file kept (dnsmasq reads it at its start): SIGTERM to that
 # one pid, SIGKILL after DA_TERMW rounds, then /eso/bin/apps/dnsmasq without arguments (it puts itself in the background), with the
@@ -1177,7 +1177,7 @@ g_fw_end() {
 # restart_dnsmasq.sh after an SDIS change, which may have rewritten the include without our line) the list is read again; a new
 # factory dnsmasq without the line gets it again and is restarted (at most DA_REDO times per unit start, at any time: the unit has
 # just restarted it anyway), one with the line is only adopted. The marker (v=1, state=ok|failed, pid, redo; state=ok always with the
-# pid of a dnsmasq seen running) carries this over a guard restart. dnsmasq-auth.restarting (the old pid) exists from the SIGTERM
+# pid of a dnsmasq seen running) carries this over a guard restart. dnsmasq-auth.restarting (the old pid, then its children) exists from the SIGTERM
 # until the new dnsmasq was seen: a guard that stops during the restart starts dnsmasq and checks it before it ends; the orphan watch
 # (the guard died) starts it blindly; a guard that finds the file at its start (an earlier guard died and its orphan watch did not
 # run) starts dnsmasq once and checks it, if none runs (this also with DNSMASQ_AUTH_OFF or the receiver off: it only undoes our own
@@ -1196,11 +1196,13 @@ DA_LINE=dhcp-authoritative
 DA_WAIT=60
 DA_INT=2
 DA_TERMW=3
-DA_VERW=6
+DA_VERW=10
+DA_FVERW=6
 DA_WATCH=10
 DA_REDO=3
 DA_LATE=120
 DA_RACEMAX=3
+DA_MANYMAX=3
 DA_ST=new
 DA_FOR=first
 DA_RF=
@@ -1208,7 +1210,11 @@ DA_T0=0
 DA_T=0
 DA_NEXT=0
 DA_QPID=
+DA_QK=arg
+DA_K=
+DA_KIDS=
 DA_QT=0
+DA_MANY=0
 DA_R=
 DA_N=0
 DA_P=
@@ -1224,25 +1230,57 @@ DA_HAS=
 DA_NOLF=
 DA_SX=
 DA_LATER=
-# the program of the list: "unknown" without the header line of pidin, else "ok <count> <pid or -> <arguments of the last one>"
-DA_AWK='$1 == "pid" { h = 1; next }
-    $1 ~ /^[0-9]+$/ { k = split($2, a, "/"); if (a[k] != "dnsmasq") next; n++; p = $1; s = ""; for (i = 3; i <= NF; i++) s = s (i > 3 ? " " : "") $i; A = s }
-    END { if (!h) { print "unknown"; exit } print "ok", n + 0, (n == 1 ? p : "-"), A }'
+# the program of the list(s): "unknown" without the header line of pidin, else "ok <servers> <pid or -> <its children a,b or -> <arguments of the last one>".
+# One hotspot dnsmasq = two processes (car 2026-12-23): the server and its child, which runs the dhcp-script of /etc/dnsmasq.conf. So
+# more than one process: "more" (da_query then appends "pidin -p dnsmasq family": pid name sid pgrp ppid ...), and only those whose
+# parent is not a dnsmasq are servers. A process without a line there, or one server that is not a child of pid 1 (still on its way
+# to the background): "unknown", asked again. IG = ",pid,pid,": children known from an earlier list (DA_KIDS) and our own start
+# process (DA_SP, in the foreground until the server runs in the background), left out: such a child
+# outlives its server while its script runs (lease_changed.sh sleeps 3.5 s) and must not be taken for the new server.
+DA_AWK='$1 == "pid" { h = 1; f = 0; for (i = 3; i <= NF; i++) if ($i == "ppid") { f = i; F = 1 } next }
+    $1 ~ /^[0-9]+$/ { k = split($2, a, "/"); if (a[k] != "dnsmasq" || index(IG, "," $1 ",")) next
+        if (f) { par[$1] = $f; next }
+        n++; q[n] = $1; is[$1] = 1; s = ""; for (i = 3; i <= NF; i++) s = s (i > 3 ? " " : "") $i; arg[n] = s }
+    END { if (!h) { print "unknown"; exit }
+        if (n < 2) { print "ok", n + 0, (n ? q[1] : "-"), "-", arg[1]; exit }
+        if (!F) { print "more"; exit }
+        for (i = 1; i <= n; i++) { if (par[q[i]] == "") { print "unknown"; exit } if (!(par[q[i]] in is)) { m++; r = i } }
+        if (!m || (m == 1 && par[q[r]] != 1)) { print "unknown"; exit }
+        c = ""; if (m == 1) for (i = 1; i <= n; i++) if (i != r) c = c (c == "" ? "" : ",") q[i]
+        print "ok", m, (m == 1 ? q[r] : "-"), (c == "" ? "-" : c), arg[r] }'
 da_say() { test "$1" = "$DA_SAY" && return 0; DA_SAY=$1; glog "dnsmasq: $2"; }
 da_mark() {   # STATE: the RAM marker
     { echo "v=1"; echo "state=$1"; echo "pid=$DA_PID"; echo "redo=$DA_REDOS"; } > $DAM.new 2>/dev/null && mv -f $DAM.new $DAM 2>/dev/null \
         || glog "dnsmasq: the marker $DAM could not be written (a restarted guard would do it once more)"
 }
 da_qcancel() { test -n "$DA_QPID" && kill -9 $DA_QPID 2>/dev/null; DA_QPID=; rm -f $DAQ 2>/dev/null; }
+# da_kids: the children of the server of the last list are remembered; all forgotten once none of them runs (their pids may come back)
+da_kids() {
+    test -n "$DA_K" && DA_KIDS=$DA_KIDS${DA_KIDS:+,}$DA_K
+    DA_K=
+    test -n "$DA_KIDS" || return 0
+    _k_i=$IFS
+    IFS=,
+    set -- $DA_KIDS
+    IFS=$_k_i
+    for _k_p in "$@"; do kill -0 $_k_p 2>/dev/null && return 0; done
+    DA_KIDS=
+}
+# da_qrun: one pidin list (arg or family) in the background, added to DAQ
+da_qrun() {
+    DA_QK=$1
+    ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $PI_BIN -p dnsmasq $1 ) </dev/null >>$DAQ 2>/dev/null &
+    DA_QPID=$!
+    DA_QT=$T
+}
 # da_query: true when a list was read in this call (DA_R = ok|unknown, DA_N, DA_P, DA_A); otherwise starts one when due
 da_query() {
     if test -z "$DA_QPID"; then
         test $T -ge $DA_NEXT || return 1
         if test -z "$PI_BIN" && ! g_pi_find; then DA_R=unknown; DA_N=0; DA_P=; DA_A=; return 0; fi
         rm -f $DAQ 2>/dev/null
-        ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $PI_BIN -p dnsmasq arg ) </dev/null >$DAQ 2>/dev/null &
-        DA_QPID=$!
-        DA_QT=$T
+        da_kids
+        da_qrun arg
         return 1
     fi
     if kill -0 $DA_QPID 2>/dev/null; then
@@ -1253,15 +1291,20 @@ da_query() {
     fi
     wait $DA_QPID 2>/dev/null
     DA_QPID=
-    _q_r=`awk "$DA_AWK" $DAQ 2>/dev/null`
+    _q_r=`awk -v IG=",$DA_KIDS,$DA_SP," "$DA_AWK" $DAQ 2>/dev/null`
+    if test "$_q_r" = more; then
+        if test $DA_QK = arg; then da_qrun family; return 1; fi
+        _q_r=unknown   # no usable family list
+    fi
     rm -f $DAQ 2>/dev/null
     set -f
     set -- $_q_r
     set +f
-    DA_R=unknown; DA_N=0; DA_P=; DA_A=
+    DA_R=unknown; DA_N=0; DA_P=; DA_A=; DA_K=
     test "$1" = ok || return 0
-    DA_R=ok; DA_N=$2; DA_P=$3; shift 3; DA_A="$*"
+    DA_R=ok; DA_N=$2; DA_P=$3; DA_K=$4; shift 4; DA_A="$*"
     test "$DA_P" = - && DA_P=
+    test "$DA_K" = - && DA_K=
     return 0
 }
 # da_qsync: one list, waited for here (only as the guard stops; at most PIDIN_MAX rounds)
@@ -1293,7 +1336,7 @@ da_scan() {
 # is gone when read back (the include rewritten meanwhile, e.g. by the connection manager: left as that writer made it)
 da_write() {
     rm -f $DAO 2>/dev/null
-    if test -e $SDISF; then cp $SDISF $DAO 2>/dev/null || return 1; else { : > $DAO; } 2>/dev/null || return 1; fi
+    if test -e $SDISF; then cp $SDISF $DAO 2>/dev/null || return 1; else ( : > $DAO ) 2>/dev/null || return 1; fi
     if ! { { test -z "$DA_NOLF" || echo; echo "$DA_LINE"; } >> $SDISF; } 2>/dev/null; then da_restore; return 1; fi
     da_scan && test -n "$DA_HAS" && return 0
     return 2
@@ -1374,7 +1417,14 @@ da_found() {
         fi
         return 0
     fi
-    if test "$DA_N" != 1; then glog "dnsmasq: $DA_N processes run: left untouched, dhcp-authoritative not set"; DA_ST=done; return 0; fi
+    if test "$DA_N" != 1; then
+        # also for a moment while the unit restarts it (the child of the old server ends a little later): asked again first
+        DA_MANY=$((DA_MANY + 1))
+        if test $DA_MANY -lt $DA_MANYMAX; then DA_NEXT=$((T + DA_INT)); return 0; fi
+        glog "dnsmasq: $DA_N servers run: left untouched, dhcp-authoritative not set"; DA_ST=done
+        return 0
+    fi
+    DA_MANY=0
     if test -n "$DA_A"; then glog "dnsmasq pid $DA_P runs with arguments ($DA_A), not the factory hotspot start: left untouched"; DA_ST=done; return 0; fi
     DA_SAY=
     if ! da_scan; then glog "dnsmasq: $SDISF cannot be read: dnsmasq left untouched"; DA_ST=done; return 0; fi
@@ -1416,7 +1466,8 @@ da_found() {
         return 0
     fi
     DA_OLD=$DA_P
-    { echo "$DA_OLD" > $DAR; } 2>/dev/null
+    da_kids
+    { { echo "$DA_OLD"; echo "$DA_KIDS"; } > $DAR; } 2>/dev/null
     if ! kill $DA_OLD 2>/dev/null; then
         rm -f $DAR 2>/dev/null
         glog "dnsmasq: $_f_w: line appended in place (old content in $DAO), but SIGTERM to pid $DA_OLD failed (it ended meanwhile): no dnsmasq started, the list is read again in $DA_INT s"
@@ -1460,8 +1511,9 @@ g_dnsauth() {
             fi
             if test -r $DAR; then
                 DA_OLD=
-                read DA_OLD < $DAR
+                { read DA_OLD; read DA_KIDS; } < $DAR
                 case "$DA_OLD" in ""|*[!0-9]*) DA_OLD=none ;; esac
+                case "$DA_KIDS" in *[!0-9,]*) DA_KIDS= ;; esac
                 glog "dnsmasq: $DAR exists: an earlier guard of this unit start died during its restart of dnsmasq (old pid $DA_OLD): the list is read first"
                 DA_FOR=orphan; DA_ST=look
             fi
@@ -1510,7 +1562,7 @@ g_dnsauth() {
             fi ;;
     esac
 }
-# da_fverify: the guard stops while its own start of dnsmasq is not checked yet: checked here (until DA_VERW rounds after that start);
+# da_fverify: the guard stops while its own start of dnsmasq is not checked yet: checked here (until DA_FVERW rounds after that start: the card waits 20 s for the guard to end);
 # state=ok only with the pid seen, else the include put back and one more start (first start) and state=failed
 da_fverify() {
     while :; do
@@ -1521,7 +1573,7 @@ da_fverify() {
             glog "dnsmasq pid $DA_PID runs (checked as the guard stops)"
             return 0
         fi
-        test $((T - DA_T)) -ge $DA_VERW && break
+        test $((T - DA_T)) -ge $DA_FVERW && break
         sleep $TICK 2>/dev/null
         T=$((T + 1))
     done
@@ -1529,9 +1581,9 @@ da_fverify() {
     if test $DA_TRY = 1; then
         if da_restore; then _v_r="$SDISF put back as it was"; else _v_r="$SDISF could NOT be put back"; fi
         ( LD_PRELOAD=; unset LD_PRELOAD WLCP_BTHOOK; exec $DNSMASQ_BIN ) </dev/null >/dev/null 2>&1 &
-        glog "WARNING dnsmasq not seen $DA_VERW s after its start (guard stopping; $_v_l): $_v_r, started once more (not checked: the guard ends)"
+        glog "WARNING dnsmasq not seen $DA_FVERW s after its start (guard stopping; $_v_l): $_v_r, started once more (not checked: the guard ends)"
     else
-        glog "WARNING dnsmasq still not seen $DA_VERW s after the second start (guard stopping; $_v_l): the radio's DNS and DHCP may be down until the next unit start"
+        glog "WARNING dnsmasq still not seen $DA_FVERW s after the second start (guard stopping; $_v_l): the radio's DNS and DHCP may be down until the next unit start"
     fi
     rm -f $DAR 2>/dev/null; DA_PID=; da_mark failed
 }
@@ -1748,7 +1800,7 @@ g_finish() {
         _f_s=$?
         case $_f_s in
             126|127)
-                { : > $FWSTOP; } 2>/dev/null
+                ( : > $FWSTOP ) 2>/dev/null
                 glog "wlcp-fw.sh close could not run (exit status $_f_s: $FWS or $FW_SH is missing): fw-watch.stop written; a watcher whose script is gone closes the firewall itself" ;;
             *) glog "hotspot firewall closed by wlcp-fw.sh close (exit status $_f_s; the details are in fw-watch.log)" ;;
         esac
@@ -1765,21 +1817,26 @@ g_finish() {
 
 # g_reset: the reset request (button or HMI package)
 # A request file that cannot be removed is handled once: while it stays, the same seq is ignored (one log line), no restart storm.
+# The request is renamed to .cur before it is read: one that arrives meanwhile is a new file, handled in the next round, never deleted
+# unread. When the rename fails (or .cur is a directory, into which mv would move it) it is read and deleted where it is. A .cur left
+# by a guard killed here is only overwritten by the next request.
 g_reset() {
     _r_seq=0
     _r_from=other
-    if test -f $RESETF && test -r $RESETF; then
+    _r_f=$RESETF
+    test -f $RESETF && test ! -d $RESETF.cur && mv -f $RESETF $RESETF.cur 2>/dev/null && _r_f=$RESETF.cur
+    if test -f $_r_f && test -r $_r_f; then
         while read _r_l; do
             case "$_r_l" in
                 seq=*) _r_seq=${_r_l#seq=} ;;
                 from=*) _r_from=${_r_l#from=} ;;
             esac
-        done < $RESETF
+        done < $_r_f
     fi
     case "$_r_seq" in ""|*[!0-9]*) _r_seq=0 ;; esac
     case "$_r_from" in gem|hmi|bt) ;; *) _r_from=other ;; esac
-    rm -f $RESETF 2>/dev/null
-    if test -e $RESETF; then
+    rm -f $_r_f 2>/dev/null
+    if test -e $_r_f; then
         test "$_r_seq" = "$RS_BAD" && return 0
         RS_BAD=$_r_seq
         glog "reset.request (seq $_r_seq) cannot be removed: handled this once; while it stays, a request with seq $_r_seq is ignored"
@@ -1866,7 +1923,7 @@ g_lspace() {
     done
     set +f
     if test -d $LOGD && test -n "$_l_v" && test "$_l_v" -ge $LFLOOR; then
-        test -e $LOGOK || { : > $LOGOK; } 2>/dev/null
+        test -e $LOGOK || ( : > $LOGOK ) 2>/dev/null
     else
         test -e $LOGOK && rm -f $LOGOK 2>/dev/null
     fi
@@ -1914,6 +1971,15 @@ glog "auto firewall: $FW_NOTE"
   done
   g_orphan ) </dev/null >/dev/null 2>&1 &
 OW_PID=$!
+# ext_off: another installer switched WL off: EXT_PATH holds one line, the path of its switch file, and that file exists. EXT_PATH is
+# read only here, never made or deleted. No EXT_PATH: no such switch; one without a plain absolute path (empty, not
+# readable, a carriage return or any character but A-Za-z0-9/._-): off.
+ext_off() {
+    test -e $EXT_PATH || return 1
+    EXT_F=
+    { read EXT_F < $EXT_PATH; } 2>/dev/null
+    case "$EXT_F" in *[!A-Za-z0-9/._-]*) return 0 ;; /*) test -e "$EXT_F" ;; *) return 0 ;; esac
+}
 MODE_WAS=
 RX_WHY=
 while :; do
@@ -1921,7 +1987,7 @@ while :; do
     test -e $GSTOP && g_finish "stop file"
     test -e $P/ENABLED || g_finish "no ENABLED marker (bt-remove, or the wrapper is switched off)"
     test -e $P/BT_DISABLED && g_finish "BT_DISABLED (rescue card or by hand)"
-    test -e $AID_OFF && g_finish "the AID project's DISABLED switch"
+    ext_off && g_finish "switched off by another installer (ext-disabled.path)"
     g_settings
     g_appstate
     g_btclient

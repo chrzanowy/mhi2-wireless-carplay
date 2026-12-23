@@ -104,8 +104,7 @@ extern unsigned long long wlcp_test_floor_kb;     /* host test: the floor can ch
 #define BT_SLOT_SIZE 16u
 
 #define A_ELF        0x100000u
-#define A_REGISTRAR  0x2035c0u
-#define A_SLOTS      0x494adcu
+#include "bthook_addrs.h"                   /* every firmware address below (firmware/<NAME>/, picked by the build's include path) */
 
 /* Where btstack memory is read. On the unit the address is the pointer; the host test maps it into a buffer. */
 #ifdef WLCP_BTHOOK_TEST
@@ -219,7 +218,6 @@ __attribute__((unused)) static int addr_info(const void *p, const char **fname, 
 }
 #endif
 #endif
-#define A_CHAN_BTSERV_ID 0x2c2ffcu          /* __tracing__channel_CON_BTSTACK_BTSERVICES (exported data symbol of btstack) */
 #ifdef WLCP_BTHOOK_TEST
 extern void *wlcp_test_chan;                /* the fake channel object of the host test */
 extern void *wlcp_test_chan_sym;            /* what dlsym(RTLD_DEFAULT, channel symbol) answers in the host test */
@@ -233,7 +231,7 @@ static int chan_sym_ok(void)
 #ifdef WLCP_BTHOOK_TEST
     return wlcp_test_chan_sym != NULL && wlcp_test_chan_sym == wlcp_test_chan;
 #else
-    return dlsym(RTLD_DEFAULT, "__tracing__channel_CON_BTSTACK_BTSERVICES") == (void *)(uintptr_t)A_CHAN_BTSERV_ID;
+    return dlsym(RTLD_DEFAULT, "__tracing__channel_CON_BTSTACK_BTSERVICES") == (void *)(uintptr_t)A_CHAN_BTSERV;
 #endif
 }
 #endif
@@ -258,7 +256,7 @@ static int bt_identity(int reg)
                 blog("identity mismatch at 0x%06x (%s)", g_funcs_reg[i].addr, g_funcs_reg[i].name);
                 return 1;
             }
-        if (!chan_sym_ok()) { blog("identity mismatch (the BTSERVICES channel object is not at 0x%06x)", A_CHAN_BTSERV_ID); return 1; }
+        if (!chan_sym_ok()) { blog("identity mismatch (the BTSERVICES channel object is not at 0x%06x)", A_CHAN_BTSERV); return 1; }
     }
 #else
     (void)reg;
@@ -454,7 +452,8 @@ static int pipe_high(int p[2])
 #ifndef WLCP_BTHOOK_ACCEPT
 #define WLCP_BTHOOK_ACCEPT "/mnt/persist/wlcp/BT_ACCEPT_NO_DAEMON"   /* level 2b only: accept the phone's RFCOMM open although no daemon is behind it */
 #endif
-#define EXPECT_CHANNEL 4u
+#define RF_CHANNEL_MIN 1u                /* RFCOMM server channels; the stack picks the lowest free one: 4 after a unit start, 5 seen in the */
+#define RF_CHANNEL_MAX 30u               /* car after btstack was restarted by a chip reset (2026-12-23). The SDP record carries the real one. */
 #define RF_FRAME       0x13abu           /* RfChannel.maxFrameSize, as both stock callers */
 #define RF_CREDIT      7u                /* as the HFP caller */
 #define RING_SIZE      16384u
@@ -474,20 +473,8 @@ typedef char pkt_size_check[(PKT_SIZE >= PKT_STACK_SIZE && PKT_SIZE % 8u == 0) ?
 #define POOL_FILL      0xa5
 
 /* ---- btstack addresses (btstack-addresses.md / bthook-3b-contracts.md) ---- */
-#define A_RF_REGISTER   0x277a30u
-#define A_RF_DEREGISTER 0x2779ccu
-#define A_RF_SEND       0x277210u
-#define A_RF_RESPOND    0x277354u
-#define A_RF_FRAMESIZE  0x27708cu
-#define A_RF_ADVCREDIT  0x277174u
-#define A_SDP_ADD       0x20725cu
-#define A_SDP_REMOVE    0x2071dcu
-#define A_CHAN_BTSERV   0x2c2ffcu        /* __tracing__channel_CON_BTSTACK_BTSERVICES (exported data symbol) */
 #define CHAN_THRESHOLD  0x38u            /* short, "log if threshold <= level" */
 /* return addresses (call site + 4) of the three logCV calls in startBtStack: Primary DID registered / failed / disabled */
-#define RA_DID_OK       0x11ed14u
-#define RA_DID_FAIL     0x11edb0u
-#define RA_DID_OFF      0x11ee14u
 
 /* The btstack functions as a table; the host test points it at fakes. All are called from the worker thread only, except
  * advance_credit / respond which the RFCOMM callback calls (the stock callbacks do the same, the stack lock is recursive). */
@@ -767,7 +754,7 @@ static void build_records(unsigned channel)
 }
 
 /* ---- bridge state ---- */
-static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;   /* protects ring and packet pool flags; never held across a call into btstack or a socket call */
+static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;   /* protects ring, packet pool flags and g_open / g_pend / g_pend_since; never held across a call into btstack or a socket call */
 static uint8_t g_ring[RING_SIZE];
 static uint32_t g_rhead, g_rtail;                          /* monotonic byte counts */
 static struct {
@@ -819,6 +806,7 @@ unsigned wlcp_test_stat(int i)
     case 10: return (unsigned)g_armed;   case 11: return (unsigned)trig_seen();
     case 12: return g_cnt_credit_err;
     case 13: return (unsigned)(g_rhead - g_rtail);
+    case 14: return (unsigned)(g_pend | g_open << 1);
     default: return 0;
     }
 }
@@ -909,7 +897,6 @@ static void pkt_handled(const uint8_t *p)
 #define CL_STUCK_MS    60000u             /* an outstanding SDP token / close for this long: one log line */
 
 /* ---- btstack addresses and layouts of the client mode (all checked: bthook_ids_client.h, README "Client open") ---- */
-#define A_BT            0x2d5914u         /* dynamic symbol "bt" (the stack context), compared with dlsym at start */
 #define RDEV_TAB        (A_BT + 0x360u)   /* BtRemoteDevice[4], stride 0x234 (remote device lookup 0x1d9b68) */
 #define RDEV_N          4u
 #define RDEV_SIZE       0x234u
@@ -917,10 +904,6 @@ static void pkt_handled(const uint8_t *p)
 #define RDEV_STATE      0x26u             /* 0 free, 3 connected (ME_CreateLink 0x1dd4f4/0x1dd51c, SDP_Query 0x1d0d68), > 3 being torn down */
 #define RDEV_CONNECTED  3u
 #define RDEV_READ       0x28u
-#define A_SDP_QUERY     0x1d0c20u
-#define A_SDP_PARSE     0x1d0228u
-#define A_RF_OPENCLIENT 0x2774dcu
-#define A_RF_CLOSE      0x277410u
 /* SdpQueryToken (from SDP_Query 0x1d0c20, the dispatcher 0x1cfdf0 and the stock clients SimClient 0x24ae5c/0x24b578 and HF 0x246eb0) */
 #define TOK_RM          0x08u             /* BtRemoteDevice* */
 #define TOK_TYPE        0x0cu             /* 6 = service search attribute request (as SimClient and HF) */
@@ -1100,7 +1083,10 @@ static void rf_cb(void *chan, const uint8_t *p)
         int accept_now = 0;
         if (g_open || g_pend) why = "rejected (busy)";
         else if (g_rmode == M_BRIDGE) {                         /* review F6: only a phone that has a daemon behind it; the worker connects first */
-            g_pend = 1; g_ind = 1; g_pend_since = now_ms();
+            uint64_t t = now_ms();
+            pthread_mutex_lock(&g_mx);                          /* the three together, for the worker on another core */
+            g_pend_since = t; g_pend = 1; g_ind = 1;
+            pthread_mutex_unlock(&g_mx);
             blog("rfcomm open indication: the worker checks that the daemon is reachable before it answers");
             wake();
             break;
@@ -1121,9 +1107,9 @@ static void rf_cb(void *chan, const uint8_t *p)
         g_bchan = g_chan;
         g_srv_open_n++;
 #endif
-        pthread_mutex_unlock(&g_mx);
         g_pend = 0;
         g_open = 1;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm open");
 #ifdef WLCP_BTHOOK_BRIDGE
         if (g_client) { g_srv_rm = RM_ADDR(U2P(r32(p, 0xc))); g_learn = 1; }   /* events 1-4: parms +0xc = the mux's remote device (0x203de4) */
@@ -1131,12 +1117,14 @@ static void rf_cb(void *chan, const uint8_t *p)
         wake();
         break;
     case 4:                                                     /* CLOSED */
+        pthread_mutex_lock(&g_mx);
 #ifdef WLCP_BTHOOK_BRIDGE
         if (g_bchan == g_chan) g_open = 0;                      /* (our client channel is the bridged one: not this channel's business) */
 #else
         g_open = 0;
 #endif
         g_pend = 0;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm closed, reason %u", r16(p, 4));
         wake();
         break;
@@ -1163,7 +1151,10 @@ static void rf_cb(void *chan, const uint8_t *p)
         int accept_now = 0;
         if (g_open || g_pend) why = "rejected (busy)";
         else if (g_rmode == M_BRIDGE) {                         /* review F6: only a phone that has a daemon behind it; the worker connects first */
-            g_pend = 1; g_ind = 1; g_pend_since = now_ms();
+            uint64_t t = now_ms();
+            pthread_mutex_lock(&g_mx);                          /* the three together, for the worker on another core */
+            g_pend_since = t; g_pend = 1; g_ind = 1;
+            pthread_mutex_unlock(&g_mx);
             blog("rfcomm open indication: the worker checks that the daemon is reachable before it answers");
             wake();
             break;
@@ -1180,15 +1171,17 @@ static void rf_cb(void *chan, const uint8_t *p)
         pthread_mutex_lock(&g_mx);
         g_rhead = g_rtail = 0;
         g_gen++;
-        pthread_mutex_unlock(&g_mx);
         g_pend = 0;
         g_open = 1;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm open");
         wake();
         break;
     case 4:                                                     /* CLOSED */
+        pthread_mutex_lock(&g_mx);
         g_open = 0;
         g_pend = 0;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm closed, reason %u", r16(p, 4));
         wake();
         break;
@@ -1905,7 +1898,8 @@ static void cl_tick(void)
         }
     }
     st = g_cl_state;
-    if (!w_stuck_logged && ((st == CL_STALE && now - w_stale_t >= CL_STUCK_MS) || (st == CL_CLOSING && now - w_close_t >= CL_STUCK_MS))) {
+    /* compared as deadlines: a cl_close() of this very step stamped w_close_t after our now (a difference would wrap) */
+    if (!w_stuck_logged && ((st == CL_STALE && now >= w_stale_t + CL_STUCK_MS) || (st == CL_CLOSING && now >= w_close_t + CL_STUCK_MS))) {
         w_stuck_logged = 1;
         blog("client: %s for %u s: no attempt until it does", st == CL_STALE ? "the stack has not answered the SDP query" : "our channel has not closed",
              CL_STUCK_MS / 1000u);
@@ -2003,8 +1997,8 @@ static void client_init(void)
 }
 
 /* A request file of airplayd ("v=1\nts_ms=<ms>\n", written as .new and renamed): read, then removed (always: one request = one decision).
- * -1 = no file; -2 = not a regular file (removed unread); 0 = not a v=1 request; 1 = v=1. ts gets the ts_ms digits for the log ("?" when there are none). No string import. */
-static int req_take(const char *path, const char *what, char *ts, unsigned tsn, int *unlink_logged)
+ * page (may be NULL): it has the line page=1. -1 = no file; -2 = not a regular file (removed unread); 0 = not a v=1 request; 1 = v=1. ts gets the ts_ms digits for the log ("?" when there are none). No string import. */
+static int req_take(const char *path, const char *what, char *ts, unsigned tsn, int *unlink_logged, int *page)
 {
     char t[64];
     int n = small_read(path, t, sizeof t), i, j;          /* review F6: regular file only, no blocking, no symlink where possible */
@@ -2014,6 +2008,7 @@ static int req_take(const char *path, const char *what, char *ts, unsigned tsn, 
         blog("%s: the request %s cannot be removed (errno %d)", what, path, errno);
     }
     ts[0] = '?'; ts[1] = 0;
+    if (page != NULL) *page = n > 0 && kv_is(t, "page=", "1");
     if (n < 0) return -2;                                   /* not a regular file (FIFO, symlink, ...): removed unread */
     /* ts_ms=<digits> anywhere in the file, for the log only */
     for (i = 0; i + 6 <= n; i++)
@@ -2057,17 +2052,270 @@ unsigned wlcp_test_ro(void) { return (unsigned)o_armed; }
 unsigned wlcp_test_latch(void) { return (unsigned)g_rlatch; }
 #endif
 
+/* ====================================================================================================================
+ * Page after a lost session (README "Page after a lost session"): during a wireless session the phone's Bluetooth link is down (it asked for
+ * that), so when the session is lost nobody brings the link back. airplayd's reopen request then says page=1 (never for a session that the
+ * phone or the user ended): one page of the stored iAP2 phone through the stack's connection manager, and the client mode does the rest once
+ * the link is up. One request = at most one page, never a retry; one per WLCP_BTHOOK_PAGE_GAP_MS, none after PG_FAILS without a channel.
+ * All calls from the worker. The handler object belongs to the stack while registered: static, never freed, never registered twice.
+ * ==================================================================================================================== */
+#ifndef WLCP_BTHOOK_PAGE_ON
+#define WLCP_BTHOOK_PAGE_ON "/mnt/persist/wlcp/BT_PAGE_ON"          /* switch, read for every request */
+#endif
+#ifndef WLCP_BTHOOK_PGUARD
+#define WLCP_BTHOOK_PGUARD "/ramdisk/wlcp/bt-page-trying"           /* from before the page until its result; present at start: no page */
+#endif
+#ifndef WLCP_BTHOOK_PAGE_WAIT_MS
+#define WLCP_BTHOOK_PAGE_WAIT_MS 30000u        /* a request waits this long for a quiet stack */
+#endif
+#ifndef WLCP_BTHOOK_PAGE_TIMEOUT_MS
+#define WLCP_BTHOOK_PAGE_TIMEOUT_MS 12000u     /* the stack's page timeout is 5.12 s */
+#endif
+#ifndef WLCP_BTHOOK_PAGE_HOLD_MS
+#define WLCP_BTHOOK_PAGE_HOLD_MS 60000u        /* link up, but no iAP2 channel within this time: the link is given up */
+#endif
+#ifndef WLCP_BTHOOK_PAGE_GAP_MS
+#define WLCP_BTHOOK_PAGE_GAP_MS 120000u
+#endif
+#define PG_FAILS        3u
+#define PG_HSIZE        0x7cu                  /* CmgrHandler: CMGR_RegisterHandler clears this much (0x2435f0) */
+#define PG_PAD          0x44u                  /* behind it: must stay as it is */
+#define PG_FILL         0xa5u
+#define PG_ERR          0x10u                  /* the handler's error code of a failed page (4 = page timeout) */
+#define A_BT_INIT       (A_BT + 0x271u)        /* stack state: ME_CreateLink refuses above 1 (0x1dd4b4) */
+
+typedef struct {
+    uint32_t (*add)(void *h, void (*cb)(void *h, uint8_t ev, uint16_t status));     /* 0 */
+    uint32_t (*create)(void *h, const uint8_t *addr);                               /* 2 = page started, 0 = link is up already (no event) */
+    uint32_t (*remove)(void *h);                                                    /* gives the link up */
+    uint32_t (*del)(void *h);                                                       /* 0; 5 = it still has a link */
+    void (*lock)(void);                                                             /* the stack's recursive lock */
+    void (*unlock)(void);
+} bt_papi;
+
+static const bt_func g_funcs_page[] = {
+#include "bthook_ids_page.h"
+};
+
+#ifdef WLCP_BTHOOK_TEST
+extern bt_papi wlcp_test_papi;
+#define PAPI (&wlcp_test_papi)
+#else
+static const bt_papi g_papi = {
+    (uint32_t (*)(void *, void (*)(void *, uint8_t, uint16_t)))(uintptr_t)A_CM_REGISTER,
+    (uint32_t (*)(void *, const uint8_t *))(uintptr_t)A_CM_CREATE,
+    (uint32_t (*)(void *))(uintptr_t)A_CM_REMOVE,
+    (uint32_t (*)(void *))(uintptr_t)A_CM_DEREGISTER,
+    (void (*)(void))(uintptr_t)A_OS_LOCK,
+    (void (*)(void))(uintptr_t)A_OS_UNLOCK,
+};
+#define PAPI (&g_papi)
+#endif
+
+enum { PG_IDLE = 0, PG_WAIT, PG_PAGING, PG_UP };
+static uint8_t g_pgh[PG_HSIZE + PG_PAD] __attribute__((aligned(8)));
+static volatile int g_pg_up, g_pg_failed, g_pg_gone;    /* the callback's events, under g_mx */
+static volatile unsigned g_pg_err;
+static int g_pg_ok;                         /* paging possible in this btstack run */
+static char g_pg_why[160];                  /* why not */
+static int p_state, p_any;                  /* worker only from here on: PG_*; a page was made in this run */
+static unsigned p_fails, p_cl_n, p_srv_n;   /* pages without an iAP2 channel in a row; the channel counters when the page started */
+static uint64_t p_t, p_last;
+static const char *p_why;
+static char p_ts[24];
+
+#ifdef WLCP_BTHOOK_TEST
+unsigned wlcp_test_pg(int i) { return i == 0 ? (unsigned)p_state : i == 1 ? (unsigned)g_pg_ok : p_fails; }
+#endif
+
+/* connection manager event (stack thread, under the stack's lock): stored, nothing else. 1 = link up (status 0) or page failed, 3 = link gone */
+static void pg_cb(void *h, uint8_t ev, uint16_t status)
+{
+    if (h != (void *)g_pgh || (ev != 1 && ev != 3)) return;
+    pthread_mutex_lock(&g_mx);
+    if (ev == 3) g_pg_gone = 1;
+    else if (status == 0) g_pg_up = 1;
+    else { g_pg_err = g_pgh[PG_ERR]; g_pg_failed = 1; }
+    pthread_mutex_unlock(&g_mx);
+    wake();
+}
+
+/* library constructor (bridge mode), after client_init */
+static void page_init(void)
+{
+    unsigned i;
+    uint8_t b[48];
+    if (!g_client) { snprintf(g_pg_why, sizeof g_pg_why, "client open mode is off"); return; }
+    for (i = 0; i < sizeof g_funcs_page / sizeof g_funcs_page[0] && !g_pg_why[0]; i++)
+        if (!bt_read(g_funcs_page[i].addr, b, g_funcs_page[i].len) || memcmp(b, g_funcs_page[i].b, g_funcs_page[i].len) != 0)
+            snprintf(g_pg_why, sizeof g_pg_why, "identity mismatch at 0x%06x (%s)", g_funcs_page[i].addr, g_funcs_page[i].name);
+    if (!g_pg_why[0] && file_exists_(WLCP_BTHOOK_PGUARD))
+        snprintf(g_pg_why, sizeof g_pg_why, "marker %s exists (btstack restarted during a page?)", WLCP_BTHOOK_PGUARD);
+    g_pg_ok = !g_pg_why[0];
+    blog("bt page: %s%s", g_pg_ok ? "available (switch read per request)" : "unavailable: ", g_pg_why);
+}
+
+/* why no page may be made at all now (NULL: it may) */
+static const char *pg_refused(void)
+{
+    if (!g_pg_ok) return g_pg_why;
+    if (!g_client || g_cl_state == CL_DEAD) return "client mode stopped for this btstack run";
+    if (!file_exists_(WLCP_BTHOOK_PAGE_ON)) return "the phone's link is down and paging is off (no " WLCP_BTHOOK_PAGE_ON ")";
+    if (!g_have_st) return "no stored iAP2 phone";
+    if (g_open || g_pend || g_ind) return "an iAP2 channel exists";
+    if (file_exists_(WLCP_BTHOOK_KILL1) || file_exists_(WLCP_BTHOOK_KILL2)) return "kill switch present";
+    if (!file_exists_(WLCP_BTHOOK_CLIENT_ON)) return WLCP_BTHOOK_CLIENT_ON " was removed";
+    if (!recv_listening()) return "the receiver is not listening (a cable session?)";
+    return NULL;
+}
+
+/* why the stack cannot take a page right now (NULL: quiet). Two link set-ups at once crash its Device ID client, so every entry of the device
+ * table must be free or connected. *there: the phone has an entry */
+static const char *pg_busy(int *there)
+{
+    uint8_t e[RDEV_READ];
+    unsigned i, nfree = 0;
+    const char *why = NULL;
+    *there = 0;
+    if (w_att || g_cl_state != CL_IDLE || g_sock >= 0) return "an attempt or a channel of ours is not finished";
+    if (!bt_read(A_BT_INIT, e, 1) || e[0] > 1) return "the stack is not ready";
+    for (i = 0; i < RDEV_N; i++) {
+        if (!bt_read(RDEV_TAB + i * RDEV_SIZE, e, sizeof e)) return "the device table is not readable";
+        if (e[RDEV_STATE] == 0) { nfree++; continue; }
+        if (memcmp(e + RDEV_ADDR, g_st, 6) == 0) *there = 1;
+        if (e[RDEV_STATE] != RDEV_CONNECTED) why = "another link is being set up or torn down";
+    }
+    return why ? why : nfree ? NULL : "the device table is full";
+}
+
+/* the handler leaves the stack. What is left of a link without a channel goes with it; a link with other channels (calls, audio) stays */
+static void pg_end(const char *why, int link)
+{
+    uint32_t r1 = 0, r2 = 0;
+    unsigned i;
+    if (link) r1 = PAPI->remove(g_pgh);
+    r2 = PAPI->del(g_pgh);
+    if (r2 != 0 && !link) { r1 = PAPI->remove(g_pgh); r2 = PAPI->del(g_pgh); }
+    unlink(WLCP_BTHOOK_PGUARD);
+    p_state = PG_IDLE;
+    blog("bt page: %s; handler removed (rc %u, %u)", why, (unsigned)r1, (unsigned)r2);
+    for (i = 0; i < PG_PAD && g_pgh[PG_HSIZE + i] == PG_FILL; i++) {}
+    if (r2 != 0 || i < PG_PAD) {                            /* the object stays with the stack: it is never used again */
+        g_pg_ok = 0;
+        snprintf(g_pg_why, sizeof g_pg_why, "paging stopped for this btstack run (%s)", r2 != 0 ? "the handler could not be removed" : "the handler is larger than known");
+        blog("bt page: %s", g_pg_why);
+    }
+}
+
+static void pg_start(uint64_t now)
+{
+    static const char txt[] = "page\n";
+    const char *busy;
+    uint32_t rc;
+    unsigned i;
+    int there;
+    (void)mk_marker(WLCP_BTHOOK_PGUARD, txt, sizeof txt - 1);
+    if (!file_exists_(WLCP_BTHOOK_PGUARD)) { p_state = PG_IDLE; blog("bt page: cannot create the marker %s: no page", WLCP_BTHOOK_PGUARD); return; }
+    for (i = 0; i < PG_PAD; i++) ((volatile uint8_t *)g_pgh)[PG_HSIZE + i] = PG_FILL;
+    pthread_mutex_lock(&g_mx);
+    g_pg_up = g_pg_failed = g_pg_gone = 0;
+    pthread_mutex_unlock(&g_mx);
+    p_cl_n = g_cl_nopen; p_srv_n = g_srv_open_n;
+    rc = PAPI->add(g_pgh, pg_cb);
+    if (rc != 0) {
+        p_state = PG_IDLE;
+        g_pg_ok = 0;
+        snprintf(g_pg_why, sizeof g_pg_why, "paging stopped for this btstack run (CMGR_RegisterHandler rc=%u)", (unsigned)rc);
+        unlink(WLCP_BTHOOK_PGUARD);
+        blog("bt page: %s", g_pg_why);
+        return;
+    }
+    PAPI->lock();                                           /* nobody starts a link between the last look and our page */
+    busy = pg_busy(&there);
+    if (busy == NULL && !there) rc = PAPI->create(g_pgh, g_st);
+    PAPI->unlock();
+    if (busy != NULL || there) {                            /* back to waiting (pg_tick looks again) */
+        pg_end(busy ? busy : "the phone is connected already", 0);
+        if (g_pg_ok) p_state = PG_WAIT;
+        return;
+    }
+    p_any = 1; p_last = p_t = now; p_fails++;               /* (a channel sets p_fails back) */
+    blog("bt page: phone #%04x is paged once (request ts_ms %s), CMGR_CreateDataLink rc=%u", phone_id(g_st), p_ts, (unsigned)rc);
+    if (rc == 2) p_state = PG_PAGING;
+    else if (rc == 0) { p_state = PG_UP; unlink(WLCP_BTHOOK_PGUARD); }
+    else pg_end("the stack refused the page", 0);
+    if (g_rlatch && p_state != PG_IDLE) { g_rlatch = 0; blog("bt release latch cleared: the phone is paged after a lost session"); }
+}
+
+/* a reopen request with page=1 while the phone's link is down */
+static void pg_request(uint64_t now, const char *ts)
+{
+    const char *why = pg_refused();
+    unsigned i;
+    if (why == NULL && p_state != PG_IDLE) why = "an earlier page is not finished";
+    if (why == NULL && p_any && now - p_last < WLCP_BTHOOK_PAGE_GAP_MS) why = "rate limit: the last page was too short ago";
+    if (why == NULL && p_fails >= PG_FAILS) why = "3 pages in a row brought no iAP2 channel: none until the phone comes by itself";
+    if (why != NULL) { blog("bt page: request (airplayd ts_ms %s) ignored: %s", ts, why); return; }
+    for (i = 0; i < sizeof p_ts; i++) p_ts[i] = ts[i];
+    p_state = PG_WAIT;
+    p_t = now;
+    p_why = NULL;
+}
+
+/* one step; called by the bridge loop on every wake-up, after ro_tick */
+static void pg_tick(void)
+{
+    uint64_t now = now_ms();
+    int up, failed, gone, there, opened = g_cl_nopen != p_cl_n || g_srv_open_n != p_srv_n;
+    char why[96];
+    if (p_fails && opened) p_fails = 0;
+    if (p_state == PG_IDLE) return;
+    if (p_state == PG_WAIT) {
+        const char *no = pg_refused();
+        if (no == NULL) {
+            no = pg_busy(&there);
+            if (there) no = no ? no : "the phone is connected already";
+            else if (no == NULL) { pg_start(now); return; }
+            if (now - p_t < WLCP_BTHOOK_PAGE_WAIT_MS && !(there && w_up && !g_cand)) { p_why = no; return; }
+        }
+        p_state = PG_IDLE;
+        blog("bt page: request (airplayd ts_ms %s) dropped without a page: %s", p_ts, no);
+        return;
+    }
+    pthread_mutex_lock(&g_mx);
+    up = g_pg_up; failed = g_pg_failed; gone = g_pg_gone;
+    pthread_mutex_unlock(&g_mx);
+    if (p_state == PG_PAGING) {
+        if (failed) { snprintf(why, sizeof why, "the phone did not answer (error %u%s), no retry", g_pg_err, g_pg_err == 4 ? ", page timeout" : ""); pg_end(why, 0); }
+        else if (gone) pg_end("the link went down while it was set up", 1);
+        else if (up) {
+            unlink(WLCP_BTHOOK_PGUARD);
+            p_state = PG_UP;
+            p_t = now;
+            blog("bt page: the link is up %u ms after the page: the client mode opens the iAP2 channel", (unsigned)(now - p_last));
+        } else if (now - p_t >= WLCP_BTHOOK_PAGE_TIMEOUT_MS) pg_end("no result from the stack in time", 1);
+        return;
+    }
+    /* PG_UP: our handler holds the link until the iAP2 channel has come and gone (removed earlier, the stack would drop the link) */
+    if (gone) pg_end("the link is down", 1);
+    else if (g_open || g_pend || g_ind || w_att) return;
+    else if (opened) pg_end("the iAP2 channel is closed", 1);
+    else if (now - p_t >= WLCP_BTHOOK_PAGE_HOLD_MS) pg_end("no iAP2 channel came: the link is given up", 1);
+}
+
 /* the request file: one line per request, accepted or ignored */
 static void ro_poll(uint64_t now)
 {
     char ts[24], rate[96];
     const char *why = NULL;
-    int v = req_take(WLCP_BTHOOK_REOPEN_REQ, "bt reopen", ts, sizeof ts, &o_unlink_logged);
+    int page = 0;
+    int v = req_take(WLCP_BTHOOK_REOPEN_REQ, "bt reopen", ts, sizeof ts, &o_unlink_logged, &page);
     if (v == -1) return;
     if (v == -2) why = "not a regular file (FIFO, symlink, ...): removed unread";
     else if (v == 0) why = "not a v=1 request";
     else if (!g_client) why = "client open mode is off";
     else if (g_cl_state == CL_DEAD) why = "client mode stopped for this btstack run";
+    else if (page && (!w_up || g_cand)) { pg_request(now, ts); return; }   /* the lost session's phone (the stored one) has no link */
     else if (!g_have_last) why = "no last iAP2 phone known yet";
     else if (!w_up) why = "the link of the last iAP2 phone is not up (its next link-up opens by itself)";
     else if (g_open && g_bchan == g_cchan) why = "our client channel is open: nothing to reopen";
@@ -2261,7 +2509,7 @@ static void rel_poll(uint64_t now)
 {
     char ts[24];
     const char *why = NULL;
-    int v = req_take(WLCP_BTHOOK_RELEASE_REQ, "bt release", ts, sizeof ts, &r_unlink_logged), cl;
+    int v = req_take(WLCP_BTHOOK_RELEASE_REQ, "bt release", ts, sizeof ts, &r_unlink_logged, NULL), cl;
     if (v == -1) return;
     cl = g_bchan == g_cchan;
     if (v == -2) why = "not a regular file (FIFO, symlink, ...): removed unread";
@@ -2318,12 +2566,24 @@ static void rel_tick(void)
 }
 #endif /* WLCP_BTHOOK_BRIDGE */
 
+/* the pending open is over. Not when g_ind is set again: the phone dropped its request after our answer and sent a new one, which waits for
+ * the next round (g_pend and g_ind of a new request are set together under g_mx) */
+static void pend_clear(void)
+{
+    pthread_mutex_lock(&g_mx);
+    if (!g_ind) g_pend = 0;
+    pthread_mutex_unlock(&g_mx);
+}
+
+#ifdef WLCP_BTHOOK_TEST
+void (*wlcp_test_pend_hook)(void);              /* host test: called between the worker's clock and its look at the pending open */
+#endif
 static void bridge_loop(void)
 {
     for (;;) {
         struct pollfd pf[2];
         unsigned np = 0;
-        int to = 1000, i, any_free = 0;
+        int to = 1000, i, any_free = 0, is_open, is_pend, lost = 0;
         uint64_t now;
         char junk[64];
         pf[np].fd = g_wake[0]; pf[np].events = POLLIN; pf[np].revents = 0; np++;
@@ -2357,6 +2617,7 @@ static void bridge_loop(void)
 #ifdef WLCP_BTHOOK_BRIDGE
         cl_tick();
         ro_tick();
+        pg_tick();
         rel_tick();
 #endif
         if (g_ind) {                                      /* review F6: an open indication waits for our answer */
@@ -2371,28 +2632,33 @@ static void bridge_loop(void)
             if (e == 0) {
                 rc = API->respond(g_chan, 1);
                 blog("rfcomm open indication: daemon reachable (127.0.0.1:%u), accepted, RF_RespondChannel rc=%u", g_port, (unsigned)rc);
-                if (rc != 0 && rc != 2) { g_pend = 0; sock_close("RF_RespondChannel failed"); }
+                if (rc != 0 && rc != 2) { pend_clear(); sock_close("RF_RespondChannel failed"); }
             } else {
                 rc = API->respond(g_chan, 0);
-                g_pend = 0;
+                pend_clear();
                 blog("rfcomm open indication: refused, no daemon on 127.0.0.1:%u (errno %d), RF_RespondChannel rc=%u", g_port, e, (unsigned)rc);
             }
         }
-        if (g_pend && !g_open && now_ms() - g_pend_since > 30000u) {     /* accepted, but the phone never completed the open */
-            g_pend = 0;
-            blog("rfcomm open did not follow the accepted indication within 30 s: connection forgotten");
-        }
+        now = now_ms();                                   /* before the lock: an indication may come after it, so a deadline, no difference */
+#ifdef WLCP_BTHOOK_TEST
+        if (wlcp_test_pend_hook) wlcp_test_pend_hook();
+#endif
+        pthread_mutex_lock(&g_mx);
+        if (g_pend && !g_open && now > g_pend_since + 30000u) { g_pend = 0; lost = 1; }  /* accepted, but the phone never completed the open */
+        is_open = g_open; is_pend = g_pend;               /* one look for the rest of the round; a later change wakes the worker again */
+        pthread_mutex_unlock(&g_mx);
+        if (lost) blog("rfcomm open did not follow the accepted indication within 30 s: connection forgotten");
 #ifdef WLCP_BTHOOK_BRIDGE
-        if (!g_open && !g_pend && !g_cl_busy) {
+        if (!is_open && !is_pend && !g_cl_busy) {
 #else
-        if (!g_open && !g_pend) {
+        if (!is_open && !is_pend) {
 #endif
             if (g_sock >= 0) sock_close("rfcomm closed");
             g_conn_logged = 0;
             g_next_try = 0;
             continue;
         }
-        if (!g_open) continue;                            /* accepted, waiting for event 2 */
+        if (!is_open) continue;                           /* accepted, waiting for event 2 */
         if (g_sock < 0) {
             now = now_ms();
             if (now >= g_next_try) {
@@ -2457,8 +2723,8 @@ static int do_register(void)
     id = g_svc[0];
     blog("RF_RegisterServerChannel rc=%u channel=%u", (unsigned)rc, id);
     if (rc != 0) { unlink(WLCP_BTHOOK_GUARD); return 1; }
-    if (id != EXPECT_CHANNEL) {
-        blog("channel %u is not the expected %u, undoing", id, EXPECT_CHANNEL);
+    if (id < RF_CHANNEL_MIN || id > RF_CHANNEL_MAX) {
+        blog("channel %u is not a server channel (%u to %u), undoing", id, RF_CHANNEL_MIN, RF_CHANNEL_MAX);
         rollback(0);
         unlink(WLCP_BTHOOK_GUARD);
         return 1;
@@ -2565,7 +2831,7 @@ static int register_start(int rmode)
          (unsigned)(sizeof g_funcs / sizeof g_funcs[0] + sizeof g_funcs_reg / sizeof g_funcs_reg[0]),
          rmode == M_ARM ? "level 2a arm" : rmode == M_REGISTER ? "level 2b register" : "level 2c bridge");
 #ifdef WLCP_BTHOOK_BRIDGE
-    if (rmode == M_BRIDGE) { capi_init(); client_init(); release_init(); }
+    if (rmode == M_BRIDGE) { capi_init(); client_init(); release_init(); page_init(); }
 #endif
     if (pthread_attr_init(&at) != 0) return 1;
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
@@ -2658,7 +2924,7 @@ static int probe_def_agrees(const char *what, void *def, void *next)
     uint8_t g[4];
     if (def == next) return 1;
     if (def == NULL || next == NULL) return 0;
-    if (!addr_info(def, &fn, &b_def) || !addr_info((const void *)(uintptr_t)A_CHAN_BTSERV_ID, &fn, &b_bt) || b_def != b_bt) return 0;
+    if (!addr_info(def, &fn, &b_def) || !addr_info((const void *)(uintptr_t)A_CHAN_BTSERV, &fn, &b_bt) || b_def != b_bt) return 0;
     slot = plt_got_slot((uint32_t)(uintptr_t)def);
     if (slot == 0u || !bt_read_n(slot, g, 4)) return 0;
     got = (uint32_t)g[0] | (uint32_t)g[1] << 8 | (uint32_t)g[2] << 16 | (uint32_t)g[3] << 24;

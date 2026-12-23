@@ -27,6 +27,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wl_clock.h"
+#include "wl_file.h"
 #include "wlcp_app.h"
 #include "wlcp_btphone.h"
 #include "wlcp_log.h"
@@ -94,21 +96,20 @@ void wlcpd_pid_release(const char *path)
 
 /* ---------------- connection ---------------- */
 
-static uint32_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-}
-
 #define SESSION_RELISTEN_MS 10000
+#define RELEASE_RETRY_MS 2000u
 #define SESSION_TAG "session link: "
 #define SESSION_READS_MAX 16 /* 64 KB per round */
+
+/* the settings app writes nothing to the flash while a link is being set up, but at most this long per link (a phone that waits
+   for the receiver gate, e.g. with wireless=off, may stay on Bluetooth for the whole drive) */
+#define SETUP_QUIET_MAX_MS 60000u
 
 typedef struct {
     wlcp_session *sess;
     const wlcp_conf *conf;
     int fd;
+    wl_deadline quiet; /* with fd >= 0: the end of this link's quiet time (SETUP_QUIET_MAX_MS after its accept) */
     uint8_t *out;
     size_t out_len, out_off;
     int overflow;
@@ -147,13 +148,13 @@ static int gate_ready(void *ctx)
 static int policy_cb(void *ctx, const char *bt)
 {
     const conn *c = ctx;
-    return wlcp_app_policy(c->app, bt, mono_ms());
+    return wlcp_app_policy(c->app, bt, wl_mono_ms());
 }
 
 static void note_cb(void *ctx, const char *code)
 {
     const conn *c = ctx;
-    wlcp_app_note(c->app, code, mono_ms());
+    wlcp_app_note(c->app, code, wl_mono_ms());
 }
 
 static int ap_session_cb(void *ctx, char *id, size_t cap)
@@ -188,7 +189,7 @@ static void conn_drop(conn *c, const char *why)
         c->fd = -1;
     }
     if (c->sess->rg) /* ended here with a fresh clock (the session's own clock is the time of its last input) */
-        wlcp_rg_end(c->sess->rg, mono_ms());
+        wlcp_rg_end(c->sess->rg, wl_mono_ms());
     wlcp_session_close(c->sess, why);
     c->out_off = c->out_len = 0;
     c->overflow = 0;
@@ -243,15 +244,14 @@ static int conn_prepare(conn *c, fd_set *rs, fd_set *ws, int *maxfd, int ms)
     if (c->fd > *maxfd)
         *maxfd = c->fd;
     wlcp_log_set_tag(c->tag);
-    d = wlcp_session_poll(c->sess, mono_ms());
+    d = wlcp_session_poll(c->sess, wl_mono_ms());
     wlcp_log_set_tag(NULL);
     if (wlcp_session_want_close(c->sess)) {
         flush_out(c); /* best effort: the last message may still go out */
         conn_drop(c, wlcp_session_want_close(c->sess));
         return 0; /* the caller goes round again at once */
     }
-    if (d >= 0 && d < ms)
-        ms = d;
+    ms = wl_sooner_ms(ms, d);
     if (c->out_off < c->out_len)
         FD_SET(c->fd, ws);
     return ms;
@@ -271,13 +271,14 @@ static void conn_accept(conn *c, int lfd, unsigned long *n_conn)
         conn_drop(c, "replaced by a new connection");
     fcntl(nfd, F_SETFL, fcntl(nfd, F_GETFL, 0) | O_NONBLOCK);
     c->fd = nfd;
+    wl_deadline_set(&c->quiet, wl_mono_ms(), SETUP_QUIET_MAX_MS); /* also for a link that replaced another one in this very step */
     (*n_conn)++;
     wlcp_log_set_tag(c->tag);
     if (c->transport == WLCP_TR_SESSION)
         wlcp_log(WL_INFO, "connection #%lu accepted: airplayd opened the iAP2 link inside the AirPlay session", *n_conn);
     else
         wlcp_log(WL_INFO, "bridge connection #%lu accepted: the phone opened the RFCOMM channel", *n_conn);
-    if (wlcp_session_open(c->sess, seq_source(), mono_ms())) {
+    if (wlcp_session_open(c->sess, seq_source(), wl_mono_ms())) {
         wlcp_log(WL_ERROR, "cannot start a session (out of memory)");
         wlcp_log_set_tag(NULL);
         conn_drop(c, "session start failed");
@@ -295,7 +296,7 @@ static void conn_io(conn *c, fd_set *rs, uint8_t *rxbuf)
         ssize_t n = read(c->fd, rxbuf, 4096);
         if (n > 0) {
             wlcp_log_set_tag(c->tag);
-            wlcp_session_input(c->sess, rxbuf, (size_t)n, mono_ms());
+            wlcp_session_input(c->sess, rxbuf, (size_t)n, wl_mono_ms());
             wlcp_log_set_tag(NULL);
             if (n < 4096 || wlcp_session_want_close(c->sess))
                 break;
@@ -315,66 +316,39 @@ static void conn_io(conn *c, fd_set *rs, uint8_t *rxbuf)
     }
 }
 
-/* the release request file as airplayd writes it on disableBluetooth: v=1, ts_ms, .new + rename. 0 = written */
-static int bt_release_write(const char *path, uint32_t now)
+/* the release request file as airplayd writes it on disableBluetooth: v=1, ts_ms; through a temporary name of our own, airplayd may be
+   writing its .new at the same moment. 0 = written */
+static int bt_release_write(const char *path, uint64_t now)
 {
-    char tmp[220], line[48];
-    int fd, n, ok;
-    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
-        return -1;
-    n = snprintf(line, sizeof line, "v=1\nts_ms=%lu\n", (unsigned long)now);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, line, (size_t)n) == n;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
+    char tmp[220], line[48]; /* the configured path is at most 199 */
+    int n = snprintf(line, sizeof line, "v=1\nts_ms=%llu\n", (unsigned long long)now);
+    snprintf(tmp, sizeof tmp, "%s.wlcpd.new", path);
+    return wl_file_replace_via(tmp, path, line, (size_t)n, 0644, WL_FILE_NOSYNC);
 }
 
 /* heartbeat for the guard's hang watchdog (as airplayd, IPC.md "Heartbeat"): "<counter>\n" via .new + rename every HB_MS */
 #define HB_MS 2000u
 static struct {
-    uint32_t at;
+    wl_deadline next;
     unsigned long n;
-    int have, warned;
+    int warned;
 } g_hb;
-static void heartbeat(const wlcp_conf *conf, uint32_t now)
+static void heartbeat(const wlcp_conf *conf, uint64_t now)
 {
-    char tmp[220], buf[32];
-    int fd, n, ok = 0;
-    if (!conf->heartbeat_path[0] || (g_hb.have && (uint32_t)(now - g_hb.at) < HB_MS))
+    char buf[32];
+    int n, ok;
+    if (!conf->heartbeat_path[0] || wl_deadline_waiting(&g_hb.next, now))
         return;
-    g_hb.have = 1;
-    g_hb.at = now;
+    wl_deadline_set(&g_hb.next, now, HB_MS);
     g_hb.n++;
-    if (snprintf(tmp, sizeof tmp, "%s.new", conf->heartbeat_path) < (int)sizeof tmp) {
-        n = snprintf(buf, sizeof buf, "%lu\n", g_hb.n);
-        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd >= 0) {
-            ok = write(fd, buf, (size_t)n) == n;
-            if (close(fd) != 0)
-                ok = 0;
-            if (!ok || rename(tmp, conf->heartbeat_path) != 0) {
-                unlink(tmp);
-                ok = 0;
-            }
-        }
-    }
+    n = snprintf(buf, sizeof buf, "%lu\n", g_hb.n);
+    ok = wl_file_replace(conf->heartbeat_path, buf, (size_t)n, 0644, WL_FILE_NOSYNC) == 0;
     if (!ok && !g_hb.warned) {
         g_hb.warned = 1;
         wlcp_log(WL_WARN, "%s", "heartbeat file not written (the guard's hang watchdog will see no heartbeat)");
     } else if (ok)
         g_hb.warned = 0;
 }
-
-/* the settings app writes nothing to the flash while a link is being set up, but at most this long per link (a phone that waits
-   for the receiver gate, e.g. with wireless=off, may stay on Bluetooth for the whole drive) */
-#define SETUP_QUIET_MAX_MS 60000u
 
 int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t *stop)
 {
@@ -385,10 +359,8 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
     conn c, sc;
     int lfd, slfd = -1, rc = WLCPD_OK, pidr;
     uint8_t *rxbuf;
-    unsigned long n_conn = 0, n_sconn = 0, rel_conn = 0;
-    uint32_t rel_at = 0;
-    uint32_t relisten_at = 0;
-    uint32_t bt_up_at = 0, s_up_at = 0; /* when the Bluetooth / session link came up (the settings app's quiet time) */
+    unsigned long n_conn = 0, n_sconn = 0, rel_conn = 0, rel_warned = 0;
+    wl_deadline release = {0, 0}, relisten = {0, 0};
 
     if (wlcp_log_open(conf->log_path, conf->log_cap_kb * 1024u, conf->log_level, WLCP_LOG_FLOOR_KB)) {
         fprintf(stderr, "wlcpd: cannot open the log file (path unusable or not enough free space): refusing to run\n");
@@ -440,7 +412,7 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
     env.ctx = &c;
     env.tx = conn_tx;
     env.gate_ready = gate_ready;
-    env.uptime_ms = NULL; /* CLOCK_MONOTONIC */
+    env.uptime = wl_clock_mono();
     env.policy = policy_cb;
     env.note = note_cb;
     env.ap_session = conf->airplay_session_path[0] ? ap_session_cb : NULL; /* the Bluetooth session only uses it (HANDOVER) */
@@ -462,7 +434,7 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
         if (slfd < 0) {
             wlcp_log(WL_ERROR, "cannot listen on the session link port %u (tried again every %u s; Bluetooth is not affected)",
                      conf->session_port, SESSION_RELISTEN_MS / 1000);
-            relisten_at = mono_ms() + SESSION_RELISTEN_MS;
+            wl_deadline_set(&relisten, wl_mono_ms(), SESSION_RELISTEN_MS);
         } else
             wlcp_log(WL_INFO, "listening on session link port %u", conf->session_port);
     }
@@ -472,72 +444,69 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
         struct timeval tv;
         int maxfd = lfd, ms = SELECT_MAX_MS, d, r;
         wlcp_wifi_rt_round_begin(); /* all uaputl runs of this round share one uaputl_timeout_ms, one background poll */
-        heartbeat(conf, mono_ms());   /* select waits at most SELECT_MAX_MS, so this runs at least every 2 s while the loop lives */
+        heartbeat(conf, wl_mono_ms());   /* select waits at most SELECT_MAX_MS, so this runs at least every 2 s while the loop lives */
         {   /* the settings app: at most once a second, small files only (wlcp_app.h) */
             wlcp_app_live live;
             live.bt_link = c.fd >= 0;
             live.bt = sess.phone_bt;
             /* a link being set up (accept .. 0x4301, or the session link before its Wi-Fi answer): no flash writes now. A phone
                the policy holds does not count (it may stay on Bluetooth for the whole drive) */
-            uint32_t tnow = mono_ms();
-            if (c.fd < 0)
-                bt_up_at = 0;
-            else if (!bt_up_at)
-                bt_up_at = tnow | 1u;
-            if (sc.fd < 0)
-                s_up_at = 0;
-            else if (!s_up_at)
-                s_up_at = tnow | 1u;
+            uint64_t tnow = wl_mono_ms();
             live.setup_busy = (c.fd >= 0 && sess.phase != WP_CLOSED && sess.start_sent == 0 && !sess.policy_held &&
-                               (uint32_t)(tnow - bt_up_at) < SETUP_QUIET_MAX_MS) ||
+                               wl_deadline_waiting(&c.quiet, tnow)) ||
                               (sc.fd >= 0 && ssess.phase != WP_CLOSED && ssess.phase < WP_AVAIL_WAIT &&
-                               (uint32_t)(tnow - s_up_at) < SETUP_QUIET_MAX_MS);
-            wlcp_app_tick(&app, mono_ms(), &live);
+                               wl_deadline_waiting(&sc.quiet, tnow));
+            wlcp_app_tick(&app, wl_mono_ms(), &live);
         }
         /* fallback release (seen on another receiver): the phone still holds its Bluetooth iAP2 link bt_release_after_auth_ms after the session link
            authenticated -> one release request per session connection for the bridge library (it acts only with BT_RELEASE_ON) */
         if (conf->bt_release_after_auth_ms && conf->bt_release_path[0] && sc.fd >= 0 && ssess.auth_ok && rel_conn != n_sconn) {
-            uint32_t now = mono_ms();
-            if (!rel_at)
-                rel_at = now + conf->bt_release_after_auth_ms;
-            if ((int32_t)(now - rel_at) >= 0) {
-                rel_conn = n_sconn;
-                rel_at = 0;
+            uint64_t now = wl_mono_ms();
+            if (!release.armed)
+                wl_deadline_set(&release, now, conf->bt_release_after_auth_ms);
+            if (wl_deadline_due(&release, now)) {
+                int done = 1;
                 if (c.fd < 0)
                     wlcp_log(WL_INFO, "bt release: the Bluetooth iAP2 link is already closed %u ms after the session link authenticated",
                              conf->bt_release_after_auth_ms);
                 else if (bt_release_write(conf->bt_release_path, now) == 0)
                     wlcp_log(WL_INFO, "bt release: the Bluetooth iAP2 link is still open %u ms after the session link authenticated: "
                              "release request written (the bridge library acts only with BT_RELEASE_ON)", conf->bt_release_after_auth_ms);
-                else
-                    wlcp_log(WL_WARN, "bt release: request file not written (errno %d)", errno);
-            } else if ((int)(rel_at - now) < ms)
-                ms = (int)(rel_at - now) + 1;
+                else {
+                    done = 0;
+                    if (rel_warned != n_sconn) /* once per session connection */
+                        wlcp_log(WL_WARN, "bt release: request file not written (errno %d), tried again every %u ms", errno, RELEASE_RETRY_MS);
+                    rel_warned = n_sconn;
+                }
+                if (done) {
+                    rel_conn = n_sconn;
+                    wl_deadline_clear(&release);
+                } else
+                    wl_deadline_set(&release, now, RELEASE_RETRY_MS); /* as long as both links are up */
+            } else if (wl_deadline_left_ms(&release, now) < ms)
+                ms = wl_deadline_left_ms(&release, now) + 1;
         } else if (sc.fd < 0 || !ssess.auth_ok)
-            rel_at = 0;
-        d = wlcp_gone_poll(&sess, mono_ms()); /* the phone-gone watch runs with or without a Bluetooth link */
+            wl_deadline_clear(&release);
+        d = wlcp_gone_poll(&sess, wl_mono_ms()); /* the phone-gone watch runs with or without a Bluetooth link */
         if (d == -2) /* it ran uaputl: ask again with a fresh clock (the next run is counted from the end of this one) */
-            d = wlcp_gone_poll(&sess, mono_ms());
-        if (d >= 0 && d < ms)
-            ms = d;
-        d = wlcp_chan_idle_poll(&sess, mono_ms()); /* the channel history before the first phone (V5-7) */
+            d = wlcp_gone_poll(&sess, wl_mono_ms());
+        ms = wl_sooner_ms(ms, d);
+        d = wlcp_chan_idle_poll(&sess, wl_mono_ms()); /* the channel history before the first phone (V5-7) */
         if (d == -2)
-            d = wlcp_chan_idle_poll(&sess, mono_ms());
-        if (d >= 0 && d < ms)
-            ms = d;
+            d = wlcp_chan_idle_poll(&sess, wl_mono_ms());
+        ms = wl_sooner_ms(ms, d);
         if (ssess.rg) { /* the mailbox heartbeat, and latest.bin removed after the session link closed */
             wlcp_log_set_tag(SESSION_TAG);
-            d = wlcp_rg_poll(&rg, mono_ms());
+            d = wlcp_rg_poll(&rg, wl_mono_ms());
             wlcp_log_set_tag(NULL);
-            if (d >= 0 && d < ms)
-                ms = d;
+            ms = wl_sooner_ms(ms, d);
         }
-        if (conf->session_port && slfd < 0 && (int32_t)(mono_ms() - relisten_at) >= 0) {
+        if (conf->session_port && slfd < 0 && wl_deadline_due(&relisten, wl_mono_ms())) {
             slfd = make_listener(conf, conf->session_port);
             if (slfd >= 0)
                 wlcp_log(WL_INFO, "listening on session link port %u", conf->session_port);
             else
-                relisten_at = mono_ms() + SESSION_RELISTEN_MS;
+                wl_deadline_set(&relisten, wl_mono_ms(), SESSION_RELISTEN_MS);
         }
         FD_ZERO(&rs);
         FD_ZERO(&ws);
@@ -579,7 +548,7 @@ int wlcpd_run(wlcp_conf *conf, const iap2_signer *signer, volatile sig_atomic_t 
     if (sc.fd >= 0)
         conn_drop(&sc, "daemon stopping");
     if (ssess.rg)
-        wlcp_rg_shutdown(&rg, mono_ms()); /* latest.bin goes at once */
+        wlcp_rg_shutdown(&rg, wl_mono_ms()); /* latest.bin goes at once */
 done:
     wlcp_app_stop(&app);
     if (conf->heartbeat_path[0])

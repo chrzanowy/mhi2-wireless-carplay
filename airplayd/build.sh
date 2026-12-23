@@ -69,7 +69,7 @@ CC=$P-gcc AR=$P-ar CODEC_TARGET=qnx-armv7 CODEC_CFLAGS=-O2 bash $B/audio/fetch-c
 
 # ---- MFi signer of wlcpd (flags as wlcpd/build.sh)
 for f in mfi_signer mfi_i2c_qnx; do
-    $P-gcc -O2 -std=gnu99 -Wall -Wextra -Werror -Wno-unused-parameter -I/w/wlcpd -c /w/wlcpd/$f.c -o $B/mfi/$f.o
+    $P-gcc -O2 -std=gnu99 -Wall -Wextra -Werror -Wno-unused-parameter -I/w/wlcpd -I/w/common -c /w/wlcpd/$f.c -o $B/mfi/$f.o
 done
 
 # ---- airplayd: its own Makefile, QNX compiler, no sanitizer

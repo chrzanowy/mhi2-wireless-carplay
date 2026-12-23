@@ -14,6 +14,7 @@
 #include "bplist.h"
 #include "pair.h"
 #include "rtsp.h"
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 #define PLIST_TYPE "application/x-apple-binary-plist"
@@ -32,6 +33,9 @@ static void drop_conn(ap_events *e)
     e->keyed = 0;
     e->olen = e->ilen = e->plainlen = 0;
     e->out_wait_ns = 0;
+    e->ack_wait_ns = e->call_ns = 0;
+    e->ack_due = 0;
+    e->ack_logged = 0;
 }
 
 /* the channel is gone for good on this pair-verify: the phone cannot open it again (one connection per pair-verify), so the
@@ -147,6 +151,23 @@ static size_t ent_len(const uint8_t *h)
 
 static uint8_t g_req[EV_IAP_MAX + 1024];
 
+/* what a command is, for the log line about an unanswered one: the type string of its plist */
+static const char *const g_names[] = {"?", "iAPSendMessage", "forceKeyFrame", "hidSendReport", "setNightMode", "uiAppearanceUpdate",
+                                      "mapAppearanceUpdate", "changeModes", "requestUI", "requestSiri", "changeMapZoomLevel"};
+static uint8_t name_of(uint8_t fl, const uint8_t *body, size_t n)
+{
+    unsigned i;
+    if (fl & ENT_IAP)
+        return 1; /* up to 64 KiB of packet data: not searched */
+    for (i = 2; i < sizeof g_names / sizeof g_names[0]; i++) {
+        size_t l = strlen(g_names[i]), k;
+        for (k = 0; k + l <= n; k++)
+            if (body[k] == (uint8_t)g_names[i][0] && !memcmp(body + k, g_names[i], l))
+                return (uint8_t)i;
+    }
+    return 0;
+}
+
 /* seal pending commands into out, whole requests only, while out holds less than EV_OUT_SOFT (one may go over it); each gets its
    CSeq now, so the CSeq sequence the phone sees has no gaps whatever was dropped from pend */
 static void seal_pending(ap_events *e)
@@ -168,6 +189,9 @@ static void seal_pending(ap_events *e)
             break;
         e->cseq++;
         cseq_mark(e, e->cseq, fl & ENT_IAP);
+        e->names[e->cseq % EV_NAME_RING] = name_of(fl, e->pend + off + EV_ENT_HEAD, bl);
+        if (!e->ack_due++)
+            e->ack_wait_ns = ap_now_ns();
         if (fl & ENT_WATCHED)
             watch_sealed(e, e->cseq, fl);
         e->olen += (size_t)r;
@@ -253,7 +277,7 @@ static void iap_bad_reply(ap_events *e, int status, unsigned long cs, uint64_t n
         return;
     }
     e->iap_bad_unlogged++;
-    if (now - e->iap_bad_log_ns >= (uint64_t)EV_IAP_BAD_LOG_MS * 1000000ull)
+    if (wl_elapsed_ns(now, e->iap_bad_log_ns) >= (uint64_t)EV_IAP_BAD_LOG_MS * 1000000ull)
         events_iap_report(e, now);
 }
 
@@ -599,6 +623,13 @@ static void handle_messages(ap_events *e, uint64_t now)
             unsigned long cs = 0;
             const char *what;
             e->replies++;
+            if (e->ack_due)
+                e->ack_due--;
+            e->ack_wait_ns = e->ack_due ? now : 0;
+            if (e->ack_logged) {
+                e->ack_logged = 0;
+                wlcp_log(WL_INFO, "events: the phone answers again (%u commands still unanswered)", e->ack_due);
+            }
             e->last_status = m.status;
             if (rtsp_get_ulong(&m, "CSeq", &cs) == 0)
                 e->last_reply_cseq = cs;
@@ -694,13 +725,38 @@ void events_add_poll(ap_events *e, ap_pollset *ps)
         pollset_add(ps, e->fd, (short)(POLLIN | (e->olen ? POLLOUT : 0)), on_conn, e);
 }
 
-void events_check(ap_events *e, uint64_t now, unsigned stall_ms)
+void events_check(ap_events *e, uint64_t now, unsigned stall_ms, int in_call)
 {
-    if (!stall_ms || e->fd < 0 || !e->olen || !e->out_wait_ns || now < e->out_wait_ns)
+    uint64_t need = (uint64_t)stall_ms * 1000000ull;
+    if (in_call)
+        e->call_ns = now;
+    if (!stall_ms || e->fd < 0 || !e->olen || !e->out_wait_ns)
         return;
-    if (now - e->out_wait_ns >= (uint64_t)stall_ms * 1000000ull) {
+    if (!in_call && wl_elapsed_ns(now, e->out_wait_ns) >= need && (!e->call_ns || wl_elapsed_ns(now, e->call_ns) >= need)) {
         char why[64];
         snprintf(why, sizeof why, "stalled (%lu bytes not taken for %u ms)", (unsigned long)e->olen, stall_ms);
+        fail(e, now, why);
+    }
+}
+
+void events_silence_check(ap_events *e, uint64_t now, unsigned silent_ms, int in_call)
+{
+    uint64_t need = (uint64_t)silent_ms * 1000000ull;
+    if (in_call)
+        e->call_ns = now;
+    if (!silent_ms || e->fd < 0 || !e->ack_wait_ns || wl_elapsed_ns(now, e->ack_wait_ns) < need)
+        return;
+    if (!e->ack_logged) {
+        unsigned long cs = e->cseq - e->ack_due + 1; /* answered in order: the oldest one waiting */
+        e->ack_logged = 1;
+        wlcp_log(WL_WARN, "events: the phone answers no command for %u ms (sent %u, replies %u, first unanswered: %s cseq %lu)%s", silent_ms,
+                 e->sent, e->replies, e->ack_due <= EV_NAME_RING ? g_names[e->names[cs % EV_NAME_RING]] : "?", cs,
+                 in_call ? ": a phone call is on, the session goes on until it ends" : "");
+    }
+    if (!in_call && (!e->call_ns || wl_elapsed_ns(now, e->call_ns) >= need)) {
+        char why[64];
+        snprintf(why, sizeof why, "no answer to %u commands for %u s", e->ack_due,
+                 (unsigned)(wl_elapsed_ns(now, e->ack_wait_ns) / 1000000000ull));
         fail(e, now, why);
     }
 }

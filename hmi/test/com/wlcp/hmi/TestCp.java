@@ -221,7 +221,10 @@ public final class TestCp {
             return si.take();
         }
 
-        /** Every datagram airplayd got so far, "; "-joined. */
+        /** wl's own pauses at the start of a session (MusicPause): counted here, left out of cmds() */
+        int ownPauses;
+
+        /** Every datagram airplayd got so far, "; "-joined, without wl's own pause. */
         String cmds() throws Exception {
             StringBuilder b = new StringBuilder();
             airplayd.setSoTimeout(150);
@@ -234,6 +237,10 @@ public final class TestCp {
                 }
                 String s = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
                 check(s.endsWith("\n"), "one line per datagram");
+                if (s.equals("button pause\n")) {
+                    ownPauses++;
+                    continue;
+                }
                 if (b.length() > 0) b.append("; ");
                 b.append(s.trim());
             }
@@ -288,6 +295,7 @@ public final class TestCp {
         audioOverUdp();
         ducking();
         duckingSafety();
+        musicPause();
         hotspot();
         killSwitch();
         guards();
@@ -1039,6 +1047,86 @@ public final class TestCp {
                 && !e.cpr.onAudio("WLAUDIO 1 1 want media on extra x y z w"), "malformed datagrams ignored");
         check(CpRuntime.effective((1 << 1) | (1 << 2)) == 1 && CpRuntime.effective((1 << 4) | (1 << 2)) == 4
                 && CpRuntime.effective(0) == 0, "priority phone > speech > alert > media");
+    }
+
+    static int pauses(Env e) throws Exception {
+        e.cmds();
+        int n = e.ownPauses;
+        e.ownPauses = 0;
+        return n;
+    }
+
+    /** Every session starts with the music paused: one pause when CarPlay music starts right after connecting. */
+    static void musicPause() throws Exception {
+        Env e = started(UP_B);
+        e.run(1000);
+        check(pauses(e) == 0, "music: no music: nothing");
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.step();
+        check(pauses(e) == 1 && e.cpr.granted() == 0 && e.logText().contains("| music music started with the session: pause sent"),
+                "music: started with the session: one pause at once, before the HMI's grant");
+        e.run(3000);
+        e.cpr.onAudio("WLAUDIO 1 2 want media off");
+        e.step();
+        e.cpr.onAudio("WLAUDIO 1 3 want media on");
+        e.run(8000);
+        check(pauses(e) == 0, "music: started again in the same session: left alone");
+        e.session.delete();
+        e.run(3000);
+        e.write(UP_B);
+        e.step();
+        e.cpr.onAudio("WLAUDIO 1 4 want media on");
+        e.run(2000);
+        check((e.cpr.wants() & 4) != 0 && pauses(e) == 0, "music: the same session id back after not live: not paused twice");
+        e.write(UP_B.replace("id=s1", "id=s2"));
+        e.run(1000);
+        check(pauses(e) == 1, "music: a new session: paused again");
+
+        e = new Env();   // the stream opened before our SI state went live
+        e.rt.attach(false);
+        e.write(OFFER_B);
+        e.step();
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.run(1000);
+        check(pauses(e) == 0, "music: not live yet: nothing");
+        e.write(UP_B);
+        e.step();
+        check(pauses(e) == 1, "music: live: paused");
+
+        e = started(UP_B);
+        e.run(7000);
+        e.cpr.onAudio("WLAUDIO 1 1 want media on");
+        e.run(2000);
+        check(pauses(e) == 0, "music: started later: the user's own, nothing");
+
+        for (String c : new String[] {"touch down 5 5", "button play", "knob down", "siri down"}) {
+            e = started(UP_B);
+            e.cpr.hmiCommand(c);
+            e.step();
+            e.cpr.onAudio("WLAUDIO 1 1 want media on");
+            e.run(2000);
+            check(pauses(e) == 0 && e.logText().contains("| music the user touched"), "music: user input first (" + c + "): nothing");
+        }
+
+        e = started(UP_B);
+        e.cpr.onAudio("WLAUDIO 1 1 want speech on");
+        e.run(2000);
+        check(pauses(e) == 0, "music: Siri, a call or a prompt: nothing");
+
+        MusicPause f = new MusicPause(new MusicPause.Audio() {
+            public int wants() {
+                throw new IllegalStateException("broken");
+            }
+
+            public int inputs() {
+                return 0;
+            }
+
+            public void pause() {
+            }
+        }, new WlFiles(e.session.getPath(), e.request.getPath(), e.state.getPath(), e.kill.getPath(), e.log.getPath(), 9));
+        f.poll(parse(UP_B), true, 1000L);
+        check(f.isOff() && !e.rt.isOff(), "music: a fault switches only this part off");
     }
 
     /** Issue #11 tester 2026-12-16: music paused, a WhatsApp voice message recorded (stream 100 with the microphone, audioType

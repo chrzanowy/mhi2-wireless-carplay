@@ -19,9 +19,9 @@ Nothing private is on the card: the per-car identity (names, Bluetooth address, 
 Bluetooth address, or kept from an earlier WL install (see unit/wlcp-guard.sh). OUT_DIR must lie outside this repository (a build
 output). --start-target IP:PORT adds the Mac test (bt/wlcpd-mac.conf and the button "WL Mac test").
 The bundle for the joint installer is built by card/build_bundle.py (the same wlcp/ tree).
-Before anything is built the QUICK host tests run (bash test/test_wlcp.sh --quick: one shell, the static checks and the install,
-wrapper and uninstall core); a failure stops the build. --skip-tests leaves them out (only right after a full run). The FULL set:
-bash test/test_wlcp.sh (ksh and mksh in parallel, every section).
+Before anything is built the QUICK host tests run (bash test/test_wlcp.sh --quick: the parts of test/parts marked quick, one shell);
+a failure stops the build. --skip-tests leaves them out (only right after a full run). The FULL set: bash test/test_wlcp.sh (every
+part, ksh and mksh in parallel; --list shows them).
 Nothing runs by itself: the card has no autorun file. This is a separate physical card from any other project's cards.
 """
 import argparse
@@ -33,7 +33,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import wlcp_card as C  # noqa: E402
 
-README = """WLCP CARD - wireless CarPlay for the VW MHI2 head unit, firmware MU1161 - build %(ver)s
+README = """WLCP CARD - wireless CarPlay for the VW MHI2 head unit, firmware %(fw)s - build %(ver)s
 =================================================================================================
 
 This card holds only the wlcp menu (esd/Launcher-sda0.esd) and wlcp/. Nothing starts by itself (no autorun file).
@@ -82,7 +82,7 @@ def main():
         version, entries = C.generate(out / "wlcp", auto_fw=a.auto_fw, start_target=a.start_target)
         (out / C.MENU_ESD_REL).parent.mkdir()
         (out / C.MENU_ESD_REL).write_bytes(C.esd_file(version, entries).encode("ascii"))
-        (out / "WLCP_README.txt").write_text(README % {"ver": version})
+        (out / "WLCP_README.txt").write_text(README % {"ver": version, "fw": C.FW.name})
         n = C.card_manifest(out, C.CARD_MANIFEST_NAME, version)
     except SystemExit:
         shutil.rmtree(out, ignore_errors=True)

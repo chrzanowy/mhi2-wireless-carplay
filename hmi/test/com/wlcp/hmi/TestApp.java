@@ -69,6 +69,8 @@ public final class TestApp {
         fixtures(new File(a[0]));
         settingsWrite();
         statusAndFiles();
+        monoClock();
+        staleClock();
         model();
         phonesView();
         consentView();
@@ -106,26 +108,50 @@ public final class TestApp {
 
     static void settingsWrite() throws Exception {
         File d = dir("write");
-        long now = System.currentTimeMillis();
-        check(SettingsFile.write(d.getPath(), SettingsFile.K_WIRELESS, 0, now), "first write");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_WIRELESS, 0), "first write");
         check(get(d, "settings").equals("v=1\nseq=1\nwireless=off\nphones=all\nhotspot_start=on\n"), "first file: no auto_connect key");
         check(!new File(d, "settings.lock").exists() && !new File(d, "settings.new").exists(), "lock and .new gone");
-        check(SettingsFile.write(d.getPath(), SettingsFile.K_AUTO, 1, now), "second write");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_AUTO, 1), "second write");
         SettingsFile s = SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath()));
         check(s.ok && s.seq == 2 && !s.wireless && s.autoConnect == 1, "seq + 1, earlier key kept");
-        check(SettingsFile.write(d.getPath(), SettingsFile.K_PHONES, 1, now)
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_PHONES, 1)
                 && SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath())).phonesDefault, "phones=default");
         // a fresh lock of another writer: not saved, file unchanged
         String before = get(d, "settings");
+        File lock = new File(d, "settings.lock");
         put(d, "settings.lock", "");
-        check(!SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, System.currentTimeMillis()), "fresh lock: refused");
-        check(get(d, "settings").equals(before), "fresh lock: file unchanged");
-        // the same lock 6 s later is stale
-        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, System.currentTimeMillis() + 6000), "stale lock taken");
-        check(!new File(d, "settings.lock").exists(), "stale lock removed after the write");
+        check(!SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0), "fresh lock: refused");
+        check(get(d, "settings").equals(before) && lock.exists(), "fresh lock: file unchanged, lock kept");
+        // the same lock 6 s old is stale
+        check(lock.setLastModified(System.currentTimeMillis() - 6000L), "lock dated back");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0), "stale lock taken");
+        check(!lock.exists(), "stale lock removed after the write");
+        // the clock was set back an hour after a lock was left behind: it never got old enough, every save failed
+        put(d, "settings.lock", "");
+        check(lock.setLastModified(System.currentTimeMillis() + 3600000L), "lock dated ahead");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 1), "lock an hour ahead: stale");
+        check(!lock.exists(), "future lock removed after the write");
+        long t = 1700000000000L;
+        check(!SettingsFile.lockStale(t, t) && !SettingsFile.lockStale(t - 4999L, t) && !SettingsFile.lockStale(t + 4999L, t),
+                "less than 5 s old or ahead: live");
+        check(SettingsFile.lockStale(t - 5000L, t) && SettingsFile.lockStale(t + 5000L, t), "5 s old or ahead: stale");
+        // two workers at once (an old one is waited for 500 ms only): they take turns, no save is lost
+        final int[] ok = new int[2];
+        Thread[] w = new Thread[2];
+        long seq = SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath())).seq;
+        for (int k = 0; k < 2; k++) {
+            final int me = k;
+            w[k] = new Thread(() -> {
+                for (int i = 0; i < 50; i++) if (SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, i & 1)) ok[me]++;
+            });
+            w[k].start();
+        }
+        for (Thread x : w) x.join();
+        check(ok[0] == 50 && ok[1] == 50, "two writers: every save done (" + ok[0] + ", " + ok[1] + ")");
+        check(SettingsFile.parse(Files.readAllBytes(new File(d, "settings").toPath())).seq == seq + 100, "two writers: no save lost");
         // a damaged file is replaced by defaults + the change
         put(d, "settings", "v=1\nwireless=maybe\n");
-        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0, now), "write over a damaged file");
+        check(SettingsFile.write(d.getPath(), SettingsFile.K_HOTSPOT, 0), "write over a damaged file");
         check(get(d, "settings").equals("v=1\nseq=1\nwireless=on\nphones=all\nhotspot_start=off\n"), "damaged: defaults + change");
         SettingsFile m = SettingsFile.parse(null);
         check(m.value(SettingsFile.K_AUTO, true) == 1 && m.value(SettingsFile.K_AUTO, false) == 0, "no key: the marker decides");
@@ -176,6 +202,52 @@ public final class TestApp {
     }
 
     // ---- AppModel by table: every state x view
+    /** The app's clock: a change of the unit's clock, back or forward, is no time; a normal step up to the longest one is. */
+    static void monoClock() {
+        final int[] n = {0};
+        MonoClock c = new MonoClock(120000L, 0L) {
+            void changed(long ms) {
+                n[0]++;
+            }
+        };
+        long t = 1700000000000L;
+        check(c.at(t) == t && c.at(t + 60000L) == t + 60000L && n[0] == 0, "idle step counted");
+        check(c.at(t - 3600000L) == t + 60000L && n[0] == 1, "clock set back an hour: no time passed");
+        check(c.at(t - 3595000L) == t + 65000L, "then it goes on");
+        check(c.at(t) == t + 65000L && n[0] == 2, "clock set forward: no time passed");
+        long a = AppRuntime.CLOCK.now();
+        check(AppRuntime.CLOCK.now() >= a, "the app's clock does not go back");
+    }
+
+    /** The "service stopped" watch on hb when the unit's clock is set back: it does not wait for the clock. */
+    static void staleClock() throws Exception {
+        String p0 = AppRuntime.persistDir, r0 = AppRuntime.ramDir;
+        AppRuntime.persistDir = dir("stale/p").getPath();
+        File r = dir("stale/r");
+        AppRuntime.ramDir = r.getPath();
+        put(r, "status", "v=1\nwriter=wlcpd\nhb=12\nver=x\nstate=waiting\nname=-\napplied=0\nerr=-\nerr_ts_ms=0\nnow_ms=1\n");
+        AppRuntime rt = AppRuntime.start(false);
+        long t = 1700000000000L;
+        MonoClock c = new MonoClock(120000L, 0L);
+        rt.tick(c.at(t));
+        check(rt.snapshot().status.present && !rt.snapshot().stale, "first hb: not stale");
+        rt.tick(c.at(t - 3600000L));
+        check(!rt.snapshot().stale, "clock set back: not stale at once");
+        rt.tick(c.at(t - 3600000L + 5000L));
+        check(rt.snapshot().stale, "same hb 5 s after the clock was set back: stale");
+        // a tick whose clock is 10 s old (earlier jobs took that long): a lock made meanwhile is a live writer's
+        File p = new File(AppRuntime.persistDir);
+        put(p, "settings.lock", "");
+        long id = rt.enqueueWrite(SettingsFile.K_WIRELESS, 0);
+        rt.tick(System.currentTimeMillis() - 10000L);
+        check(rt.snapshot().writeFailed[SettingsFile.K_WIRELESS] == id && new File(p, "settings.lock").exists()
+                && !new File(p, "settings").exists(), "old tick clock: the live lock is kept, not saved");
+        rt.stop(false);
+        AppRuntime.resetForTests();
+        AppRuntime.persistDir = p0;
+        AppRuntime.ramDir = r0;
+    }
+
     static void model() {
         AppModel.Ui ui = new AppModel.Ui();
         long now = 1000000;

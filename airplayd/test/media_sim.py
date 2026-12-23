@@ -195,7 +195,7 @@ with open(conf, 'w') as f:
         'peers_file = %s/peers' % PAIRDIR, 'bt_phone_path = ' + os.path.join(WORK, 'bt-phone'), 'auth_signer = fake', 'test_hooks = yes', 'name = Sim Car', 'device_id = 02:00:00:00:00:01',
         'timing_burst = 3', 'timing_burst_gap_ms = 50', 'timing_interval_ms = 300',
         'video_backend = file', 'video_file = ' + VIDEO, 'keyframe_min_ms = 1000',
-        'cluster_src_dir = ' + SRC, 'cluster_ring_path = ' + RING, 'cluster_idr_path = ' + IDR, 'cluster_owner_idle_ms = 3000',
+        'alt_enable = yes', 'cluster_src_dir = ' + SRC, 'cluster_ring_path = ' + RING, 'cluster_idr_path = ' + IDR, 'cluster_owner_idle_ms = 3000',
         'audio_sink = wav', 'audio_wav_dir = ' + WAV, 'mic_source = wav', 'mic_wav = ' + os.path.join(REF, 'mic_in.wav'),
         'hmi_session_path = ' + SESSION, 'hmi_request_path = ' + REQUEST, 'hmi_hint_path = ' + HINT, 'hmi_refresh_ms = 1000', 'hmi_disconnect_hold_s = 3', 'hmi_audio_port = %d' % HAU.getsockname()[1],
         'stats_log_path = ' + STATS, 'stats_log_kb = 8', 'stats_log_interval_s = 1', 'tune_path = ' + TUNE]

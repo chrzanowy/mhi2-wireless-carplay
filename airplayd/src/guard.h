@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wl_clock.h"
+
 #define GUARD_PEERS 16
 #define GUARD_WIN_NS 10000000000ull       /* rate window: 10 s */
 #define GUARD_PAIR_PER_HANDOVER 3          /* successful pair-setups per Bluetooth handover */
@@ -52,7 +54,7 @@ typedef struct {
     /* the hotspot client's MAC for an IPv4 address (host order); 0 found. Default: the ARP table (guard_arp_mac). */
     int (*mac_of)(uint32_t ip, uint8_t mac[6]);
     /* CLOCK_MONOTONIC in ms (the clock of the record's t=); tests replace it */
-    uint64_t (*mono_ms)(void);
+    wl_clock clock;
 } ap_guard;
 
 void guard_init(ap_guard *g, const char *bt_phone_path, unsigned window_s, unsigned auth_gap_s);

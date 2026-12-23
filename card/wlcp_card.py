@@ -2,7 +2,7 @@
 """Shared parts of the wlcp card tools: pins, the wlcp/ payload generator, the GEM menu file. Not run directly.
 
 Everything the unit-side dispatcher (wlcp.sh) needs is generated here from card/wlcp.sh.in, unit/btstack.wrapper.sh and the
-libraries in prebuilt/. The GEM card holds no file of the M.I.B. tool tree (third party, never part of this repository): its menu
+programs in prebuilt/ and the firmware profile. The GEM card holds no file of the M.I.B. tool tree (third party, never part of this repository): its menu
 file is our own (esd_file). Only the service card still starts from the user's M.I.B. tree (card/build_service_card.py).
 """
 import hashlib
@@ -16,22 +16,27 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 PROJ = HERE.parent
+sys.path.insert(0, str(PROJ / "firmware"))
+import fw_profile  # noqa: E402
+
+# the firmware this card or bundle is for (firmware/<NAME>/; WLCP_FIRMWARE, default MU1161)
+FW = fw_profile.load()
 
 # ---- pins ---------------------------------------------------------------------------------------------------------
-# The factory Bluetooth stack of firmware MU1161: /mnt/app/eso/bin/apps/btstack. Any other content is refused.
-STOCK_BT_PATH = "/mnt/app/eso/bin/apps/btstack"
-STOCK_BT_SHA256 = "77d99b88b924f1776ec78b14ef447cc01b03b894dd4b39f0f15c38dafbbfa708"
-STOCK_BT_SHA1 = "871072f44ad793a2110bb50cd41e001723b46d0e"   # the unit has only sha1sum (wlcp.sh maps sha256 -> sha1)
-STOCK_BT_SIZE = 1846500
+# The factory Bluetooth stack of the firmware. Any other content is refused.
+STOCK_BT_PATH = FW.bt_path
+STOCK_BT_SHA256 = FW.bt_sha256
+STOCK_BT_SHA1 = FW.bt_sha1      # the unit has only sha1sum (wlcp.sh maps sha256 -> sha1)
+STOCK_BT_SIZE = FW.bt_size
 
-# The bridge library of prebuilt/ (bthook/build.sh output, the register source built with -DWLCP_BTHOOK_BRIDGE, two byte-identical
+# The bridge library of firmware/<NAME>/prebuilt/ (bthook/build.sh output, the register source built with -DWLCP_BTHOOK_BRIDGE, two byte-identical
 # builds). Installed as /mnt/app/wlcp/bt/libwlcp_bthook_bridge.so; the wrapper preloads it with WLCP_BTHOOK=bridge. A card is built
-# only from exactly this file. (prebuilt/ also keeps the libraries and probes of the earlier staged levels; no card carries them.)
-PINNED_BRIDGE_LIB = ("libwlcp_bthook_bridge.so", "672139f566078500182e9d000be2d4a0b769f2cdc025c9f21b04316a956a1249", 62826)
+# only from exactly this file, pinned in profile.json. (That prebuilt/ also keeps the libraries and probes of the earlier staged levels; no card carries them.)
+PINNED_BRIDGE_LIB = FW.bridge_lib
 
 # The daemon wlcpd (wlcpd/build.sh output, two byte-identical builds; NEEDED libsocket.so.3 + libc.so.3); a card is built only from
 # exactly this file.
-PINNED_WLCPD = ("wlcpd", "4955fc58e640e426776a3e9719126b2cb680da7152c70c8a5a4b30591a01139c", 166681)
+PINNED_WLCPD = ("wlcpd", "ca323bba18a24ef306374280d22296292cffcfb442b272a1f30cb3743d4d30aa", 172746)
 
 # The daemons' configs on the card are neutral templates (card/templates/*.conf): every key the card needs, never the per-car
 # identity (IDENTITY_KEYS) and never a secret (NEVER_IN_TEMPLATE). The identity lives only on the unit, in IDENTITY_DIR (made by
@@ -69,7 +74,7 @@ WLCPD_FIXED = {"log_path": "/mnt/ota/wlcp/logs/wlcpd.log", "pid_path": "/ramdisk
 # The OEM icon travels inside airplayd's /info answer (ctrl_conn.c BODY_CAP 16384 bytes; the rest of /info is about 5.3 KB): an
 # 18.8 KB icon made /info fail ("not built (no space)") and the phone left every session (car visit 2026-12-11). 8 KB leaves ~3 KB.
 OEM_ICON_MAX = 8192
-PINNED_AIRPLAYD = ("airplayd", "315cbf4b3486dc0813cf04cba06eb25b53bc6a9a4a4933bbc605602a686484e2", 903804)
+PINNED_AIRPLAYD = ("airplayd", "265fc8bbe07afa624dc32a4656ab039d7b16016da117801d54b401b163eff286", 909077)
 PINNED_BONJOUR = ("wlcp-bonjour", "336cfc4cb2a1b1074e9b786b2b71b57ada8042d48f31a24653b974cf4b92f5eb", 46693)
 # Their configs on the card: airplayd's template, wlcp-bonjour's made from it. The card appends these lines to each (both daemons
 # take the last value of a key); a template may only repeat them. The pairing identity lives in /mnt/persist/wlcp/pairing (written
@@ -213,13 +218,17 @@ def conf_keys(example):
     return set(m.group(1) for m in re.finditer(r"^#?([a-z][a-z0-9_.]*) =( |$)", (PROJ / example).read_text(), re.M))
 
 
-def rx_conf_lines(path, label):
+def rx_conf_lines(path, label, values=None):
     """The template of a receiver daemon as [(line number, key, raw value text, value)] after the checks both daemons apply;
-    error texts name line numbers and keys only, never a value."""
+    error texts name line numbers and keys only, never a value. VALUES: what replaces each @@key@@ (the firmware profile's)."""
     p = pathlib.Path(path)
     if not p.is_file():
         die("%s template not found: %s" % (label, p.name))
     data = p.read_bytes()
+    for k, v in (values or {}).items():
+        data = data.replace(("@@%s@@" % k).encode("ascii"), v.encode("ascii"))
+    if b"@@" in data:
+        die("%s template: a placeholder without a value in the firmware profile" % label)
     if b"\0" in data:
         die("%s config: contains a NUL byte" % label)
     if len(data) > RX_CONF_MAX:
@@ -274,9 +283,12 @@ def fw_ports(template=None):
 
 
 def conf_defaults(example):
-    """key -> value of the commented default lines ("#key = value") of EXAMPLE."""
+    """key -> value of the FIRST default line ("key = value" or "#key = value") of EXAMPLE (later ones are alternative profiles)."""
     import re
-    return dict((m.group(1), m.group(2).strip()) for m in re.finditer(r"^#([a-z][a-z0-9_]*) = (.*)$", (PROJ / example).read_text(), re.M))
+    d = {}
+    for m in re.finditer(r"^#?([a-z][a-z0-9_]*) = (.*)$", (PROJ / example).read_text(), re.M):
+        d.setdefault(m.group(1), m.group(2).strip())
+    return d
 
 
 def rx_fw_check(a, template=None):
@@ -307,7 +319,7 @@ def rx_confs(airplayd_tpl):
     """(airplayd.conf, wlcp-bonjour.conf) as installed: airplayd's template + the card's lines, and wlcp-bonjour's made from it:
     port = listen_port, TXT features and srcvers equal to what airplayd puts in /info. Neither holds a name or device_id: those
     come from the unit's identity (IDENTITY_DIR), which wlcp-guard adds at every start."""
-    adata, alines = rx_conf_lines(airplayd_tpl, "airplayd")
+    adata, alines = rx_conf_lines(airplayd_tpl, "airplayd", FW.airplayd)
     if len(adata) + len(card_tail(AIRPLAYD_CARD)) + IDENTITY_MAX > RX_CONF_MAX:
         die("airplayd template: too large (at most %d bytes with the card's lines and the identity)" % RX_CONF_MAX)
     a = rx_check(alines, "airplayd", conf_keys("airplayd/airplayd.conf.example") | {"hmi_hint_path"}, AIRPLAYD_CARD)
@@ -473,16 +485,128 @@ SWITCHES = (("receiver", "RECEIVER_DISABLED", "the own receiver (airplayd, wlcp-
             ("bt-prio", "BT_PRIO_OFF", "wl names the phone of the last wireless session to the Bluetooth stack as the device to reconnect first; OFF: not named, and a device the stack reports as named is cleared once (read every half second)"),
             ("client-wifi", "CLIENT_PAUSE_DISABLED", "the radio's Wi-Fi client is switched off (wpa_cli disconnect) while WL runs, again when it comes back, and on again when WL stops if WL saw it active (else at the next restart); OFF: left alone (such a client gets wpa_cli reconnect); read every round by wlcp-guard"),
             ("bt-client", "BT_CLIENT_ON", "the bridge library opens the iAP2 channel to the phone itself (exists = ON); read at the next start of btstack"),
-            ("dnsmasq-auth", "DNSMASQ_AUTH_OFF", "the factory hotspot dnsmasq made authoritative (dhcp-authoritative) early in each unit start by wlcp-guard (OFF by default since 2026-12-20: every install creates the kill-switch file); OFF: dnsmasq left as the factory starts it, from the next restart of the unit"))
-INVERTED = ("bt-client",)
+            ("bt-page", "BT_PAGE_ON", "after a lost wireless session the bridge library calls the phone once over Bluetooth, so CarPlay comes back by itself (exists = ON, off by default until tested in a car; needs bt-client); read at every lost session"),
+            ("dnsmasq-auth", "DNSMASQ_AUTH_OFF", "the factory hotspot dnsmasq made authoritative (dhcp-authoritative) early in each unit start by wlcp-guard (on by default since 2026-12-23); OFF: dnsmasq left as the factory starts it, from the next restart of the unit"))
+INVERTED = ("bt-client", "bt-page")
 # the switch files a NEW install creates, and the ones every install over an earlier one creates when absent (owner, visit 3).
-# DNSMASQ_AUTH_OFF (kill switch: the file = dnsmasq-auth OFF) is created by every install since 2026-12-20 (stable: off by default)
+# dnsmasq-auth is on by default since 2026-12-23: no install creates DNSMASQ_AUTH_OFF, see OLD_DEFAULT_FILES
 # BT_RELEASE_ON has no button since 2026-12-17 (always on: every install creates it; the bridge library still reads the file)
-DEFAULT_ON_FRESH = ("BT_CLIENT_ON", "BT_RELEASE_ON", "DNSMASQ_AUTH_OFF")
-DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON", "DNSMASQ_AUTH_OFF")
+DEFAULT_ON_FRESH = ("BT_CLIENT_ON", "BT_RELEASE_ON")
+DEFAULT_ON_UPDATE = ("BT_CLIENT_ON", "BT_RELEASE_ON")
+# switch files that installs of 2026-12-20 to 2026-12-23 created by themselves (content "set"): every install deletes such a file;
+# one written by the switch since then (content "hand") is the owner's choice and stays
+OLD_DEFAULT_FILES = ("DNSMASQ_AUTH_OFF",)
 # files of switches removed on 2026-12-16 (picture, sound, mic, display and the metadata trial are no switches any more: picture,
 # sound and mic always on, display context and metadata trial never); every WL install deletes them from /mnt/persist/wlcp
 OBSOLETE_SWITCH_FILES = ("VIDEO_ON", "AUDIO_ON", "MIC_ON", "DISPLAY_ON", "METADATA_TRIAL", "MEDIA_DEFAULTS_2")
+
+
+# ---- the flag list (contract "FLAGS 1", agreed with the CP and AA projects 2026-12-20) -------------------------------------------
+# bt/FLAGS, installed as /mnt/app/wlcp/bt/FLAGS: every switch file and every kept file of /mnt/persist/wlcp, the safe settings of
+# the installed daemon configs and the feature tokens. CP's read-only GEM view "Flags and settings" and CP's settings page read it.
+# ASCII, LF, one record per line, fields split by "|" (never inside a field); a reader ignores records it does not know.
+#   pkg|wl|VERSION   feature|TOKEN   dir|DIR   flag|NAME|FILE|kill or enable|on or off (state after a fresh install)|SHORT TEXT
+#   known|FILE (a trailing * = every file whose name starts so)   conf|CONF FILE|KEY|DEFAULT (the daemon's value when KEY is absent)
+FLAGS_REL = "bt/FLAGS"
+FLAGS_UNIT_PATH = "/mnt/app/wlcp/bt/FLAGS"
+PERSIST_DIR = "/mnt/persist/wlcp"
+# short texts (<= 40 characters, ASCII) of the GEM switches; the reader does not show them for now
+SWITCH_SHORT = {"receiver": "own receiver (airplayd, wlcp-bonjour)", "auto-fw": "automatic hotspot firewall",
+                "fw-watch": "firewall watcher", "mdnsd": "mdnsd for the hotspot", "hmi": "HMI package wl",
+                "bt-delete": "immediate Bluetooth delete path", "bt-prio": "session phone reconnects first",
+                "client-wifi": "radio Wi-Fi client off while WL runs", "bt-client": "car opens iAP2 to the phone", "bt-page": "car calls the phone after a loss",
+                "dnsmasq-auth": "DHCP answers at once after restart"}
+# Switch files without a GEM button (name, file, sense, short text). BT_RELEASE_ON is listed here as a flag, not as a known file
+# (decision 2026-12-20): it still switches the bridge library's Bluetooth release, only the button is gone; every install creates
+# it (DEFAULT_ON_FRESH), so the reader shows "on" and would show an unexpected "off" when the file went missing.
+# ENABLED is the master switch that the install writes last; BT_DISABLED is the rescue card's kill switch.
+FLAGS_NO_BUTTON = (("enabled", "ENABLED", "enable", "WL as a whole (written by WL install)"),
+                   ("bt-disabled", "BT_DISABLED", "kill", "WL wrapper (rescue card switch)"),
+                   ("bt-release", "BT_RELEASE_ON", "enable", "bridge releases Bluetooth (no button)"),
+                   ("hmi-app", "HMI_APP_DISABLED", "kill", "settings entry of the HMI package"),
+                   ("bt-trace", "BT_TRACE_OFF", "kill", "Bluetooth reconnect trace in hmi.log"),
+                   ("hfp-drop", "HFP_DROP_ON", "enable", "drop phone HFP during a session"),
+                   ("si-seed", "SI_SEED_OFF", "kill", "consent list seed of the phone"),
+                   ("rg-sample", "RG_SAMPLE_ON", "enable", "route guidance diagnostic sample"),
+                   ("wldrv-trial", "WLDRV_TRIAL", "enable", "one trial start of the rx3 Wi-Fi driver"))
+# the files that a NEW install leaves in /mnt/persist/wlcp besides DEFAULT_ON_FRESH (for the default state of the flags)
+FRESH_EXTRA_FILES = ("ENABLED",)
+# every other file WL keeps in /mnt/persist/wlcp (a trailing * = a family: rotations, .new / .tmp / .lock of an atomic write)
+FLAGS_KNOWN = ("settings*",            # the settings app (wlcpd, the HMI package): settings, settings.new, settings.lock
+               "phones*",              # the phone list (wlcpd, airplayd, the HMI package)
+               "forget.pending*",      # forget requests (wlcpd, airplayd): forget.pending, .work, .new
+               "bt-last-phone*",       # the last iAP2 phone (bridge library)
+               "bt-local-addr*",       # the unit's Bluetooth address (bridge library, read by wlcp-guard)
+               "identity*",            # the per-car identity directory (wlcp-guard; identity.new while it is made)
+               "pairing*",             # airplayd's pairing directory
+               "airplayd-tune.conf*",  # airplayd's optional tuning overlay (tune_path)
+               "telnet-minutes",       # optional time limit of telnet on Wi-Fi (wlcp.sh)
+               "second-screen.conf*",  # the second screen (airplayd), written by the project that shows it
+               "ext-disabled.path",    # the path of another installer's switch file (written by that installer)
+               "gem.log*",             # output of the GEM buttons (wlcp.sh), gem.log and gem.log.1
+               "probe.log*",           # probe logs, deleted by logs-clear
+               "wifi-test.*")          # Wi-Fi test log and counter, deleted by logs-clear
+# safe, behaviour-relevant keys of the installed configs: (config, key, the daemon's default when the key is absent). Never an
+# address, MAC, key, SSID, passphrase, serial, identity or secret (test: FLAGS_CONF_DENY). The test checks each key and default
+# against the daemon's sources (airplayd/src/ap_conf.c, wlcpd/wlcp_conf.c and the commented defaults of the *.conf.example).
+# duck_mode is listed ONCE, from airplayd's tuning overlay (the file the GEM buttons "WL ducking: ..." edit; wlcp.sh duck): the
+# installed airplayd.conf never sets it (test), so the overlay's value, or "soft" when the line or the file is absent, is the mode
+# airplayd takes at its next start (duck_relay = no in airplayd.conf still means off).
+TUNE_PATH = PERSIST_DIR + "/airplayd-tune.conf"
+# the second screen's file (airplayd/IPC.md "Second screen"): written and removed by the project that shows it, never by this one
+SECOND_PATH = PERSIST_DIR + "/second-screen.conf"
+FLAGS_CONF = ((TUNE_PATH, "duck_mode", "soft"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "duck_soft_level", "25"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "duck_soft_max_ms", "20000"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "duck_relay", "yes"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "video_backend", "nvss"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "audio_sink", "none"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "mic_source", "none"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "iap2_session", "no"),
+              (SECOND_PATH, "alt_enable", "no"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "feature_view_areas", "no"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "hid_knob", "yes"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "keepalive_low_power", "yes"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "setup_gone_miss", "0"),
+              ("/mnt/app/wlcp/bt/airplayd.conf", "log_level", "2"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "wifi_source", "config"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "send_start_session", "no"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "session_port", "0"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "ident_route_guidance", "no"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "ident_dup_params", "yes"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "link_detect", "yes"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "language", "en"),
+              ("/mnt/app/wlcp/bt/wlcpd.conf", "log_level", "info"))
+FLAGS_CONF_DENY = re.compile(r"addr|mac|key|ssid|pass|serial|identity|psk|secret|token", re.I)
+# feature tokens: listed only when this tree's code has the feature. FEATURE_MARKERS names the code marker of each known token; the
+# test requires: token in FEATURES exactly when its marker is in the source.
+FEATURE_MARKERS = {"soft-duck": ("airplayd/src/ap_conf.c", "duck_mode")}
+FEATURES = ("soft-duck",)
+FLAGS_SHORT_MAX = 40
+
+
+def flag_rows():
+    """[(name, file name, sense, default state)] of every flag: the GEM switches, then the switch files without a button."""
+    fresh = set(DEFAULT_ON_FRESH) | set(FRESH_EXTRA_FILES)
+    rows = [(n, f, "enable" if n in INVERTED else "kill", SWITCH_SHORT[n]) for n, f, _ in SWITCHES] + list(FLAGS_NO_BUTTON)
+    return [(n, f, s, "on" if (f in fresh) == (s == "enable") else "off", t) for n, f, s, t in rows]
+
+
+def flags_file(version):
+    """bt/FLAGS (contract FLAGS 1) for VERSION: ASCII, LF, every field without "|" or a line break."""
+    recs = [("pkg", "wl", version)] + [("feature", t) for t in FEATURES] + [("dir", PERSIST_DIR)]
+    recs += [("flag", n, PERSIST_DIR + "/" + f, s, d, t) for n, f, s, d, t in flag_rows()]
+    recs += [("known", PERSIST_DIR + "/" + k) for k in FLAGS_KNOWN]
+    recs += [("conf", p, k, d) for p, k, d in FLAGS_CONF]
+    for r in recs:
+        for x in r:
+            if "|" in x or "\n" in x or "\r" in x:
+                die("flag list: a field holds | or a line break: %r" % (r,))
+        if r[0] == "flag" and len(r[5]) > FLAGS_SHORT_MAX:
+            die("flag list: short text of %s is longer than %d characters" % (r[1], FLAGS_SHORT_MAX))
+    text = "FLAGS 1\n" + "".join("|".join(r) + "\n" for r in recs)
+    text.encode("ascii")
+    return text
 
 
 def menu_entries(auto_fw=True, mac=False):
@@ -563,7 +687,7 @@ def esd_file(version, entries):
     def sc(name, label):
         return ['script', '    value   sys 1 0x0100 "%s%s.sh"' % (MENU_SCRIPT_DIR, name), '    label   "%s"' % label, '']
     out = ['#' * 91, '#',
-           '# GEM main -> %s: wireless CarPlay tests (VW MHI2 MU1161), on the SD card only.' % MENU_SCREEN,
+           '# GEM main -> %s: wireless CarPlay tests (VW MHI2 %s), on the SD card only.' % (MENU_SCREEN, FW.name),
            '# The screen name and its place under GEM main are those of M.I.B. - More Incredible Bash (MIBonk & MIB-Wiki, GPL):',
            '# the unit shows this file through the link engdefs/z_Launcher-sda0.esd that M.I.B. made when it first ran there.',
            '# This file is our own; none of M.I.B.\'s screens or files are on this card.',
@@ -590,7 +714,7 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
     out = pathlib.Path(out)
     if out.exists():
         die("output exists: %s" % out)
-    libdir = pathlib.Path(libdir) if libdir else PROJ / "prebuilt"
+    libdirs = [pathlib.Path(libdir)] if libdir else [PROJ / "prebuilt", FW.prebuilt]
     if stock is not None and not test_build:
         die("a different btstack pin is for test builds only")
     if (wlcpd_bin is not None or airplayd_bin is not None or bonjour_bin is not None or bridge_lib is not None
@@ -606,13 +730,16 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
 
     def pinned(pin, other, what):
         name, psha, psize = pin
-        data = pathlib.Path(other).read_bytes() if other is not None else (libdir / name).read_bytes()
+        data = pathlib.Path(other).read_bytes() if other is not None else next((d / name for d in libdirs if (d / name).is_file()), libdirs[0] / name).read_bytes()
         if other is None and (sha256(data) != psha or len(data) != psize):
-            die("prebuilt/%s is not the pinned %s (rebuild it and update the pin on purpose)" % (name, what))
+            die("prebuilt %s is not the pinned %s (rebuild it and update the pin on purpose)" % (name, what))
         return data
 
     wrapper = (PROJ / "unit/btstack.wrapper.sh").read_bytes()
     lib = pinned(PINNED_BRIDGE_LIB, bridge_lib, "bridge library")
+    if bridge_lib is None:
+        FW.check_headers()
+        FW.check_library(lib, PINNED_BRIDGE_LIB[0])
     conf = wlcpd_conf_bytes(wlcpd_tpl)
     wd = pinned(PINNED_WLCPD, wlcpd_bin, "daemon")
     aconf, bconf = rx_confs(airplayd_tpl)
@@ -635,6 +762,9 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
         items.append(("RX_FW", "bt/wlcp-fw.sh", fw_script()))
     if start_target is not None:
         items.append(("MAC_CONF", "bt/wlcpd-mac.conf", start_target_overlay(start_target, conf)))
+    version = BASE_VERSION + "-" + stamp(test_build) + ("-test" if test_build else "")
+    # the flag list (contract FLAGS 1): installed as /mnt/app/wlcp/bt/FLAGS like every other bt/ row, verified the same way
+    items.append(("FLAGS", FLAGS_REL, flags_file(version).encode("ascii")))
     rows = [(k, sha256(d), len(d), rel) for k, rel, d in items]
     files = dict((rel, d) for _, rel, d in items)
     uap_rows = []
@@ -659,13 +789,12 @@ def generate(out, stock=None, test_build=False, libdir=None, wlcpd_tpl=None, wlc
     sw = "\n".join("%s %s %s" % (n, f, "on" if n in INVERTED else "off") for n, f, _ in SWITCHES)
     menu_text = esd_file("@@", entries) + "".join(n + a + l for n, a, l in entries)
     build_id = sha256((manifest + uaptext + tpl + sw + menu_text + MENU_SCRIPT).encode())[:8]
-    version = BASE_VERSION + "-" + stamp(test_build) + ("-test" if test_build else "")
     subs = {"@@WLCP_VERSION@@": version, "@@WLCP_BUILD@@": build_id, "@@MANIFEST@@": manifest, "@@SELFTEST_SHA@@": sha256(selftest),
             "@@SELFTEST_SIZE@@": str(len(selftest)), "@@HASHMAP@@": hashmap,
             "@@STOCK_BT_SHA@@": st_sha256, "@@STOCK_BT_SIZE@@": str(st_size), "@@WLCPD_UAP@@": uaptext,
             "@@SWITCHES@@": sw, "@@DEFAULT_ON_FRESH@@": " ".join(DEFAULT_ON_FRESH), "@@DEFAULT_ON_UPDATE@@": " ".join(DEFAULT_ON_UPDATE),
-            "@@OBSOLETE_SWITCH_FILES@@": " ".join(OBSOLETE_SWITCH_FILES),
-            "@@ID_AWK@@": m.group(0)}
+            "@@OBSOLETE_SWITCH_FILES@@": " ".join(OBSOLETE_SWITCH_FILES), "@@OLD_DEFAULT_FILES@@": " ".join(OLD_DEFAULT_FILES),
+            "@@ID_AWK@@": m.group(0), "@@FIRMWARE@@": FW.name}
     for k, v in subs.items():
         if k not in tpl:
             die("template lacks " + k)

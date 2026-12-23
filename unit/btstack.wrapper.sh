@@ -5,8 +5,8 @@
 # process name), always with "exec" and the original arguments.
 #
 # DEFAULT OFF: it does anything at all (log, guard, preload) only while /mnt/persist/wlcp/ENABLED exists (the WL install creates it
-# as its last step, the uninstall deletes it first) and neither /mnt/persist/pmcp/DISABLED (read only: the kill switch of the AID
-# project's rescue card) nor /mnt/persist/wlcp/BT_DISABLED (written by the wlcp rescue card) exists. Without ENABLED, or when
+# as its last step, the uninstall deletes it first) and neither the switch file of another installer
+# (its path is in /mnt/persist/wlcp/ext-disabled.path, see ext_off) nor /mnt/persist/wlcp/BT_DISABLED (written by the wlcp rescue card) exists. Without ENABLED, or when
 # /ramdisk/wlcp cannot be made, the factory btstack starts with an untouched environment and nothing is written.
 #
 # With ENABLED: btstack starts with the bridge library bt/libwlcp_bthook_bridge.so preloaded (WLCP_BTHOOK=bridge; the library checks
@@ -44,7 +44,7 @@ BT=/mnt/app/wlcp/bt
 REAL=$BT/real/btstack
 LIB=$BT/libwlcp_bthook_bridge.so
 P=/mnt/persist/wlcp
-AID_OFF=/mnt/persist/pmcp/DISABLED
+EXT_PATH=$P/ext-disabled.path
 R=/ramdisk/wlcp
 LOGD=/mnt/ota/wlcp/logs
 LOGOK=$R/log-space-ok
@@ -62,8 +62,17 @@ WD_MINE=$R/wlcpd.started
 if test ! -x "$REAL"; then
     exit 127
 fi
+# ext_off: another installer switched WL off: EXT_PATH holds one line, the path of its switch file, and that file exists. EXT_PATH is
+# read only here, never made or deleted. No EXT_PATH: no such switch; one without a plain absolute path (empty, not
+# readable, a carriage return or any character but A-Za-z0-9/._-): off.
+ext_off() {
+    test -e $EXT_PATH || return 1
+    EXT_F=
+    { read EXT_F < $EXT_PATH; } 2>/dev/null
+    case "$EXT_F" in *[!A-Za-z0-9/._-]*) return 0 ;; /*) test -e "$EXT_F" ;; *) return 0 ;; esac
+}
 # factory start, untouched environment, nothing written
-if test ! -e $P/ENABLED || test -e $AID_OFF || test -e $P/BT_DISABLED; then
+if test ! -e $P/ENABLED || ext_off || test -e $P/BT_DISABLED; then
     exec "$REAL" "$@"
 fi
 if test ! -d $R; then mkdir -p $R 2>/dev/null; fi
@@ -82,7 +91,7 @@ if test ! -e $LOGOK && test -d $LOGD; then
         WS_P=$WS_W
     done
     set +f
-    if test -n "$WS_V" && test "$WS_V" -ge $LFLOOR; then { : > $LOGOK; } 2>/dev/null; fi
+    if test -n "$WS_V" && test "$WS_V" -ge $LFLOOR; then ( : > $LOGOK ) 2>/dev/null; fi
 fi
 # one line into the wrapper log while LOGOK exists; at 4 KB it becomes bt-wrapper.log.1 (the positional parameters stay: the
 # work is in a subshell; an existing log whose size cannot be read, e.g. no usable ls, is not appended to: the cap must hold)
@@ -153,7 +162,8 @@ if test $USE = yes; then
     test -n "$GD_LV" && ! kill -0 $GD_LV 2>/dev/null && GD_LV=
     if test -n "$GD_LV"; then
         rm -f $GD_STOP 2>/dev/null
-        { echo v=1; echo seq=$((N + 9000)); echo from=bt; } > $R/reset.request 2>/dev/null
+        # written beside and renamed, so the guard never reads half of it (its own .new name: the button and the HMI use reset.request.new)
+        { echo v=1; echo seq=$((N + 9000)); echo from=bt; } > $R/reset.request.bt 2>/dev/null && mv -f $R/reset.request.bt $R/reset.request 2>/dev/null
         logline "wlcp-bt: hooked start $((N + 1)): wlcp-guard pid $GD_LV of an earlier start still runs: kept, asked to start its daemons again (reset.request); btstack starts with the bridge library"
     else
     rm -f $WD_MINE $GD_STOP 2>/dev/null
