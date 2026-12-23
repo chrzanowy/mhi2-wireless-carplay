@@ -32,6 +32,12 @@ UxPlay (LGPL-2.1-or-later)
 airplayd/src/timing.c is ported from UxPlay lib/raop_ntp.c (https://github.com/FDH2/UxPlay; Copyright (c) 2019 dsafa22 and 2014
 Joakim Plate, modified by Florian Draschbacher) and stays under the LGPL-2.1-or-later. The licence text is airplayd/LICENSES/LGPL-2.1.txt.
 
+Firmware profiles
+-----------------
+MU1367: tomasz-twardzicki ported this receiver to the MU1367 first (https://github.com/tomasz-twardzicki/MHI2-Carplay-Maps,
+GPL-3.0). firmware/MU1367 was made from the firmware with the tools of this repository and agrees with that port; details in
+firmware/README.md.
+
 Bundled libraries
 -----------------
     libsodium   ISC             pairing/vendor/libsodium-LICENSE

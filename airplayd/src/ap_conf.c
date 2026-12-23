@@ -152,6 +152,7 @@ static const key_def KEYS[] = {
     {"alt_width_mm", DU(alt, width_mm, 1, 2000)},
     {"alt_height_mm", DU(alt, height_mm, 1, 2000)},
     {"alt_fps", DU(alt, fps, 1, 60)},
+    {"aid_scale_path", S(aid_scale_path)},
     {"alt_primary_input", DU(alt, primary_input, 0, 255)},
     {"alt_features", DU(alt, features, 0, 255)},
     {"alt_safe_x", DU(alt, safe_x, 0, 4096)},
@@ -354,6 +355,8 @@ void ap_conf_defaults(ap_conf *c)
     c->alt.safe_h = 340;
     c->alt.primary_input = 3;
     c->alt.features = 0x02;
+    strcpy(c->aid_scale_path, "/mnt/persist/pmcp/AID_SCALE_CP"); /* aidscale.h AIDSCALE_DEFAULT_PATH */
+    c->aid_scale_pct = 100;
     c->ctl_port = 57344;
 #ifdef __QNX__
     strcpy(c->video_backend, "nvss");

@@ -45,7 +45,7 @@
 #             wlcpd; one test, no fork per round).
 #             /ramdisk/wlcp/wlcp-guard.err (v=1, code=E_LATCHED|E_STUCK, detail=<daemon>) while airplayd or wlcp-bonjour is
 #             latched or stuck, for wlcpd's status file; removed when that is over
-#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi (.new + rename) or bt (the btstack wrapper at a
+#   reset     /ramdisk/wlcp/reset.request (lines v=1, seq=<n>, from=gem|hmi (.new + rename) or bt (.bt + rename; the wrapper at a
 #             hooked restart that finds this guard alive)): stop the three daemons
 #             (SIGTERM, wait, SIGKILL), clear every latch and backoff, delete the HMI session file (airplayd is not running then),
 #             start them again; the answer is /ramdisk/wlcp/reset.result (v=1, seq, result=ok, started=...). Bluetooth and btstack
@@ -110,7 +110,7 @@
 #             wlcp-guard.pidin and ended after PIDIN_MAX rounds; a list that cannot be read (no pidin, a failure, no answer, or a
 #             list without this guard's own pid) is UNKNOWN: nothing is started on it, one log line.
 # Files (all in /ramdisk/wlcp): wlcp-guard.pid (one instance), wlcp-guard.state (one line per daemon: pid, starts, latched),
-# wlcp-guard.stop, <name>.started, reset.request,
+# wlcp-guard.stop, <name>.started, reset.request (+ .cur while it is read),
 # reset.result, hmi-hint, wlcp-guard.pidin, app-state, dnsmasq-auth (+ .pidin, .orig, .restarting); outside it only the one line
 # in /tmp/dnsmasq.sdis.conf. Unit shell: no printf, tr, cut, rmdir; time is counted in rounds of one "sleep 1" (a
 # round is at least one second, so the 10-minute window of the latch is at least 10 minutes; a sleep that fails is retried and the
@@ -355,7 +355,7 @@ g_appstate() {
 g_btclient() {
     case "$S_AC" in
         on) test -e $BTC && return 0
-            { : > $BTC; } 2>/dev/null && glog "settings: auto_connect=on: BT_CLIENT_ON written (the bridge library reads it at the next start of btstack)" ;;
+            ( : > $BTC ) 2>/dev/null && glog "settings: auto_connect=on: BT_CLIENT_ON written (the bridge library reads it at the next start of btstack)" ;;
         off) test -e $BTC || return 0
             rm -f $BTC 2>/dev/null && glog "settings: auto_connect=off: BT_CLIENT_ON removed (read at the next start of btstack)" ;;
     esac
@@ -1293,7 +1293,7 @@ da_scan() {
 # is gone when read back (the include rewritten meanwhile, e.g. by the connection manager: left as that writer made it)
 da_write() {
     rm -f $DAO 2>/dev/null
-    if test -e $SDISF; then cp $SDISF $DAO 2>/dev/null || return 1; else { : > $DAO; } 2>/dev/null || return 1; fi
+    if test -e $SDISF; then cp $SDISF $DAO 2>/dev/null || return 1; else ( : > $DAO ) 2>/dev/null || return 1; fi
     if ! { { test -z "$DA_NOLF" || echo; echo "$DA_LINE"; } >> $SDISF; } 2>/dev/null; then da_restore; return 1; fi
     da_scan && test -n "$DA_HAS" && return 0
     return 2
@@ -1748,7 +1748,7 @@ g_finish() {
         _f_s=$?
         case $_f_s in
             126|127)
-                { : > $FWSTOP; } 2>/dev/null
+                ( : > $FWSTOP ) 2>/dev/null
                 glog "wlcp-fw.sh close could not run (exit status $_f_s: $FWS or $FW_SH is missing): fw-watch.stop written; a watcher whose script is gone closes the firewall itself" ;;
             *) glog "hotspot firewall closed by wlcp-fw.sh close (exit status $_f_s; the details are in fw-watch.log)" ;;
         esac
@@ -1765,21 +1765,26 @@ g_finish() {
 
 # g_reset: the reset request (button or HMI package)
 # A request file that cannot be removed is handled once: while it stays, the same seq is ignored (one log line), no restart storm.
+# The request is renamed to .cur before it is read: one that arrives meanwhile is a new file, handled in the next round, never deleted
+# unread. When the rename fails (or .cur is a directory, into which mv would move it) it is read and deleted where it is. A .cur left
+# by a guard killed here is only overwritten by the next request.
 g_reset() {
     _r_seq=0
     _r_from=other
-    if test -f $RESETF && test -r $RESETF; then
+    _r_f=$RESETF
+    test -f $RESETF && test ! -d $RESETF.cur && mv -f $RESETF $RESETF.cur 2>/dev/null && _r_f=$RESETF.cur
+    if test -f $_r_f && test -r $_r_f; then
         while read _r_l; do
             case "$_r_l" in
                 seq=*) _r_seq=${_r_l#seq=} ;;
                 from=*) _r_from=${_r_l#from=} ;;
             esac
-        done < $RESETF
+        done < $_r_f
     fi
     case "$_r_seq" in ""|*[!0-9]*) _r_seq=0 ;; esac
     case "$_r_from" in gem|hmi|bt) ;; *) _r_from=other ;; esac
-    rm -f $RESETF 2>/dev/null
-    if test -e $RESETF; then
+    rm -f $_r_f 2>/dev/null
+    if test -e $_r_f; then
         test "$_r_seq" = "$RS_BAD" && return 0
         RS_BAD=$_r_seq
         glog "reset.request (seq $_r_seq) cannot be removed: handled this once; while it stays, a request with seq $_r_seq is ignored"
@@ -1866,7 +1871,7 @@ g_lspace() {
     done
     set +f
     if test -d $LOGD && test -n "$_l_v" && test "$_l_v" -ge $LFLOOR; then
-        test -e $LOGOK || { : > $LOGOK; } 2>/dev/null
+        test -e $LOGOK || ( : > $LOGOK ) 2>/dev/null
     else
         test -e $LOGOK && rm -f $LOGOK 2>/dev/null
     fi

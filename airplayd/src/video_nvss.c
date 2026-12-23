@@ -47,6 +47,7 @@
 #endif
 
 #include "tlog.h"
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 typedef int (*f_kdinit)(void);
@@ -174,13 +175,6 @@ static int load(vnvss *v)
     return 0;
 }
 
-static uint64_t ms_now(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* 1 when the earlier dmdt has ended (or there is none) */
 static int dmdt_reap(vnvss *v)
 {
@@ -199,7 +193,7 @@ static void timed(vnvss *v, unsigned bit, const char *call, uint64_t start)
     if (v->timed & bit)
         return;
     v->timed |= bit;
-    tlog(WL_INFO, "video nvss: %s took %llu ms (first call, logged once)", call, (unsigned long long)(ms_now() - start));
+    tlog(WL_INFO, "video nvss: %s took %llu ms (first call, logged once)", call, (unsigned long long)(wl_mono_ms() - start));
 }
 
 /* "dmdt A B [C]" without a shell; waits at most DMDT_WAIT_MS. Returns the pid of a dmdt still running (0 = ended or not
@@ -263,7 +257,7 @@ static pid_t dmdt_spawn_wait(const video_nvss_cfg *c, const char *a1, unsigned a
         tlog(WL_WARN, "video nvss: dmdt %s %s not started (error %d)", a1, s2, r);
         return 0;
     }
-    end = ms_now() + DMDT_WAIT_MS;
+    end = wl_mono_ms() + DMDT_WAIT_MS;
     for (;;) {
         pid_t w = waitpid(pid, &st, WNOHANG);
         if (w == pid || (w < 0 && errno != EINTR)) {
@@ -271,7 +265,7 @@ static pid_t dmdt_spawn_wait(const video_nvss_cfg *c, const char *a1, unsigned a
                      w == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
             return 0;
         }
-        if (ms_now() >= end) {
+        if (wl_mono_ms() >= end) {
             tlog(WL_WARN, "video nvss: dmdt %s %s still runs after %d ms, reaped later", a1, s2, DMDT_WAIT_MS);
             return pid;
         }
@@ -342,7 +336,7 @@ static int vn_open(video_sink *s, const video_format *f)
     if (load(v))
         return VS_ERR;
     if (!v->kd) {
-        uint64_t t0 = ms_now();
+        uint64_t t0 = wl_mono_ms();
         rc = v->kd_init();
         timed(v, T_INIT, "kdInitializeNV", t0);
         if (rc) {
@@ -360,7 +354,7 @@ static int vn_open(video_sink *s, const video_format *f)
     u = 8;
     memcpy(params + 12, &u, 4);
     {
-        uint64_t t0 = ms_now();
+        uint64_t t0 = wl_mono_ms();
         rc = v->open(&v->h, params);
         timed(v, T_OPEN, "NvSSVideoOpen", t0);
     }
@@ -423,12 +417,12 @@ static int vn_decode(video_sink *s, const uint8_t *p, size_t n, int config)
     d.p = p;
     d.len = (uint32_t)n;
     d.picture = config ? 0 : 1;
-    start = ms_now();
+    start = wl_mono_ms();
     for (;;) {
         rc = v->decode(v->h, &d, 1000u / fps);
         if ((unsigned)rc != NV_RETRY)
             break;
-        if (ms_now() - start >= NV_RETRY_BUDGET_MS)
+        if (wl_mono_ms() - start >= NV_RETRY_BUDGET_MS)
             return config ? rc : VS_BACKLOG; /* still busy at the end of the budget: the picture was not taken */
         {
             struct timespec ts = {0, 10000000L};
@@ -475,7 +469,7 @@ static void vn_close(video_sink *s, const char *why)
             attr_check(v, "NvSSVideoSetAttribs");
         }
         {
-            uint64_t t0 = ms_now();
+            uint64_t t0 = wl_mono_ms();
             unsigned rc = (unsigned)v->close(v->h);
             timed(v, T_CLOSE, "NvSSVideoClose", t0);
             tlog(WL_INFO, "video nvss: decoder closed (%s) -> 0x%x", why ? why : "-", rc);
@@ -494,7 +488,7 @@ static void vn_release(video_sink *s)
     vnvss *v = (vnvss *)s;
     vn_close(s, "stream end");
     if (v->kd) {
-        uint64_t t0 = ms_now();
+        uint64_t t0 = wl_mono_ms();
         v->kd_term();
         timed(v, T_TERM, "kdTerminateNV", t0);
         v->kd = 0;
@@ -514,8 +508,8 @@ static void vn_destroy(video_sink *s)
     vnvss *v = (vnvss *)s;
     uint64_t end;
     vn_release(s);
-    end = ms_now() + DMDT_FLUSH_MS; /* the context restore must not be lost at exit: bounded */
-    while (v->dqn && ms_now() < end) {
+    end = wl_mono_ms() + DMDT_FLUSH_MS; /* the context restore must not be lost at exit: bounded */
+    while (v->dqn && wl_mono_ms() < end) {
         struct timespec ts = {0, 10000000L};
         dmdt_pump(v);
         if (v->dqn)

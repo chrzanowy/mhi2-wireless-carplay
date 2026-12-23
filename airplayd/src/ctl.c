@@ -295,7 +295,7 @@ const char *ctl_exec(ap_ctl *t, char *cmd, char *reply, size_t cap)
         media_status(t->m, reply, cap);
         l = strlen(reply);
         if (l + 1 < cap)
-            snprintf(reply + l, cap - l, " night=%s", nm < 0 ? "?" : nm ? "1" : "0");
+            snprintf(reply + l, cap - l, " night=%s aidscale=%u", nm < 0 ? "?" : nm ? "1" : "0", t->c->aid_scale_pct);
         return reply;
     }
     if (!strcmp(w[0], "forget")) { /* from wlcpd (settings app): the pairing of a phone removed from the car's Bluetooth */

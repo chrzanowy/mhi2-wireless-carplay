@@ -96,6 +96,9 @@ typedef struct {
     int night_mode, right_hand_drive, keepalive_low_power, keepalive_stats_as_body, info_pk, hevc, audio_disable;
     int hid_touch, hid_knob, hid_media, hid_telephony;
     ap_display_conf main, alt;
+    /* AID map scale (aidscale.h, IPC.md "AID map scale"): the CP settings file read once at start; "" = off (always 100 %) */
+    char aid_scale_path[AP_PATH_MAX];
+    unsigned aid_scale_pct;         /* not a key: the percent in force (100, 90, 80), set by aidscale_apply */
     /* media (milestone 2): main screen */
     char video_backend[8];          /* nvss | file | none */
     char video_file[AP_PATH_MAX], video_kd_lib[AP_PATH_MAX], video_nvss_lib[AP_PATH_MAX], video_dmdt_path[AP_PATH_MAX];

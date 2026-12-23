@@ -3,11 +3,11 @@
 #include "wlcp_btphone.h"
 
 #include <ctype.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
+
+#include "wl_file.h"
 
 static int hexv(int ch)
 {
@@ -78,7 +78,7 @@ int wlcp_btphone_write(const char *path, const char *bt, const char *id, uint64_
                        const uint8_t *mac)
 {
     char tmp[260], line[224], wts[40] = "", ms[32] = "";
-    int n, fd;
+    int n, bad;
     if (!path || !*path || strlen(path) + 5 > sizeof tmp)
         return -1;
     if (wifi_ts_ms)
@@ -93,23 +93,9 @@ int wlcp_btphone_write(const char *path, const char *bt, const char *id, uint64_
         return -1;
     }
     tmp_path(path, tmp, sizeof tmp);
-    unlink(tmp);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    if (fd < 0)
-        return -1;
-    fchmod(fd, 0600); /* regardless of the umask */
-    if (write(fd, line, (size_t)n) != n) {
-        memset(line, 0, sizeof line);
-        close(fd);
-        unlink(tmp);
-        return -1;
-    }
+    bad = wl_file_replace_via(tmp, path, line, (size_t)n, 0600, WL_FILE_NOSYNC);
     memset(line, 0, sizeof line);
-    if (close(fd) || rename(tmp, path)) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
+    return bad;
 }
 
 void wlcp_btphone_remove(const char *path)

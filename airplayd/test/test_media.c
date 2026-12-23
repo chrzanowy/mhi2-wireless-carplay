@@ -1699,6 +1699,8 @@ static void hmi_tests(void)
     CHECK(h.writes == 1, "unchanged: no rewrite before the refresh time");
     hmi_tick(&h, 1100);
     CHECK(h.writes == 2 && hmi_timeout_ms(&h, 1100) == 1000, "heartbeat rewrite after refresh_ms");
+    hmi_tick(&h, 1098); /* a round's clock read before the write (media.c publishes with a fresh one) */
+    CHECK(h.writes == 2 && hmi_timeout_ms(&h, 1098) == 1002, "a tick older than the last write: no rewrite (no wrap)");
     hmi_publish(&h, HMI_UP, NULL, NULL, NULL, 1200);
     CHECK(h.writes == 3 && file_has(sp, "state=up\n") && file_has(sp, "bt=AA:BB:CC:DD:EE:FF"), "up written at once");
     CHECK(hmi_poll_request(&h) == HMI_REQ_NONE, "no request file");
@@ -1892,6 +1894,8 @@ static void hmi_audio_tests(void)
     CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 2 want phone on\n") && hau_none(fd), "only the changed kind (%s)", got);
     hmi_audio_tick(&a, 1200);
     CHECK(hau_none(fd) && hmi_audio_timeout_ms(&a, 1200) == 100, "no refresh before refresh_ms");
+    hmi_audio_tick(&a, 298); /* a round's clock read before the datagram (media.c sends with a fresh one) */
+    CHECK(hau_none(fd) && hmi_audio_timeout_ms(&a, 298) == 1002, "a tick older than the last datagram: no refresh (no wrap)");
     hmi_audio_tick(&a, 1300);
     CHECK(!hau_recv(fd, got, sizeof got) && !strcmp(got, "WLAUDIO 1 3 wants media,phone\n"), "refresh: the whole set (%s)", got);
     CHECK(hmi_audio_granted(&a, "phone", "2") == 0 && a.granted == HA_PHONE && !strcmp(a.grant_seq, "2"), "grant recorded");
@@ -3681,6 +3685,56 @@ static void lat_feed(ap_media *m, ap_session *ss, ap_stream *st, const h264_stre
     m->cb.stream_data(m->cb.ctx, ss, st, b, n);
     free(b);
 }
+/* data queued while the cluster thread was in its tick: it handles the item with a clock read before the item was stamped, and
+ * must not take it for old data (a difference that wraps would drop the frame and request a keyframe) */
+static void stale_newer_stamp_tests(void)
+{
+    static ap_conf c;
+    static ap_media m;
+    static ap_session ss;
+    ap_stream alt;
+    screen_dir d;
+    char err[200];
+    unsigned long long stale;
+    size_t i;
+    int k, hits = 0;
+    media_conf(&c, "newer");
+    c.queue_max_age_ms = 5000; /* nothing here really waits that long */
+    c.cluster_enable = 1;
+    c.alt.enable = 1;
+    c.cluster_create_ring = 1;
+    snprintf(c.cluster_src_dir, sizeof c.cluster_src_dir, "%s/newer-src", g_dir);
+    snprintf(c.cluster_ring_path, sizeof c.cluster_ring_path, "%s/newer-ring.bin", g_dir);
+    snprintf(c.cluster_idr_path, sizeof c.cluster_idr_path, "%s/newer-idr", g_dir);
+    mkdir(c.cluster_src_dir, 0700);
+    CHECK(media_init(&m, &c, err, sizeof err) == 0 && m.cw.started && media_settle(&m, 2000) == 0, "media for the newer-stamp test (%s)", err);
+    memset(&ss, 0, sizeof ss);
+    memset(&alt, 0, sizeof alt);
+    alt.type = AP_ST_ALT_SCREEN;
+    memcpy(alt.read_key, KEY, 32);
+    m.cb.stream_connected(m.cb.ctx, &ss, &alt);
+    screen_dir_init(&d, KEY);
+    lat_feed(&m, &ss, &alt, &g_h, &d, 0);
+    CHECK(media_settle(&m, 2000) == 0, "newer stamp: 111 connected");
+    c.test_hooks = 1;
+    strcpy(c.test_stall_thread, "cluster");
+    __atomic_store_n(&m.stall_done[1], 1, __ATOMIC_SEQ_CST);
+    c.test_stall_ms = 60;
+    for (i = 1; i <= 5; i++) {
+        __atomic_store_n(&m.stall_done[1], 0, __ATOMIC_SEQ_CST); /* the next tick takes 60 ms */
+        for (k = 0; k < 1000 && !__atomic_load_n(&m.stall_done[1], __ATOMIC_SEQ_CST); k++)
+            ms_sleep(1);
+        hits += __atomic_load_n(&m.stall_done[1], __ATOMIC_SEQ_CST);
+        lat_feed(&m, &ss, &alt, &g_h, &d, i);
+        CHECK(media_settle(&m, 2000) == 0, "newer stamp: frame %u taken", (unsigned)i);
+    }
+    mw_lock(&m.cw);
+    stale = m.cpub.stale;
+    mw_unlock(&m.cw);
+    CHECK(hits == 5 && stale == 0, "data stamped after the thread's clock is not stale (%d slow ticks, %llu stale)", hits, stale);
+    m.cb.stream_teardown(m.cb.ctx, &ss, &alt);
+    media_free(&m);
+}
 static int lat_field(const char *t, const char *name, unsigned v[5])
 {
     const char *p = t ? strstr(t, name) : NULL;
@@ -3753,6 +3807,11 @@ static void latency_tests(void)
     media_note_touch_down(&m, ap_now_ns());
     mw_lock(&m.vw);
     CHECK(m.vpub.touch_t0_ns == 0, "touch-down within 250 ms of screen data: not timed");
+    mw_unlock(&m.vw);
+    media_note_touch_down(&m, m.v_last_data_ns - 1000000u); /* the round's clock, read before the data of the same round */
+    mw_lock(&m.vw);
+    CHECK(m.vpub.touch_t0_ns == 0, "touch-down with a clock older than the screen data: not timed (no wrap)");
+    m.vpub.touch_t0_ns = 0;
     mw_unlock(&m.vw);
     ms_sleep(300);
     media_note_touch_down(&m, ap_now_ns());
@@ -4186,6 +4245,76 @@ static int file_is(const char *path, const char *text)
     return r;
 }
 
+/* the file cannot be written or removed (a full or read-only ramdisk): tried again every refresh_ms, never a busy loop */
+static void hmi_retry_tests(void)
+{
+    hmi_ipc h;
+    char sp[400], tmp[420], hp[400], in[420], lp[600], *a, *b;
+    struct stat sb;
+    int i;
+    snprintf(sp, sizeof sp, "%s/retry/hmi/session", g_dir);
+    snprintf(tmp, sizeof tmp, "%s.new", sp);
+    snprintf(hp, sizeof hp, "%s/retry/hint", g_dir);
+    snprintf(lp, sizeof lp, "%s/media.log", g_dir);
+    /* a session shown, no write works (a directory is where the temporary file goes) */
+    hmi_init(&h, sp, "", 1000);
+    CHECK(mkdir(tmp, 0755) == 0, "retry: writes blocked");
+    hmi_new_id(&h, 1);
+    CHECK(hmi_publish(&h, HMI_OFFERED, "P", "aa:bb:cc:dd:ee:ff", NULL, 100) == -1 && hmi_timeout_ms(&h, 100) == 1000,
+          "failed first write: the next try after refresh_ms, not at once (%d)", hmi_timeout_ms(&h, 100));
+    a = log_text(lp);
+    for (i = 0; i < 1000; i++)
+        hmi_tick(&h, 101 + (uint64_t)i);
+    CHECK(h.write_errors == 2 && hmi_timeout_ms(&h, 1100) == 1000, "1000 rounds in one second: one more try (%u)", h.write_errors);
+    b = log_text(lp);
+    CHECK(a && b && !strcmp(a, b), "retry: failures at the refresh are not logged one by one");
+    free(a);
+    free(b);
+    rmdir(tmp);
+    hmi_tick(&h, 2100);
+    CHECK(file_has(sp, "state=offered\n"), "writable again: the file is there at the next try");
+    /* the directory goes away (ramdisk cleaned): made again by the same write */
+    {
+        char hd[420];
+        unsigned we = h.write_errors;
+        snprintf(hd, sizeof hd, "%s/retry/hmi", g_dir);
+        remove(sp);
+        CHECK(rmdir(hd) == 0, "retry: directory gone");
+        hmi_tick(&h, 3100);
+        CHECK(file_has(sp, "state=offered\n") && h.write_errors == we, "directory gone: made again, the file written, no error counted");
+    }
+    /* the session ends and its file cannot be removed (a directory with an entry stands in for it) */
+    remove(sp);
+    snprintf(in, sizeof in, "%s/x", sp);
+    mkdir(sp, 0755);
+    put(in, "x");
+    hmi_clear(&h);
+    CHECK(h.state == HMI_NONE && hmi_timeout_ms(&h, 2200) == 0, "file not removed at the session end: looked at again");
+    hmi_tick(&h, 2200);
+    CHECK(stat(sp, &sb) == 0 && hmi_timeout_ms(&h, 2200) == 1000, "still not removed: next try after refresh_ms");
+    remove(in);
+    rmdir(sp);
+    put(sp, "v=1\n");
+    hmi_tick(&h, 3200);
+    CHECK(stat(sp, &sb) != 0 && hmi_timeout_ms(&h, 3200) == -1, "removed at the next try, then nothing to do");
+    /* without a session: the hint file's write */
+    hmi_set_hint_path(&h, hp);
+    put(hp, "hotspot=want\n");
+    mkdir(tmp, 0755);
+    hmi_tick(&h, 4000);
+    CHECK(stat(sp, &sb) != 0 && hmi_timeout_ms(&h, 4000) == 1000, "hint write failed: next try after refresh_ms");
+    rmdir(tmp);
+    hmi_tick(&h, 5000);
+    CHECK(file_is(sp, "v=1\nhotspot=want\n"), "hint write done at the next try");
+    hmi_close(&h);
+    remove(hp);
+    /* no session path: the part is off, also with a session */
+    hmi_init(&h, "", "", 1000);
+    hmi_new_id(&h, 2);
+    CHECK(hmi_publish(&h, HMI_UP, "P", "", NULL, 100) == 0 && hmi_timeout_ms(&h, 100) == -1, "no session path: no timer (%d)",
+          hmi_timeout_ms(&h, 100));
+}
+
 static void hint_tests(void)
 {
     hmi_ipc h;
@@ -4205,7 +4334,7 @@ static void hint_tests(void)
     hmi_tick(&h, 600);
     CHECK(stat(sp, &sb) != 0, "not read before refresh_ms");
     hmi_tick(&h, 1100);
-    CHECK(file_is(sp, "v=1\nhotspot=want\n") && h.hint_file, "hint without a session: a file v=1 + hotspot=want, no id");
+    CHECK(file_is(sp, "v=1\nhotspot=want\n") && h.on_disk, "hint without a session: a file v=1 + hotspot=want, no id");
     w = h.writes;
     hmi_tick(&h, 2100);
     CHECK(h.writes == w + 1 && file_is(sp, "v=1\nhotspot=want\n"), "refreshed every refresh_ms");
@@ -4214,7 +4343,7 @@ static void hint_tests(void)
     CHECK(file_is(sp, "v=1\nhotspot=want\n") && h.hint_ignored == 2, "other lines ignored (%u), hotspot=want (CRLF) taken", h.hint_ignored);
     put(hp, "foo=bar\nhotspot=no\n");
     hmi_tick(&h, 4100);
-    CHECK(stat(sp, &sb) != 0 && !h.hint_file, "no hotspot=want: the file without a session removed");
+    CHECK(stat(sp, &sb) != 0 && !h.on_disk, "no hotspot=want: the file without a session removed");
     memset(big, 'x', sizeof big);
     memcpy(big, "hotspot=want\n", 13);
     big[300] = 0;
@@ -4280,6 +4409,7 @@ int main(int argc, char **argv)
     modes_tests();
     hmi_tests();
     hint_tests();
+    hmi_retry_tests();
     hmi_audio_tests();
     softduck_unit_tests();
     softduck_media_tests();
@@ -4295,6 +4425,7 @@ int main(int argc, char **argv)
         stale_tests();
         open_wait_tests();
         audio_stat_text_tests();
+        stale_newer_stamp_tests();
         latency_tests();
         tick_release_tests();
         exit_tests();

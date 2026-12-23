@@ -45,9 +45,8 @@ public final class WlRuntime implements Runnable {
 
     static final long POLL_MS = 500L;
     static final long STALE_MS = 15000L;
-    /** The poll clock (now()) is built from the wall clock (CDC has no monotonic one): a step outside 0..JUMP_MS between two
-     *  polls is a clock change (time sync, the user setting the clock), counted as POLL_MS (review M3: a jump forward read as
-     *  a stale session ended everything; a jump back stopped the timers). */
+    /** The poll clock (MonoClock): a step outside 0..JUMP_MS between two polls is a clock change, counted as POLL_MS (review
+     *  M3: a jump forward read as a stale session ended everything; a jump back stopped the timers). */
     static final long JUMP_MS = 10000L;
     /** The trusted-list reads (bt-trusted, the delete watch) start this long after the phone module's Bluetooth target was
      *  first seen: margin for the phone module's own start (review 2026-11-29 F1). */
@@ -94,8 +93,12 @@ public final class WlRuntime implements Runnable {
      *  step stays at POLL_MS (supervisor 2026-12-17: a full step per touch was too much) */
     private boolean kickFast;
     private long fullAt = -1L;           // poll thread: wall time of the last full step
-    private long wallLast = -1L;         // poll thread: now()
-    private long mono;
+    private final MonoClock pollClock = new MonoClock(JUMP_MS, POLL_MS) {   // read by the poll thread only
+        void changed(long ms) {
+            log(new StringBuffer("clock changed by ").append(ms / 1000L).append(" s: counted as ").append(POLL_MS)
+                    .append(" ms").toString());
+        }
+    };
     /** poll thread: the last valid session and whether the poll before already read a damaged file (review M3: one
      *  unreadable or invalid read of an existing file keeps the last session for that poll, the second ends it; a missing
      *  file, a stale one and a hotspot-only one end it at once: airplayd writes .new + rename, so it is never missing by
@@ -389,11 +392,11 @@ public final class WlRuntime implements Runnable {
                     return;              // off for this start: the thread ends
                 }
                 if (fast) {
-                    if (cp != null) cp.fast(lastGood, now());
+                    if (cp != null) cp.fast(lastGood, pollClock.now());
                     continue;
                 }
                 fullAt = System.currentTimeMillis();
-                step(now());
+                step(pollClock.now());
                 // review H1: while the stand-in serves the HMI (touch, mode answers) the thread runs at normal priority
                 int want = cp != null && cp.registered() ? Thread.NORM_PRIORITY : Thread.MIN_PRIORITY;
                 Thread me = Thread.currentThread();
@@ -798,25 +801,9 @@ public final class WlRuntime implements Runnable {
         return b.toString();
     }
 
-    private long now() {
-        return clock(System.currentTimeMillis());
-    }
-
     /** The poll clock for wall time w (package access: the host tests). */
     long clock(long w) {
-        if (wallLast < 0L) {
-            mono = w;
-        } else {
-            long d = w - wallLast;
-            if (d < 0L || d > JUMP_MS) {
-                log(new StringBuffer("clock changed by ").append(d / 1000L).append(" s: counted as ").append(POLL_MS)
-                        .append(" ms").toString());
-                d = POLL_MS;
-            }
-            mono += d;
-        }
-        wallLast = w;
-        return mono;
+        return pollClock.at(w);
     }
 
     private void log(String text) {

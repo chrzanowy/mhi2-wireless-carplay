@@ -13,7 +13,7 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "skip  thunk test: docke
 docker image inspect "$RUNIMG" >/dev/null 2>&1 || { echo "skip  thunk test: docker image $RUNIMG not found (needed for linux/arm/v7)"; exit 77; }
 W=$(mktemp -d /tmp/wlcp-thunk-test.XXXXXX)
 trap 'rm -rf "$W"' EXIT
-cp "$H/logcv_thunk.h" "$W/"; mkdir "$W/test"; cp "$H/test/thunk_arm_harness.c" "$W/test/"
+cp "$H/logcv_thunk.h" "$H/../firmware/MU1161/bthook_addrs.h" "$W/"; mkdir "$W/test"; cp "$H/test/thunk_arm_harness.c" "$W/test/"
 if ! docker run --rm --platform=linux/amd64 -v "$W":/w -w /w "$IMAGE" bash -c '
 set -e
 export PATH=/opt/qnx650/host/linux/x86/usr/bin:$PATH QNX_HOST=/opt/qnx650/host/linux/x86 QNX_TARGET=/opt/qnx650/target/qnx6

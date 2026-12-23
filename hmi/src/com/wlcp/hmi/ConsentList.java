@@ -51,7 +51,7 @@ final class ConsentList {
             String name = l[i].getDsiDevice() == null ? null : l[i].getDeviceName();
             String a = l[i].getDsiDevice() == null ? null : l[i].getDeviceAddress();
             if (free(a)) continue;
-            tmp[n++] = new Entry(name, a, l[i].getLastConnectionMethod(), l[i].isBlacklisted());
+            tmp[n++] = new Entry(name, a, KnownPhone.lastMethod(l[i]), KnownPhone.blocked(l[i]));
         }
         Entry[] out = new Entry[n];
         System.arraycopy(tmp, 0, out, 0, n);

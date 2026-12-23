@@ -26,7 +26,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 /**
  * Package wl: two guarded calls into com.wlcp.hmi.WlHook in a copy of the factory
- * de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget of MU1161 (sha256 79d33982, class version 49):
+ * de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget (sha256 = hmi.hsm_target_sha256 of the firmware profile, class version 46 or 49):
  *
  *   initializeDSI()V     first                   WlHook.attach(this)   (before the factory getService/addResponseListener)
  *   deInitializeDSI()V   before its one RETURN   WlHook.detach(this)
@@ -34,13 +34,12 @@ import org.objectweb.asm.tree.VarInsnNode;
  * Nothing else in the class changes; TestSiHookPatch compares every method with the factory one. The output class is
  * written as version 46, like every class of the sister project's packages (RefCheck requires 46).
  *
- * Usage: PatchSiHook <stockClassesDir> <helperClassesDir> <outDir>
+ * Usage: PatchSiHook <stockClassesDir> <helperClassesDir> <outDir> <sha256 of the stock class>
  */
 public final class PatchSiHook {
     static final String HELPER = "com/wlcp/hmi/WlHook";
     static final String HELPER_PACKAGE = "com/wlcp/hmi/";
     static final String TARGET = "de/vw/mib/asl/internal/smartphoneintegration/target/HsmTarget";
-    static final String TARGET_SHA256 = "79d339826da467420f7250922007684a39b86e6d36f501ad16ed48175696a960";
     static final int FACTORY_VERSION = 46;
     static final String HOOK_DESC = "(Ljava/lang/Object;)V";
     /** {method, descriptor, helper method}: call before the one RETURN */
@@ -54,13 +53,13 @@ public final class PatchSiHook {
     static final int HOOKS = 2;
 
     public static void main(String[] args) throws Exception {
-        expect(args.length == 3, "usage: PatchSiHook <stock> <helpers> <output>");
+        expect(args.length == 4, "usage: PatchSiHook <stock> <helpers> <output> <stock sha256>");
         Path stock = Paths.get(args[0]);
         Path helpers = Paths.get(args[1]);
         Path output = Paths.get(args[2]);
         expect(!stock.toAbsolutePath().normalize().equals(output.toAbsolutePath().normalize()), "output equals stock");
         byte[] bytes = Files.readAllBytes(stock.resolve(TARGET + ".class"));
-        expect(sha256(bytes).equals(TARGET_SHA256), "stock hash " + TARGET);
+        expect(sha256(bytes).equals(args[3]), "stock hash " + TARGET);
         write(output, patch(read(bytes), true));
         copyHelpers(helpers, output);
         System.out.println("SI hooks built");

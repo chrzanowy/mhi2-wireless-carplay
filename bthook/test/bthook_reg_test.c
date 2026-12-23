@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 void wlcp_bthook_init(void);
@@ -25,6 +26,7 @@ void *wlcp_test_u2p(uint32_t u);
 void wlcp_test_set_port(unsigned p);
 void wlcp_test_set_wait(unsigned ms);
 extern void (*wlcp_test_pump_hook)(void);
+extern void (*wlcp_test_pend_hook)(void);
 unsigned wlcp_test_stat(int i);
 uint8_t *wlcp_test_chan_mem(void);
 uint8_t *wlcp_test_svc_mem(void);
@@ -105,6 +107,41 @@ static void die(const char *fmt, ...)
 
 static void msleep(unsigned ms) { usleep(ms * 1000u); }
 
+/* the library's mutexes (run_test.sh: -Dpthread_mutex_lock=wlcp_test_lock, ..unlock..): no thread ever takes a second one (a log line or
+ * a recursive lock under g_mx) or calls the stack with one held (rec); g_seen_*: g_open / g_pend as the thread finds and leaves them */
+#undef pthread_mutex_lock
+#undef pthread_mutex_unlock
+int pthread_mutex_lock(pthread_mutex_t *m);
+int pthread_mutex_unlock(pthread_mutex_t *m);
+static __thread int g_held, g_seen_on;
+static __thread unsigned g_seen_first, g_seen_last;
+int wlcp_test_lock(pthread_mutex_t *m)
+{
+    int r;
+    if (g_held) die("a second mutex taken with one held");
+    if (g_seen_on == 1) { g_seen_first = wlcp_test_stat(14); g_seen_on = 2; }
+    r = pthread_mutex_lock(m);
+    g_held = 1;
+    return r;
+}
+int wlcp_test_unlock(pthread_mutex_t *m)
+{
+    if (g_seen_on == 2) { g_seen_last = wlcp_test_stat(14); g_seen_on = 3; }
+    g_held = 0;
+    return pthread_mutex_unlock(m);
+}
+
+/* the library's clock (run_test.sh: -Dclock_gettime=wlcp_test_clock): the real one; g_clock_slow_ms holds this thread's next read up */
+#undef clock_gettime
+int clock_gettime(clockid_t id, struct timespec *ts);
+static __thread unsigned g_clock_slow_ms;
+int wlcp_test_clock(clockid_t id, struct timespec *ts)
+{
+    int r = clock_gettime(id, ts);
+    if (g_clock_slow_ms) { unsigned ms = g_clock_slow_ms; g_clock_slow_ms = 0; msleep(ms); }
+    return r;
+}
+
 static __attribute__((unused)) int count_log(const char *s)
 {
     FILE *f = fopen(P_LOG, "r");
@@ -170,6 +207,7 @@ static pthread_mutex_t g_cm = PTHREAD_MUTEX_INITIALIZER;
 static void rec(const char *fmt, ...)
 {
     va_list ap;
+    if (g_held) die("the stack is called with a mutex of the library held");
     pthread_mutex_lock(&g_cm);
     if (g_ncalls < MAXCALL) {
         va_start(ap, fmt);
@@ -271,7 +309,15 @@ static uint32_t f_reg(void *chan, void *svc, uint32_t credit)
     return rc_reg;
 }
 static uint32_t f_dereg(void *chan, void *svc) { (void)chan; (void)svc; rec("dereg"); return rc_dereg; }
-static uint32_t f_respond(void *chan, uint32_t a) { (void)chan; rec("respond%u", (unsigned)a); return rc_respond; }
+static void (*g_refuse_hook)(void);                   /* called once inside our refusal of an open */
+static uint32_t f_respond(void *chan, uint32_t a)
+{
+    void (*h)(void) = a ? NULL : g_refuse_hook;
+    (void)chan;
+    rec("respond%u", (unsigned)a);
+    if (h) { g_refuse_hook = NULL; h(); }
+    return rc_respond;
+}
 static uint32_t f_adv(void *chan, uint32_t n) { (void)chan; rec("adv%u", (unsigned)n); return rc_adv; }
 static uint32_t f_frame(void *chan) { (void)chan; return frame; }
 static uint32_t f_send(void *chan, void *pkt)
@@ -362,13 +408,13 @@ static const uint8_t car[96] = { 0 };
 static void fill_identity(void)
 {
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f[] = {
-#include "../bthook_ids.h"
+#include "bthook_ids.h"
     };
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f2[] = {
-#include "../bthook_ids_reg.h"
+#include "bthook_ids_reg.h"
     };
     static const struct { uint32_t a; const char *n; unsigned len; uint8_t b[48]; } f3[] = {
-#include "../bthook_ids_client.h"
+#include "bthook_ids_client.h"
     };
     unsigned i;
     memcpy(g_buf + 0x100000, "\x7f" "ELF", 4);
@@ -395,7 +441,32 @@ static void cb(unsigned e, unsigned reason, const void *data, unsigned len, void
     g_cb(g_chan_ptr, p);
 }
 static void cb_handled(void *pkt) { cb(6, 0, NULL, 0, pkt); }
+/* one event whose changes of g_open / g_pend must all lie inside its first locked section */
+static __attribute__((unused)) void cb_locked(unsigned e, unsigned before, unsigned after)
+{
+    CHECK(wlcp_test_stat(14) == before);
+    g_seen_on = 1;
+    cb(e, 0, NULL, 0, NULL);
+    CHECK(g_seen_on == 3 && g_seen_first == before && g_seen_last == after && wlcp_test_stat(14) == after);
+    g_seen_on = 0;
+}
 static volatile int g_hook_ran;
+/* in the worker, after it read its clock: an open indication (as from the stack's thread) stamped later than that clock */
+static __attribute__((unused)) void late_ind(void)
+{
+    if (g_hook_ran) return;
+    g_hook_ran = 1;
+    msleep(5);
+    cb(1, 0, NULL, 0, NULL);
+}
+/* the phone drops the refused request and sends a new one before the worker is done with the refusal; the daemon is there by now */
+static unsigned g_again_port;
+static void drop_and_ask_again(void)
+{
+    cb(4, 0, NULL, 0, NULL);
+    wlcp_test_set_port(g_again_port);
+    cb(1, 0, NULL, 0, NULL);
+}
 static void reset_hook(void) { if (!g_hook_ran) { g_hook_ran = 1; cb(2, 0, NULL, 0, NULL); } }
 
 /* start the library in the given level (default: 2c, "bridge") */
@@ -630,8 +701,10 @@ static uint32_t f_rfopen(void *rm, uint32_t sid, void *chan, uint32_t credit)
 }
 static uint32_t rc_srvclose = 2;                    /* RF_CloseChannel on the server channel (BT release) */
 static int g_rguard_at_close = -1, g_rguard_at_cclose = -1;
+static unsigned g_close_ms;                         /* how long RF_CloseChannel takes */
 static uint32_t f_rfclose(void *chan)
 {
+    if (g_close_ms) msleep(g_close_ms);
     if (chan == g_chan_ptr) {                       /* the registered server channel: only the BT release closes it */
         rec("rf_close_srv");
         g_rguard_at_close = exists(P_RGUARD);
@@ -1030,6 +1103,7 @@ static int client_case(const char *c)
         return 0;
     }
     if (!strcmp(c, "client_open_timeout")) {          /* the open never completes: RF_CloseChannel, wait for event 4, then the next attempt */
+        g_close_ms = 5;                               /* the close is stamped later than the worker step's own clock */
         register_all();
         phone(1, 3, PH_A);
         client_to_query(1);
@@ -1041,6 +1115,7 @@ static int client_case(const char *c)
         msleep(500);
         CHECK(count_calls("sdp_query") == 1 && wlcp_test_cl(0) == 5);     /* CL_CLOSING: the close of a pending open answers 1, we wait */
         CHECK(log_has("RF_CloseChannel (open timeout) rc=1"));
+        CHECK(!log_has("our channel has not closed"));    /* that line is for 60 s without the close event */
         ccb(2, 0, NULL, 0, NULL);                     /* the stack completes the open after all: closed again, never bridged */
         wait_ncalls("rf_close", 2);
         CHECK(wlcp_test_stat(8) == 0 && g_fstate == 4);
@@ -1048,6 +1123,29 @@ static int client_case(const char *c)
         CHECK(count_calls("sdp_query") == 1);
         ccb(4, 0, NULL, 0, NULL);
         wait_ncalls("sdp_query", 2);
+        return 0;
+    }
+    if (!strcmp(c, "client_pend_order")) {            /* the worker runs while the stack's thread is still inside the indication */
+        register_all();
+        g_clock_slow_ms = 300;                        /* several worker rounds (50 ms) while the indication reads the clock */
+        cb(1, 0, NULL, 0, NULL);
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        CHECK(!log_has("connection forgotten"));      /* an unset time must not look like an indication of 30 s ago */
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
+        return 0;
+    }
+    if (!strcmp(c, "client_pend_late")) {             /* the indication comes between the worker's clock and its look at the pending open */
+        register_all();
+        wlcp_test_pend_hook = late_ind;
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        CHECK(g_hook_ran && !log_has("connection forgotten"));
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
         return 0;
     }
     if (!strcmp(c, "client_open_fail")) {             /* the phone refuses our open (event 4 before 2): failed attempt, retry */
@@ -2396,6 +2494,22 @@ int main(int argc, char **argv)
         wait_call("respond1");
         cb(2, 0, NULL, 0, NULL);
         CHECK(wlcp_test_stat(8) == 1);
+    } else if (!strcmp(c, "refuse_new_request")) {  /* the new request keeps its pending state: accepted, its daemon connection stays */
+        struct pollfd pf;
+        g_again_port = listen_on(0);
+        wlcp_test_set_port(1);
+        register_all();
+        g_refuse_hook = drop_and_ask_again;
+        cb(1, 0, NULL, 0, NULL);
+        accept_client();
+        wait_call("respond1");
+        msleep(200);
+        pf.fd = g_cs; pf.events = POLLIN; pf.revents = 0;
+        CHECK(poll(&pf, 1, 0) == 0 && !log_has("daemon socket closed"));    /* the worker did not take it for a closed channel */
+        cb(1, 0, NULL, 0, NULL);
+        CHECK(count_calls("respond0") == 2 && count_calls("respond1") == 1);     /* still pending: another request is refused as busy */
+        cb(2, 0, NULL, 0, NULL);
+        wait_stat(9, 1);
     } else if (!strcmp(c, "l2b_reject") || !strcmp(c, "l2b_allow")) {   /* level 2b: registration only, no daemon traffic */
         unsigned port = listen_on(0);
         struct pollfd pf = { g_ls, POLLIN, 0 };
@@ -2446,6 +2560,15 @@ int main(int argc, char **argv)
         msleep(100);
         CHECK(wlcp_test_stat(13) == 0);               /* head - tail: the old code left tail ahead of head, a huge number */
         wlcp_test_pump_hook = NULL;
+    } else if (!strcmp(c, "open_locked")) {          /* g_open / g_pend change only under g_mx, all of an event at once */
+        wlcp_test_set_port(listen_on(0));
+        register_all();
+        cb_locked(1, 0, 1);
+        accept_client();
+        wait_call("respond1");
+        cb_locked(2, 1, 2);
+        wait_stat(9, 1);
+        cb_locked(4, 2, 0);
     } else if (!strcmp(c, "bridge")) {
         unsigned port = listen_on(0);
         uint8_t in[400], pat[400], got[400];

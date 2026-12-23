@@ -3,14 +3,13 @@
 #include "wlcp_phase.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <time.h>
 #include <unistd.h>
 
+#include "wl_file.h"
 #include "wlcp_btphone.h"
 #include "wlcp_log.h"
 #include "wlcp_wifi_rt.h"
@@ -24,13 +23,6 @@ static const char *const PN[] = {"CLOSED",     "LINK_SYNC",  "IDENT_WAIT", "AUTH
 
 const char *wlcp_phase_name(wlcp_phase p) { return PN[p]; }
 
-static int due(uint32_t now, uint32_t deadline) { return (int32_t)(now - deadline) >= 0; }
-static int until(uint32_t now, uint32_t deadline)
-{
-    int32_t d = (int32_t)(deadline - now);
-    return d < 0 ? 0 : (int)d;
-}
-
 /* Background uaputl polls (phone-gone, channel, join): an unreadable result backs off 2x, 4x, .. 16x the step (at most 32 s);
  * after WLCP_POLL_MAX_ERRS in a row the watch ends for this link. A "deferred" result (the loop round's uaputl time or its one
  * background slot was used, nothing ran) is not an error: the poll stays due for the next round. */
@@ -41,43 +33,28 @@ static uint32_t poll_backoff(uint32_t step, unsigned errs)
     return b > 32000u ? 32000u : (uint32_t)b;
 }
 
-static uint64_t uptime_ms(const wlcp_session *s)
-{
-    struct timespec t;
-    if (s->env.uptime_ms)
-        return s->env.uptime_ms(s->env.ctx);
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
-}
+static uint64_t uptime_ms(const wlcp_session *s) { return wl_clock_now_ms(&s->env.uptime); }
 
 /* ---- state file of the session link (contract with airplayd and the HMI): "v=1",
  * "state=identified|authenticated|restarting|closed" (restarting: a detect sequence from the phone ended the live link and a new
  * one starts on the same connection),
  * "ts_ms=<uptime ms>", one per line, written through <path>.new and rename. No identifier in it (mode 0644). ---- */
-static void state_write(wlcp_session *s, const char *state)
+/* 0 = written (or none wanted), else -1 */
+static int state_write(wlcp_session *s, const char *state)
 {
     const char *path = s->conf->session_state_path;
-    char tmp[220], line[96];
-    int fd, len, ok = 0;
+    char line[96];
+    int len;
     if (s->transport != WLCP_TR_SESSION || !path[0])
-        return;
-    snprintf(tmp, sizeof tmp, "%s.new", path);
+        return 0;
     len = snprintf(line, sizeof line, "v=1\nstate=%s\nts_ms=%llu\n", state, (unsigned long long)uptime_ms(s));
-    unlink(tmp);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd >= 0) {
-        ok = write(fd, line, (size_t)len) == len;
-        if (close(fd))
-            ok = 0;
-    }
-    if (!ok || rename(tmp, path)) {
-        int e = errno;
-        unlink(tmp);
-        wlcp_log(WL_WARN, "session state file not written (errno %d)", e);
-        return;
+    if (wl_file_replace(path, line, (size_t)len, 0644, WL_FILE_NOSYNC)) {
+        wlcp_log(WL_WARN, "session state file not written (errno %d)", errno);
+        return -1;
     }
     s->state_written = 1;
     wlcp_log(WL_DEBUG, "session state file: %s", state);
+    return 0;
 }
 
 static void note(wlcp_session *s, const char *code)
@@ -108,7 +85,7 @@ static void btp_auth_ok(wlcp_session *s)
     if (!s->conf->bt_phone_path[0] || s->transport == WLCP_TR_SESSION) /* Bluetooth duty only */
         return;
     s->btp_on = 1;
-    s->btp_at = s->now + WLCP_BTPHONE_REFRESH_MS;
+    wl_deadline_set(&s->btp_refresh, s->now, WLCP_BTPHONE_REFRESH_MS);
     btp_write(s);
 }
 
@@ -144,7 +121,7 @@ static void btp_transport_id(wlcp_session *s, const iap2_msg_view *m)
  * user accepted the car on a first pairing (WIFI_WAIT gets its own, long limit), and it keeps the Bluetooth iAP2 link open during
  * the whole Wi-Fi start and re-asks for the Wi-Fi data on it (after 0x5703 there is no limit by default: closing the link there
  * would end what the phone is doing). */
-static void set_deadline(wlcp_session *s)
+static void set_limit(wlcp_session *s)
 {
     unsigned ms;
     switch (s->phase) {
@@ -163,8 +140,10 @@ static void set_deadline(wlcp_session *s)
         break;
     default: ms = s->conf->phase_timeout_ms; break;
     }
-    s->deadline_armed = ms != 0;
-    s->deadline = s->now + ms;
+    if (ms)
+        wl_deadline_set(&s->limit, s->now, ms);
+    else
+        wl_deadline_clear(&s->limit);
 }
 
 static void enter(wlcp_session *s, wlcp_phase p, const char *why)
@@ -174,7 +153,7 @@ static void enter(wlcp_session *s, wlcp_phase p, const char *why)
     wlcp_log(WL_INFO, "phase %s -> %s (%s)", PN[s->phase], PN[p], why);
     s->phase = p;
     s->phase_at = s->now;
-    set_deadline(s);
+    set_limit(s);
 }
 
 static void want_close(wlcp_session *s, const char *why)
@@ -498,10 +477,14 @@ static void send_wifi_cfg(wlcp_session *s, const char *what)
  * switched off in the car's menu; the phone then never joins). With wifi_source=uaputl and wifi_join_watch_ms > 0, after the Wi-Fi
  * reply the station count (uaputl sta_list, only "Number of STA = N") is read every wifi_chan_poll_ms for at most
  * wifi_join_watch_ms: a rise above the count at the reply is logged once, none gives one warning. Nothing else is done. */
-static uint32_t join_next(const wlcp_session *s)
+/* the next read of the station count ms from now, the last one at the end of the watch */
+static void join_poll_in(wlcp_session *s, unsigned ms)
 {
-    uint32_t a = s->now + s->conf->wifi_chan_poll_ms, end = s->join_start + s->conf->wifi_join_watch_ms;
-    return (int32_t)(end - a) < 0 ? end : a;
+    wl_deadline end;
+    wl_deadline_set(&end, s->join_start, s->conf->wifi_join_watch_ms);
+    wl_deadline_set(&s->join_poll, s->now, ms);
+    if (end.at_ms < s->join_poll.at_ms)
+        s->join_poll = end;
 }
 /* station count, and the station MACs as the reference set (join_macs, complete only when every station had a readable address) */
 static int join_read(wlcp_session *s, unsigned *n, char *why, size_t whycap)
@@ -556,40 +539,38 @@ static void join_bind(wlcp_session *s, unsigned n, uint8_t (*macs)[6], unsigned 
         memcpy(s->gone_mac, macs[k], 6);
         s->gone_on = 1;
         s->gone_fired = 0;
-        s->gone_miss = s->gone_errs = 0;
-        s->gone_poll_at = s->now + 2u * s->conf->wifi_chan_poll_ms;
+        s->gone_miss = s->gone_errs = s->gone_write_errs = 0;
+        wl_deadline_set(&s->gone_poll, s->now, 2u * s->conf->wifi_chan_poll_ms);
         unlink(s->conf->phone_gone_path); /* a notice of an earlier phone is not for this one */
         wlcp_log(WL_INFO, "phone-gone watch on: the bound station is looked for every %u ms", 2u * s->conf->wifi_chan_poll_ms);
     }
 }
 
 /* writes phone_gone_path (v=1, ts_ms = uptime: a new value each time, mac = the station that left, for airplayd to compare with
-   its session's phone; the file is 0600, the MAC never goes into a log) through a temporary file */
-static void gone_write(wlcp_session *s)
+   its session's phone; the file is 0600, the MAC never goes into a log) through a temporary file. 0 = written, else -1 */
+static int gone_write(wlcp_session *s)
 {
-    char tmp[220], line[96];
-    int fd, len;
+    char line[96];
+    int len, bad;
     const uint8_t *m = s->gone_mac;
-    snprintf(tmp, sizeof tmp, "%s.new", s->conf->phone_gone_path);
     len = snprintf(line, sizeof line, "v=1\nts_ms=%llu\nmac=%02x:%02x:%02x:%02x:%02x:%02x\n", (unsigned long long)uptime_ms(s),
                    m[0], m[1], m[2], m[3], m[4], m[5]);
-    unlink(tmp);
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0 || write(fd, line, (size_t)len) != len || close(fd) || rename(tmp, s->conf->phone_gone_path)) {
-        int e = errno;
-        if (fd >= 0)
-            close(fd);
-        unlink(tmp);
-        wlcp_log(WL_WARN, "phone-gone file not written (errno %d)", e);
-        return;
-    }
+    bad = wl_file_replace(s->conf->phone_gone_path, line, (size_t)len, 0600, WL_FILE_NOSYNC);
     memset(line, 0, sizeof line);
+    if (bad) {
+        wlcp_log(WL_WARN, "phone-gone file not written (errno %d)", errno);
+        return -1;
+    }
     wlcp_log(WL_INFO, "%s", "the bound station left the hotspot: phone-gone written (airplayd ends the session of that phone)");
     note(s, "E_PHONE_GONE");
+    return 0;
 }
 
 #define GONE_MAX_ERRS 8u
-int wlcp_gone_poll(wlcp_session *s, uint32_t now)
+/* failed writes of the notice until it is given up: airplayd also ends a session whose phone's MAC it does not know yet, so a
+   notice that comes much too late could end a new connection */
+#define GONE_MAX_WRITE_ERRS 3u
+int wlcp_gone_poll(wlcp_session *s, uint64_t now)
 {
     unsigned n = 0, nm = 0, i;
     uint8_t macs[16][6];
@@ -600,11 +581,11 @@ int wlcp_gone_poll(wlcp_session *s, uint32_t now)
     if (!s->gone_on)
         return -1;
     if (s->gone_next) { /* the run just ended: the wait starts now, so uaputl never runs back to back */
-        s->gone_poll_at = now + s->gone_next;
+        wl_deadline_set(&s->gone_poll, now, s->gone_next);
         s->gone_next = 0;
     }
-    if (!due(now, s->gone_poll_at))
-        return until(now, s->gone_poll_at);
+    if (wl_deadline_waiting(&s->gone_poll, now))
+        return wl_deadline_left_ms(&s->gone_poll, now);
     if (!wlcp_wifi_rt_bg_claim())
         return 0; /* another watch ran uaputl this round: next round */
     if (wlcp_wifi_rt_station_macs(s->conf, &n, macs, 16, &nm, why, sizeof why) || nm != n) {
@@ -628,15 +609,18 @@ int wlcp_gone_poll(wlcp_session *s, uint32_t now)
         seen |= !memcmp(macs[i], s->gone_mac, 6);
     memset(macs, 0, sizeof macs);
     if (seen) {
-        s->gone_miss = 0;
+        s->gone_miss = s->gone_write_errs = 0;
         if (s->gone_fired) {
             s->gone_fired = 0;
             wlcp_log(WL_INFO, "%s", "the bound phone is back on the hotspot: phone-gone watch armed again");
         }
-    } else if (!s->gone_fired && ++s->gone_miss >= s->conf->phone_gone_misses) {
-        s->gone_fired = 1;
-        s->gone_miss = 0;
-        gone_write(s);
+    } else if (!s->gone_fired && s->gone_write_errs < GONE_MAX_WRITE_ERRS && ++s->gone_miss >= s->conf->phone_gone_misses) {
+        if (gone_write(s) == 0) {
+            s->gone_fired = 1;
+            s->gone_miss = s->gone_write_errs = 0;
+        } else if (++s->gone_write_errs == GONE_MAX_WRITE_ERRS) /* until then the next list without the phone tries again */
+            wlcp_log(WL_WARN, "phone-gone given up after %u failed writes: airplayd ends the session at its idle timeout",
+                     GONE_MAX_WRITE_ERRS);
     }
     return -2;
 }
@@ -650,7 +634,7 @@ static void join_start(wlcp_session *s)
     s->join_on = 1;
     s->join_errs = 0;
     s->join_start = s->now;
-    s->join_poll_at = join_next(s);
+    join_poll_in(s, s->conf->wifi_chan_poll_ms);
     s->join_have_base = !join_read(s, &n, why, sizeof why);
     s->join_base = s->join_have_base ? n : 0;
     if (s->join_have_base)
@@ -677,23 +661,23 @@ static void join_restart(wlcp_session *s)
  * (aps_id, see aps_watch): a phone that joined the hotspot before the Wi-Fi reply is no new station, but its live session must not
  * get 0x4301 again (review of 2c72e71); a session that ends without RECORD is aps_watch's case. A session that reached RECORD
  * sets joined (aps_watch), so its end brings no re-send from here either. Returns ms until it is due, -1 when nothing to watch. */
-static int32_t join_retry(wlcp_session *s, uint32_t now)
+static int join_retry(wlcp_session *s, uint64_t now)
 {
-    uint32_t at;
+    wl_deadline retry;
     if (s->transport != WLCP_TR_BT || s->phase != WP_HANDOVER || s->start_sent != 1 || s->joined || s->start_resend_pending ||
         s->aps_id[0] ||
         !s->conf->start_join_retry_ms || s->join_retries >= s->conf->start_join_retries || !s->conf->wifi_from_uaputl ||
         !s->conf->wifi_join_watch_ms || s->join_errs >= WLCP_POLL_MAX_ERRS || s->close_reason)
         return -1;   /* (an unreadable station list cannot tell a joined phone from a missing one: no re-send then) */
-    at = s->start_sent_at + s->conf->start_join_retry_ms;
-    if (!due(now, at))
-        return until(now, at);
+    wl_deadline_set(&retry, s->start_sent_at, s->conf->start_join_retry_ms);
+    if (wl_deadline_waiting(&retry, now))
+        return wl_deadline_left_ms(&retry, now);
     s->join_retries++;
     s->start_resend_pending = 1;
     s->start_resend_why = "join";
     s->start_hold = 0;
     wlcp_log(WL_INFO, "no new hotspot station %u ms after CarPlayStartSession: it is sent once more (the Bluetooth link is kept)",
-             (unsigned)(now - s->start_sent_at));
+             (unsigned)wl_elapsed_ms(now, s->start_sent_at));
     return 0;
 }
 
@@ -706,17 +690,17 @@ static int32_t join_retry(wlcp_session *s, uint32_t now)
  * shows first; a session that had RECORD ends the normal way. Counted with the join re-sends (start_join_retries per link), the
  * Bluetooth link kept, through the same gates. Returns ms until it wants the next call, -1 = nothing to watch, 0 = a re-send is
  * now pending. */
-static int32_t aps_watch(wlcp_session *s, uint32_t now)
+static int aps_watch(wlcp_session *s, uint64_t now)
 {
     char id[WLCP_APS_ID];
     int st, next;
     if (s->transport != WLCP_TR_BT || s->phase != WP_HANDOVER || s->start_sent != 1 || s->close_reason || !s->env.ap_session ||
         !s->conf->start_resend_on_session_end_ms) {
-        s->aps_due = 0;
+        wl_deadline_clear(&s->aps_resend);
         return -1;
     }
-    if (due(now, s->aps_poll_at)) {
-        s->aps_poll_at = now + WLCP_APS_POLL_MS;
+    if (!wl_deadline_waiting(&s->aps_poll, now)) {
+        wl_deadline_set(&s->aps_poll, now, WLCP_APS_POLL_MS);
         st = s->env.ap_session(s->env.ctx, id, sizeof id);
         if (st < 0) { /* keep what was known; a damaged file says nothing about the end of a session */
             if (++s->aps_errs == 3)
@@ -726,8 +710,8 @@ static int32_t aps_watch(wlcp_session *s, uint32_t now)
             s->aps_errs = 0;
             if (st > 0) {
                 if (strcmp(id, s->aps_id)) {
-                    if (s->aps_due) {
-                        s->aps_due = 0;
+                    if (s->aps_resend.armed) {
+                        wl_deadline_clear(&s->aps_resend);
                         wlcp_log(WL_INFO, "%s", "a new AirPlay session came before the re-send: CarPlayStartSession is not sent again");
                     }
                     snprintf(s->aps_id, sizeof s->aps_id, "%s", id);
@@ -743,9 +727,8 @@ static int32_t aps_watch(wlcp_session *s, uint32_t now)
                 }
             } else if (s->aps_id[0]) {
                 if (!s->aps_up) {
-                    s->aps_due = 1;
                     s->aps_end_at = now;
-                    s->aps_due_at = now + s->conf->start_resend_on_session_end_ms;
+                    wl_deadline_set(&s->aps_resend, now, s->conf->start_resend_on_session_end_ms);
                     wlcp_log(WL_INFO, "AirPlay session %s ended without RECORD while the Bluetooth link waits in HANDOVER: "
                                       "CarPlayStartSession is sent again in %u ms unless a new session comes first",
                              s->aps_id, s->conf->start_resend_on_session_end_ms);
@@ -756,14 +739,10 @@ static int32_t aps_watch(wlcp_session *s, uint32_t now)
             }
         }
     }
-    next = until(now, s->aps_poll_at);
-    if (!s->aps_due)
-        return next;
-    if (!due(now, s->aps_due_at)) {
-        int d = until(now, s->aps_due_at);
-        return d < next ? d : next;
-    }
-    s->aps_due = 0;
+    next = wl_deadline_left_ms(&s->aps_poll, now);
+    if (!wl_deadline_due(&s->aps_resend, now))
+        return wl_sooner_ms(next, wl_deadline_left_ms(&s->aps_resend, now));
+    wl_deadline_clear(&s->aps_resend);
     if (s->start_resend_pending)
         wlcp_log(WL_INFO, "%s", "AirPlay session without RECORD: a re-send of CarPlayStartSession is already pending");
     else if (s->join_retries >= s->conf->start_join_retries)
@@ -775,7 +754,7 @@ static int32_t aps_watch(wlcp_session *s, uint32_t now)
         s->start_resend_why = "session";
         s->start_hold = 0;
         wlcp_log(WL_INFO, "AirPlay session ended without RECORD %u ms ago and no new one came: CarPlayStartSession is sent once "
-                          "more (the Bluetooth link is kept)", (unsigned)(now - s->aps_end_at));
+                          "more (the Bluetooth link is kept)", (unsigned)wl_elapsed_ms(now, s->aps_end_at));
         return 0;
     }
     return next;
@@ -784,9 +763,8 @@ static int32_t aps_watch(wlcp_session *s, uint32_t now)
 /* an unreadable station list during the join watch: back off, give up after WLCP_POLL_MAX_ERRS; 1 = the watch ended */
 static int join_fail(wlcp_session *s, const char *why)
 {
-    uint32_t a, end = s->join_start + s->conf->wifi_join_watch_ms;
     if (wlcp_wifi_rt_deferred()) { /* nothing ran: try again next round */
-        s->join_poll_at = s->now;
+        wl_deadline_set(&s->join_poll, s->now, 0);
         return 0;
     }
     wlcp_log(WL_DEBUG, "hotspot station count not read (%s)", why);
@@ -795,8 +773,7 @@ static int join_fail(wlcp_session *s, const char *why)
         s->join_on = 0;
         return 1;
     }
-    a = s->now + poll_backoff(s->conf->wifi_chan_poll_ms, s->join_errs);
-    s->join_poll_at = (int32_t)(end - a) < 0 ? end : a;
+    join_poll_in(s, poll_backoff(s->conf->wifi_chan_poll_ms, s->join_errs));
     return 0;
 }
 static void join_poll(wlcp_session *s)
@@ -806,10 +783,10 @@ static void join_poll(wlcp_session *s)
     uint8_t macs[16][6];
     unsigned nm = 0;
     if (!wlcp_wifi_rt_bg_claim()) { /* another watch ran uaputl this round */
-        s->join_poll_at = s->now;
+        wl_deadline_set(&s->join_poll, s->now, 0);
         return;
     }
-    s->join_poll_at = join_next(s);
+    join_poll_in(s, s->conf->wifi_chan_poll_ms);
     if (!s->join_have_base) { /* the count at the reply was not read: the first count read is the reference */
         if (!join_read(s, &n, why, sizeof why)) {
             s->join_have_base = 1;
@@ -831,7 +808,7 @@ static void join_poll(wlcp_session *s)
         memset(macs, 0, sizeof macs);
     } else if (join_fail(s, why))
         return;
-    if ((uint32_t)(s->now - s->join_start) >= s->conf->wifi_join_watch_ms) {
+    if (wl_elapsed_ms(s->now, s->join_start) >= s->conf->wifi_join_watch_ms) {
         wlcp_log(WL_WARN, "no new station on the hotspot within %u s after the Wi-Fi reply: check that 'WLAN hotspot' is switched "
                           "on in the car's menu",
                  (s->conf->wifi_join_watch_ms + 999) / 1000);
@@ -852,9 +829,10 @@ static void join_poll(wlcp_session *s)
 static struct {
     int have, idle_done;
     unsigned ch, errs;
-    uint32_t since, poll_at;
+    uint64_t since;
+    wl_deadline poll; /* unarmed = at once */
 } G_CHAN;
-static void chan_note(uint32_t now, unsigned ch)
+static void chan_note(uint64_t now, unsigned ch)
 {
     if (!G_CHAN.have || G_CHAN.ch != ch) {
         G_CHAN.have = 1;
@@ -897,20 +875,20 @@ static int chan_settled(const wlcp_session *s)
 {
     if (!uptime_ok(s))
         return 0;
-    return !s->conf->wifi_chan_settle_ms || (s->chan_have && (uint32_t)(s->now - s->chan_since) >= s->conf->wifi_chan_settle_ms);
+    return !s->conf->wifi_chan_settle_ms || (s->chan_have && wl_elapsed_ms(s->now, s->chan_since) >= s->conf->wifi_chan_settle_ms);
 }
 static void chan_poll(wlcp_session *s)
 {
     unsigned ch;
     char why[96];
     if (!wlcp_wifi_rt_bg_claim()) { /* another watch ran uaputl this round: next round */
-        s->chan_poll_at = s->now;
+        wl_deadline_set(&s->chan_poll, s->now, 0);
         return;
     }
-    s->chan_poll_at = s->now + s->conf->wifi_chan_poll_ms;
+    wl_deadline_set(&s->chan_poll, s->now, s->conf->wifi_chan_poll_ms);
     if (wlcp_wifi_rt_channel(s->conf, &ch, why, sizeof why)) {
         if (wlcp_wifi_rt_deferred()) {
-            s->chan_poll_at = s->now;
+            wl_deadline_set(&s->chan_poll, s->now, 0);
             return;
         }
         wlcp_log(WL_DEBUG, "hotspot channel not read (%s)", why);
@@ -923,7 +901,7 @@ static void chan_poll(wlcp_session *s)
                      WLCP_POLL_MAX_ERRS);
             return;
         }
-        s->chan_poll_at = s->now + poll_backoff(s->conf->wifi_chan_poll_ms, s->chan_errs);
+        wl_deadline_set(&s->chan_poll, s->now, poll_backoff(s->conf->wifi_chan_poll_ms, s->chan_errs));
         return;
     }
     s->chan_errs = 0;
@@ -943,8 +921,8 @@ static void chan_poll(wlcp_session *s)
             wlcp_log(WL_WARN, "hotspot channel moved from %u to %u after the Wi-Fi reply (the Bluetooth link is kept)", s->chan_last, ch);
         else if (s->chan_have)
             wlcp_log(WL_INFO, "hotspot channel moved from %u to %u", s->chan_last, ch);
-        else if ((uint32_t)(s->now - G_CHAN.since) > 0)
-            wlcp_log(WL_INFO, "hotspot channel %u (unchanged for %u ms)", ch, (unsigned)(s->now - G_CHAN.since));
+        else if (s->now > G_CHAN.since)
+            wlcp_log(WL_INFO, "hotspot channel %u (unchanged for %u ms)", ch, (unsigned)wl_elapsed_ms(s->now, G_CHAN.since));
         else
             wlcp_log(WL_INFO, "hotspot channel %u", ch);
         s->chan_last = ch;
@@ -954,7 +932,7 @@ static void chan_poll(wlcp_session *s)
         chan_note(s->now, ch);
 }
 
-int wlcp_chan_idle_poll(wlcp_session *s, uint32_t now)
+int wlcp_chan_idle_poll(wlcp_session *s, uint64_t now)
 {
     unsigned ch;
     char why[96];
@@ -962,14 +940,14 @@ int wlcp_chan_idle_poll(wlcp_session *s, uint32_t now)
         s->phase != WP_CLOSED)
         return -1;
     s->now = now;
-    if (G_CHAN.have && uptime_ok(s) && (uint32_t)(now - G_CHAN.since) >= s->conf->wifi_chan_settle_ms) {
+    if (G_CHAN.have && uptime_ok(s) && wl_elapsed_ms(now, G_CHAN.since) >= s->conf->wifi_chan_settle_ms) {
         G_CHAN.idle_done = 1;
         wlcp_log(WL_INFO, "hotspot channel %u stable for %u ms: a phone gets its Wi-Fi reply without the settle wait while it stays",
-                 G_CHAN.ch, (unsigned)(now - G_CHAN.since));
+                 G_CHAN.ch, (unsigned)wl_elapsed_ms(now, G_CHAN.since));
         return -1;
     }
-    if (!due(now, G_CHAN.poll_at))
-        return until(now, G_CHAN.poll_at);
+    if (wl_deadline_waiting(&G_CHAN.poll, now))
+        return wl_deadline_left_ms(&G_CHAN.poll, now);
     if (!wlcp_wifi_rt_bg_claim())
         return 0;
     if (wlcp_wifi_rt_channel(s->conf, &ch, why, sizeof why)) {
@@ -980,14 +958,14 @@ int wlcp_chan_idle_poll(wlcp_session *s, uint32_t now)
             wlcp_log(WL_WARN, "hotspot channel not readable %u times in a row before any phone: the settle rule runs per link", G_CHAN.errs);
             return -1;
         }
-        G_CHAN.poll_at = now + poll_backoff(s->conf->wifi_chan_poll_ms, G_CHAN.errs);
+        wl_deadline_set(&G_CHAN.poll, now, poll_backoff(s->conf->wifi_chan_poll_ms, G_CHAN.errs));
         return -2;
     }
     G_CHAN.errs = 0;
     if (!G_CHAN.have || G_CHAN.ch != ch)
         wlcp_log(WL_DEBUG, "hotspot channel %u (no phone yet)", ch);
     chan_note(now, ch);
-    G_CHAN.poll_at = now + s->conf->wifi_chan_poll_ms;
+    wl_deadline_set(&G_CHAN.poll, now, s->conf->wifi_chan_poll_ms);
     return -2;
 }
 static void request_wifi_cfg(wlcp_session *s, const char *what)
@@ -1012,7 +990,7 @@ static void request_wifi_cfg(wlcp_session *s, const char *what)
         wlcp_log(WL_INFO, "wifi reply at system uptime %u ms, before wifi_chan_min_uptime_ms %u: the radio's Wi-Fi client is off "
                           "(%s) and the hotspot channel was stable for %u ms",
                  (unsigned)uptime_ms(s), s->conf->wifi_chan_min_uptime_ms, s->conf->wifi_chan_uptime_skip_file,
-                 (unsigned)(s->now - s->chan_since));
+                 (unsigned)wl_elapsed_ms(s->now, s->chan_since));
     send_wifi_cfg(s, what);
 }
 
@@ -1046,9 +1024,9 @@ static int wired_hold(wlcp_session *s)
         }
         return 1;
     }
-    if (s->wired_seen && (uint32_t)(s->now - s->wired_seen_at) < s->conf->start_wired_quiet_ms) {
+    if (s->wired_seen && wl_elapsed_ms(s->now, s->wired_seen_at) < s->conf->start_wired_quiet_ms) {
         hold_log(s, SL_QUIET, WL_INFO, "CarPlayStartSession held: a wired iPhone was seen %u ms ago (quiet period %u ms)",
-                 (unsigned)(s->now - s->wired_seen_at), s->conf->start_wired_quiet_ms);
+                 (unsigned)wl_elapsed_ms(s->now, s->wired_seen_at), s->conf->start_wired_quiet_ms);
         return 1;
     }
     if (s->start_logged & (SL_WIRED | SL_QUIET)) {
@@ -1167,7 +1145,7 @@ static void try_start(wlcp_session *s)
         return;
     }
     if (!s->env.gate_ready || !s->env.gate_ready(s->env.ctx)) {
-        s->gate_next = s->now + GATE_POLL_MS;
+        wl_deadline_set(&s->gate_next, s->now, GATE_POLL_MS);
         return;
     }
     /* the settings app's policy (Bluetooth only; wlcp_app.h): a refused phone stays on Bluetooth, asked again every 200 ms so a
@@ -1180,7 +1158,7 @@ static void try_start(wlcp_session *s)
                 s->policy_unk = 1;
                 s->policy_unk_at = s->now;
             }
-            if ((uint32_t)(s->now - s->policy_unk_at) >= WLCP_POLICY_UNKNOWN_MS) {
+            if (wl_elapsed_ms(s->now, s->policy_unk_at) >= WLCP_POLICY_UNKNOWN_MS) {
                 if (s->policy_unk == 1)
                     wlcp_log(WL_INFO, "CarPlayStartSession: the phone's Bluetooth address is still not known after %u ms: allowed "
                                       "(only a phone known not to be the default phone is held)", WLCP_POLICY_UNKNOWN_MS);
@@ -1194,7 +1172,7 @@ static void try_start(wlcp_session *s)
                 wlcp_log(WL_INFO, "CarPlayStartSession held: this phone is not allowed by the setting Phones (%s)",
                          pr == 2 ? "its Bluetooth address is not known yet" : "not the default phone");
             }
-            s->gate_next = s->now + GATE_POLL_MS;
+            wl_deadline_set(&s->gate_next, s->now, GATE_POLL_MS);
             return;
         }
     }
@@ -1209,12 +1187,12 @@ static void try_start(wlcp_session *s)
         s->start_logged = 0;
     }
     if (wired_hold(s)) {
-        s->gate_next = s->now + WIRED_POLL_MS;
+        wl_deadline_set(&s->gate_next, s->now, WIRED_POLL_MS);
         return;
     }
     /* the same channel gate as the Wi-Fi reply: wait until the channel is stable, at the latest wifi_chan_max_wait_ms */
     if (gate_on(s) && !chan_settled(s)) {
-        if ((uint32_t)(s->now - s->start_hold_at) < s->conf->wifi_chan_max_wait_ms) {
+        if (wl_elapsed_ms(s->now, s->start_hold_at) < s->conf->wifi_chan_max_wait_ms) {
             if (!uptime_ok(s))
                 hold_log(s, SL_UPTIME, WL_INFO, "CarPlayStartSession held: system uptime is below wifi_chan_min_uptime_ms %u (the "
                                                 "hotspot channel can still move; settle rule %u ms)",
@@ -1222,7 +1200,7 @@ static void try_start(wlcp_session *s)
             else
                 hold_log(s, SL_CHAN, WL_INFO, "CarPlayStartSession held until the hotspot channel is stable for %u ms",
                          s->conf->wifi_chan_settle_ms, 0);
-            s->gate_next = s->now + GATE_POLL_MS;
+            wl_deadline_set(&s->gate_next, s->now, GATE_POLL_MS);
             return;
         }
         hold_log(s, SL_CHAN_LATE, WL_WARN, "hotspot channel not stable after %u ms: CarPlayStartSession sent anyway",
@@ -1230,7 +1208,7 @@ static void try_start(wlcp_session *s)
     }
     n = build_start(s, out, sizeof out);
     if (n == -2) {
-        s->gate_next = s->now + s->conf->wifi_chan_poll_ms;
+        wl_deadline_set(&s->gate_next, s->now, s->conf->wifi_chan_poll_ms);
         return;
     }
     if (n < 0) {
@@ -1264,7 +1242,7 @@ static void try_start(wlcp_session *s)
     if (s->phase != WP_CLOSED && !resend) {
         enter(s, WP_START_SENT, "StartSession sent");
         enter(s, WP_HANDOVER, "waiting for the phone to leave Bluetooth");
-        s->aps_poll_at = s->now; /* the AirPlay session watch starts with the handover */
+        wl_deadline_set(&s->aps_poll, s->now, 0); /* the AirPlay session watch starts with the handover */
     } else if (resend && !s->close_reason && s->start_resent && s->start_resend_why && !strcmp(s->start_resend_why, "channel"))
         wlcp_log(WL_INFO, "CarPlayStartSession sent again with the new hotspot channel");
 }
@@ -1501,6 +1479,8 @@ void wlcp_session_init(wlcp_session *s, const wlcp_conf *c, const iap2_signer *s
     s->conf = c;
     s->signer = *signer;
     s->env = *env;
+    if (!s->env.uptime.now_ms)
+        s->env.uptime = wl_clock_mono();
     memset(&G_CHAN, 0, sizeof G_CHAN); /* a new daemon run (or test) starts without channel history */
 }
 
@@ -1515,7 +1495,7 @@ static void start_link(wlcp_session *s)
     }
 }
 
-static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
+static int session_open(wlcp_session *s, uint8_t initial_seq, uint64_t now)
 {
     iap2_link_params p;
     iap2_link_cb cb;
@@ -1523,6 +1503,7 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
     if (s->gone_on)
         wlcp_log(WL_INFO, "%s", "phone-gone watch ended: a new Bluetooth link opened");
     s->gone_on = s->gone_fired = 0;
+    s->gone_miss = s->gone_write_errs = 0;
     s->gone_next = 0;
     memset(s->gone_mac, 0, sizeof s->gone_mac);
     if (s->link_live) {
@@ -1538,9 +1519,11 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
     s->join_retries = 0;
     s->joined = 0;
     s->aps_id[0] = 0;
-    s->aps_up = s->aps_due = 0;
+    s->aps_up = 0;
+    wl_deadline_clear(&s->aps_resend);
+    wl_deadline_clear(&s->aps_poll);
     s->aps_errs = 0;
-    s->aps_poll_at = s->aps_due_at = s->aps_end_at = 0;
+    s->aps_end_at = 0;
     s->start_logged = s->start_chan = 0;
     s->policy_held = s->policy_unk = 0;
     s->policy_unk_at = 0;
@@ -1560,7 +1543,7 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
     s->chan_off = 0;
     s->chan_errs = 0;
     s->chan_last = 0;
-    s->chan_poll_at = now;
+    wl_deadline_set(&s->chan_poll, now, 0);
     s->join_on = s->join_have_base = 0;
     s->join_errs = 0;
     sendq_clear(s);
@@ -1569,7 +1552,7 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
     s->subs_dropped = 0;
     memset(s->meta_n, 0, sizeof s->meta_n);
     s->we_sent_syn = 0;
-    s->gate_next = 0;
+    wl_deadline_clear(&s->gate_next);
     s->restart_pending = 0;
     s->avail_noted = 0;
     s->now = now;
@@ -1586,7 +1569,7 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
         return -1;
     s->link_live = 1;
     iap2_auth_init(&s->auth, &s->signer, 20);
-    s->auto_pending = 0;
+    wl_deadline_clear(&s->auto_start);
     if (s->transport == WLCP_TR_SESSION) {
         /* we start: detect bytes and SYN at once, the SYN again every 500 ms until the phone's SYN+ACK (LIVI and xcertplay in
            initiator mode); no SYN limit, the phase limit link_sync_timeout_ms ends the wait */
@@ -1609,21 +1592,19 @@ static int session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
         iap2_link_detect_start(&s->link, now);
     if (s->conf->link_start == WLCP_LINK_ACCESSORY_FIRST)
         start_link(s);
-    else if (s->conf->link_start == WLCP_LINK_AUTO) {
-        s->auto_pending = 1;
-        s->auto_at = now + s->conf->link_wait_ms;
-    }
+    else if (s->conf->link_start == WLCP_LINK_AUTO)
+        wl_deadline_set(&s->auto_start, now, s->conf->link_wait_ms);
     return 0;
 }
 
-int wlcp_session_open(wlcp_session *s, uint8_t initial_seq, uint32_t now)
+int wlcp_session_open(wlcp_session *s, uint8_t initial_seq, uint64_t now)
 {
     s->restarts = 0;
     s->state_written = 0;
     return session_open(s, initial_seq, now);
 }
 
-void wlcp_session_input(wlcp_session *s, const uint8_t *data, size_t n, uint32_t now)
+void wlcp_session_input(wlcp_session *s, const uint8_t *data, size_t n, uint64_t now)
 {
     s->now = now;
     if (!s->link_live || s->close_reason)
@@ -1650,19 +1631,19 @@ void wlcp_session_input(wlcp_session *s, const uint8_t *data, size_t n, uint32_t
     sendq_flush(s);
 }
 
-int wlcp_session_poll(wlcp_session *s, uint32_t now)
+int wlcp_session_poll(wlcp_session *s, uint64_t now)
 {
     int next = -1, d;
     s->now = now;
     if (!s->link_live || s->close_reason || s->phase == WP_CLOSED)
         return -1;
     if (gate_on(s)) {
-        if (chan_watch_on(s) && due(now, s->chan_poll_at))
+        if (chan_watch_on(s) && wl_deadline_due(&s->chan_poll, now))
             chan_poll(s);
         if (s->wifi_pending) {
             if (chan_settled(s))
                 request_wifi_cfg(s, s->wifi_pending_what);
-            else if ((uint32_t)(now - s->wifi_pending_at) >= s->conf->wifi_chan_max_wait_ms) {
+            else if (wl_elapsed_ms(now, s->wifi_pending_at) >= s->conf->wifi_chan_max_wait_ms) {
                 wlcp_log(WL_WARN, "hotspot channel not stable after %u ms: answering anyway", s->conf->wifi_chan_max_wait_ms);
                 s->wifi_pending = 0;
                 send_wifi_cfg(s, s->wifi_pending_what);
@@ -1671,83 +1652,62 @@ int wlcp_session_poll(wlcp_session *s, uint32_t now)
             if (s->close_reason)
                 return -1;
         }
-        d = chan_watch_on(s) ? until(now, s->chan_poll_at) : -1;
+        d = chan_watch_on(s) ? wl_deadline_left_ms(&s->chan_poll, now) : -1;
         if (s->wifi_pending && (!uptime_ok(s) || s->chan_off) && (d < 0 || d > GATE_POLL_MS)) /* waiting for the uptime or for
                                                                                                  wifi_chan_max_wait_ms: look again soon */
             d = GATE_POLL_MS;
-        if (d >= 0 && (next < 0 || d < next))
-            next = d;
+        next = d;
     }
     if (s->btp_on) {
-        if (due(now, s->btp_at)) {
-            s->btp_at = now + WLCP_BTPHONE_REFRESH_MS;
+        if (wl_deadline_due(&s->btp_refresh, now)) {
+            wl_deadline_set(&s->btp_refresh, now, WLCP_BTPHONE_REFRESH_MS);
             btp_write(s);
         }
-        d = until(now, s->btp_at);
-        if (next < 0 || d < next)
-            next = d;
+        next = wl_sooner_ms(next, wl_deadline_left_ms(&s->btp_refresh, now));
     }
-    if (s->auto_pending) {
-        if (due(now, s->auto_at)) {
-            s->auto_pending = 0;
-            if (iap2_link_get_state(&s->link) == IAP2_LINK_IDLE) {
-                wlcp_log(WL_INFO, "link: no SYN from the phone within %u ms", s->conf->link_wait_ms);
-                start_link(s);
-            }
-        } else
-            next = until(now, s->auto_at);
+    if (wl_deadline_due(&s->auto_start, now)) {
+        wl_deadline_clear(&s->auto_start);
+        if (iap2_link_get_state(&s->link) == IAP2_LINK_IDLE) {
+            wlcp_log(WL_INFO, "link: no SYN from the phone within %u ms", s->conf->link_wait_ms);
+            start_link(s);
+        }
     }
+    next = wl_sooner_ms(next, wl_deadline_left_ms(&s->auto_start, now));
     d = iap2_link_poll(&s->link, now);
     sendq_flush(s);
     if (s->close_reason)
         return -1;
-    if (d >= 0 && (next < 0 || d < next))
-        next = d;
-    if (s->join_on) {
-        if (due(now, s->join_poll_at))
-            join_poll(s);
-        if (s->join_on) {
-            d = until(now, s->join_poll_at);
-            if (next < 0 || d < next)
-                next = d;
-        }
-    }
+    next = wl_sooner_ms(next, d);
+    if (s->join_on && wl_deadline_due(&s->join_poll, now))
+        join_poll(s);
+    if (s->join_on)
+        next = wl_sooner_ms(next, wl_deadline_left_ms(&s->join_poll, now));
     d = aps_watch(s, now); /* first: a session it sees in this round keeps join_retry from firing */
-    if (d > 0 && (next < 0 || d < next))
-        next = d;
+    if (d > 0)
+        next = wl_sooner_ms(next, d);
     d = join_retry(s, now);
-    if (d > 0 && (next < 0 || d < next))
-        next = d;
+    if (d > 0)
+        next = wl_sooner_ms(next, d);
     if (start_due(s)) {
-        if (!s->gate_next || due(now, s->gate_next))
+        if (!wl_deadline_waiting(&s->gate_next, now))
             try_start(s);
         if (s->close_reason)
             return -1;
-        if (start_due(s)) {
-            d = until(now, s->gate_next);
-            if (next < 0 || d < next)
-                next = d;
-        }
+        if (start_due(s))
+            next = wl_sooner_ms(next, wl_deadline_left_ms(&s->gate_next, now));
     }
-    if (s->deadline_armed && due(now, s->deadline)) {
+    if (wl_deadline_due(&s->limit, now)) {
         if (s->phase == WP_HANDOVER && s->conf->handover_close_ms)
             want_close(s, "handover: closing the Bluetooth link");
         else {
-            wlcp_log(WL_WARN, "timeout in phase %s after %u ms", PN[s->phase], (unsigned)(now - s->phase_at));
+            wlcp_log(WL_WARN, "timeout in phase %s after %u ms", PN[s->phase], (unsigned)wl_elapsed_ms(now, s->phase_at));
             want_close(s, "phase timeout");
         }
         return -1;
     }
-    if (s->deadline_armed) {
-        d = until(now, s->deadline);
-        if (next < 0 || d < next)
-            next = d;
-    }
-    if (s->rg && s->transport == WLCP_TR_SESSION) { /* pending route guidance events and the mailbox heartbeat */
-        d = wlcp_rg_poll(s->rg, now);
-        if (d >= 0 && (next < 0 || d < next))
-            next = d;
-    }
+    next = wl_sooner_ms(next, wl_deadline_left_ms(&s->limit, now));
+    if (s->rg && s->transport == WLCP_TR_SESSION) /* pending route guidance events and the mailbox heartbeat */
+        next = wl_sooner_ms(next, wlcp_rg_poll(s->rg, now));
     return next;
 }
 
@@ -1763,9 +1723,9 @@ void wlcp_session_close(wlcp_session *s, const char *why)
     s->btp_on = 0; /* the file stays as it is: its ts_ms stops, the reader judges the age */
     memset(s->phone_mac, 0, sizeof s->phone_mac); /* the file keeps it; memory forgets it */
     memset(s->join_macs, 0, sizeof s->join_macs);
-    if (s->aps_due)
+    if (s->aps_resend.armed)
         wlcp_log(WL_INFO, "%s", "the re-send after the AirPlay session without RECORD is dropped: the Bluetooth link closed");
-    s->aps_due = 0;
+    wl_deadline_clear(&s->aps_resend);
     s->aps_id[0] = 0;
     if (s->phase != WP_CLOSED) {
         wlcp_log(WL_INFO, "phase %s -> CLOSED (%s)", PN[s->phase], why);
@@ -1779,7 +1739,8 @@ void wlcp_session_close(wlcp_session *s, const char *why)
     if (s->rg && s->transport == WLCP_TR_SESSION)
         wlcp_rg_end(s->rg, s->now); /* route state 0 once; latest.bin goes after the linger (wlcp_rg_poll) */
     if (s->state_written) {
-        state_write(s, "closed");
+        if (state_write(s, "closed"))
+            unlink(s->conf->session_state_path); /* no file says the same (the bridge library waits for either), a live state never ends */
         s->state_written = 0;
     }
 }

@@ -17,7 +17,7 @@ import java.util.Arrays;
  * Fingerprint: per class one text (name, superclass, sorted interface names, sorted declared fields as "name type",
  * sorted declared methods as "name(parameter types)return type", sorted constructors; members whose name contains '$'
  * are compiler artefacts and left out; modifiers are not part of it), all texts of the fixed class list joined and hashed
- * with 64-bit FNV-1a over the UTF-16 chars. EXPECTED is the value of the stock MU1161 classes; the build recomputes it
+ * with 64-bit FNV-1a over the UTF-16 chars. EXPECTED is the value of the stock classes of the firmware the JAR is built for; the build recomputes it
  * from the pinned stock jar (hmi/test TestIdentity) and fails on a difference. On the unit any difference or any
  * Throwable while computing it switches wl off for the start (WlRuntime.attach), with one log line.
  *
@@ -30,8 +30,9 @@ final class Identity {
     private Identity() {
     }
 
-    /** Fingerprint of the stock MU1161 classes (hmi/test TestIdentity recomputes it from the pinned jar). */
-    static final String EXPECTED = "cacbcf7a38b189d3";
+    /** Fingerprint of the stock classes: hmi.identity of the firmware profile, put into FirmwareValues by hmi/build.sh
+     *  (a compile-time constant: that class is not in the JAR). hmi/test TestWl recomputes it from the pinned jar. */
+    static final String EXPECTED = FirmwareValues.IDENTITY;
 
     static final String[] CLASSES = {
         "de.vw.mib.asl.internal.smartphoneintegration.target.HsmTarget",

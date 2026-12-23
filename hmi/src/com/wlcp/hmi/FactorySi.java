@@ -81,7 +81,7 @@ final class FactorySi extends DSIInterceptor implements SiPort {
     /** Factory API (javap, lsd-mu1161.jar): SmartPhoneIntegrationHelper.getTarget() (public static), HsmTarget
      *  .getPersistence(), SmartPhoneIntegrationPersistence.getLastConnectedDevicesList() / updateLastConnectedDevices
      *  (DeviceASLExtended) (marks the persistence dirty) / markDirty(Z) (AbstractSharedPersistable: starts the factory's
-     *  5 s write timer), DeviceASLExtended(Device) / setLastConnectionMethod(I) / setBlacklisted(Z). The HMI
+     *  5 s write timer), DeviceASLExtended(Device) / setLastConnectionMethod(I) / setBlacklisted(Z) (KnownPhone). The HMI
      *  finds a known device with SmartPhoneIntegrationHelper.findFirstCommonDeviceByAdress (String.compareTo of the
      *  addresses) and connects it without the popup when its lastConnectionMethod is 4 (CarPlay) and it is not
      *  blacklisted (DSIHandler.handleDsiApiupdateDiscoveredDevices). */
@@ -98,19 +98,19 @@ final class FactorySi extends DSIInterceptor implements SiPort {
             if (ConsentList.free(a)) continue;
             n++;
             if (a.equals(address)) {
-                int was = l[i].getLastConnectionMethod();
-                boolean blocked = l[i].isBlacklisted();
+                int was = KnownPhone.lastMethod(l[i]);
+                boolean blocked = KnownPhone.blocked(l[i]);
                 if (was == method && !blocked) return "already listed with last method ".concat(String.valueOf(method));
                 // the array holds the live entries (ArrayList.toArray): repair this one, then let the factory save it
-                l[i].setBlacklisted(false);
-                l[i].setLastConnectionMethod(method);
+                KnownPhone.setBlocked(l[i], false);
+                KnownPhone.setLastMethod(l[i], method);
                 p.markDirty(true);
                 return new StringBuffer("repaired (was last method ").append(was).append(blocked ? ", blacklisted" : "")
                         .append("; now ").append(method).append(")").toString();
             }
         }
         DeviceASLExtended d = new DeviceASLExtended(new Device(deviceId, name, type, address, method));
-        d.setLastConnectionMethod(method);
+        KnownPhone.setLastMethod(d, method);
         p.updateLastConnectedDevices(d);
         return new StringBuffer("added with last method ").append(method).append(" (").append(n)
                 .append(" other entries)").toString();

@@ -143,14 +143,6 @@ static void q_sleep(void *c, unsigned ms)
     nanosleep(&ts, NULL);
 }
 
-static uint32_t q_now(void *c)
-{
-    struct timespec ts;
-    (void)c;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
-}
-
 int mfi_i2c_qnx_open_dev(mfi_dev *out, const char *path, unsigned addr)
 {
     if (strlen(path) >= sizeof g_q.path)
@@ -165,7 +157,7 @@ int mfi_i2c_qnx_open_dev(mfi_dev *out, const char *path, unsigned addr)
     out->write = q_write;
     out->read = q_read;
     out->sleep_ms = q_sleep;
-    out->now_ms = q_now;
+    out->clock = wl_clock_mono();
     out->limit_ms = q_limit;
     return 0;
 }

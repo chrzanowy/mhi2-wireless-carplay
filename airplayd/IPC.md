@@ -55,7 +55,7 @@ and after every return), and `airplayd stopped listening: <reason>` whenever the
 iPhone: device node`, `wired iPhone: /fs entry`, `wired iPhone: PPS device object`, `no address on the hotspot interface`, `daemon stops`. (A changed hotspot address rebinds without these lines.)
 
 State file `receiver_state_path` (default `/ramdisk/wlcp/receiver-state`, empty = not written), written by airplayd with
-`.new` + rename at every change, removed at exit, at most 256 bytes, `key=value` lines, LF, unknown keys to be ignored:
+`.new` + rename at every change (a failed write is tried again every 500 ms), removed at exit, at most 256 bytes, `key=value` lines, LF, unknown keys to be ignored:
 
     v=1
     state=listening|yielded|idle
@@ -166,6 +166,7 @@ with audio): if that line never appears in a long session, `yes` can be consider
 | `/mnt/persist/wlcp/phones` (`phones_path`) | wlcpd → airplayd | wlcpd's map Bluetooth address → pairing, read at a session SETUP |
 | `/mnt/persist/wlcp/forget.pending` (`forget_pending_path`) | wlcpd → airplayd | pairings to remove at the next start |
 | `/ramdisk/wlcp/airplayd.err` (`err_path`) | airplayd → wlcpd | the last error for the settings app |
+| `/mnt/persist/pmcp/AID_SCALE_CP` (`aid_scale_path`) | CP settings page → airplayd | AID map scale, section "AID map scale"; read once at start, never written |
 
 57343, 57344 and 57345 are the ports of our own range; the configuration refuses a `ctl_port` equal to `hmi_nudge_port` or
 `listen_port`, and a `hmi_audio_port` equal to any of the three. Datagrams from any address other than 127.0.0.1 are ignored on both ports.
@@ -241,7 +242,7 @@ descriptor's logical maximum is the width and the height); values outside are cl
 | `button home` / `button back` | knob report with AC Home / AC Back, then 0 |
 | `button siri` | `requestSiri` siriAction 2 (down) then 3 (up) |
 | `siri [down\|up]` | `requestSiri` 2 and 3; or only 2 or only 3 |
-| `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true (every time). When the value differs from what the phone last got on that control connection (the `/info` value, or the last change; unknown = differs), also `uiAppearanceUpdate` and `mapAppearanceUpdate` `{uuid, appearanceMode 0 light / 1 dark, appearanceSetting 1}` for every display `/info` declares (main; alt when `alt_enable`), with the uuids of `/info`: the displays declare their appearance in `/info`, and `setNightMode` alone changed nothing on the phone (car 2026-12-17). Command names and params from the stock CarPlay SDK on MIB2 (reverse-engineering notes, not yet confirmed by a phone). Log: one INFO line `night N: setNightMode + uiAppearanceUpdate/mapAppearanceUpdate ...` per change, and the phone's reply to each of these three commands by name (`events: phone answered <status> to <type> cseq <n>`, INFO for 200, WARN otherwise). `status` ends in `night=0\|1\|?` |
+| `night 0\|1` | the car's day/night: kept (also without a session: answer `ok`) for the next `/info` (`nightMode`, the displays' `uiAppearanceMode`/`mapAppearanceMode`; until the first `night` after a start, the config's `night_mode`), and with a session sent as `setNightMode` nightMode false / true (every time). When the value differs from what the phone last got on that control connection (the `/info` value, or the last change; unknown = differs), also `uiAppearanceUpdate` and `mapAppearanceUpdate` `{uuid, appearanceMode 0 light / 1 dark, appearanceSetting 1}` for every display `/info` declares (main; alt when `alt_enable`), with the uuids of `/info`: the displays declare their appearance in `/info`, and `setNightMode` alone changed nothing on the phone (car 2026-12-17). Command names and params from the stock CarPlay SDK on MIB2 (reverse-engineering notes, not yet confirmed by a phone). Log: one INFO line `night N: setNightMode + uiAppearanceUpdate/mapAppearanceUpdate ...` per change, and the phone's reply to each of these three commands by name (`events: phone answered <status> to <type> cseq <n>`, INFO for 200, WARN otherwise). `status` ends in `night=0\|1\|? aidscale=100\|90\|80` (section "AID map scale") |
 | `ui [URL]`, `showui [URL]` | `requestUI` (params.url when given) |
 | `keyframe [alt]` | `forceKeyFrame` for the main (or the alt) display |
 | `zoom in\|out` | `changeMapZoomLevel` (zoomDirection 0 in, 1 out, from LIVI; [unverified] in the car) for the map on the alt display (CP's ZoomHook, steering-wheel zoom, issue #13); `err no map stream` without one |
@@ -632,6 +633,43 @@ is logged and never stops the daemon. On other systems nothing is set and one li
     asymmetry of the timing round trip); on 110 one sample per queue item (its last complete frame).
   - `rtt_ms n p50 max`: the raw delay (round trip less the phone's own time) of each timing response.
   A `session <id> end:` summary (without the latency fields).
+
+## AID map scale
+
+The CP project's settings page (pmcp-ui) lets the driver choose how large the map on the instrument cluster (AID) is drawn. The
+phone draws the cluster map at the scale the alt display's physical size gives, so a larger declared size = a smaller map
+(more map on the same pixels). Contract with the CP project (user decisions 2026-12-20):
+
+- File `/mnt/persist/pmcp/AID_SCALE_CP` (`aid_scale_path`), written only by CP: one line `100`, `90` or `80`. `100` is written
+  too (the file is not deleted when the driver goes back to 100). The same file drives the wired path (CP) and wireless
+  (airplayd). airplayd only reads it and never writes anything under `/mnt/persist/pmcp`.
+- Absent file, unreadable, not a regular file, more than 64 bytes, or any other content = 100. Strict parse: exactly `100`,
+  `90` or `80`, followed only by CR, LF, blanks or tabs (`100\r\n` is 100; `070`, `9 0`, ` 90`, `70`, empty = 100).
+- airplayd declares the alt display (type 111) in `/info` with `widthPhysical` / `heightPhysical` = base × 100 / percent,
+  rounded to the nearest mm. The base is the configuration's `alt_width_mm` × `alt_height_mm` (default 240 × 144, the wired
+  path's value), so a configuration override is still the 100 % base: 100 → 240 × 144, 90 → 267 × 160, 80 → 300 × 180.
+- Only that physical size changes. The pixels (`alt_width` × `alt_height`, 800 × 480), the safe area (`alt_safe_*`), the
+  cluster video path (stream 111 into the AID ring: it uses pixels only), the main display and every other key stay as
+  configured. Nothing else in airplayd reads `alt_width_mm` / `alt_height_mm` (only `/info`, info.c).
+- Read once at airplayd start, after the configuration, the `-o` overlays and the tuning overlay (`airplayd -n` does not read
+  it). A change on the settings page applies at the next airplayd start (the next unit start, or when the supervisor restarts
+  airplayd); a running session keeps the size it was given. Not a tuning-overlay key.
+- `aid_scale_path = ""` switches the feature off (always 100).
+- Log, one line at start: `aid scale: 90% from /mnt/persist/pmcp/AID_SCALE_CP -> alt 267x160 mm (800x480 px)`,
+  `aid scale: 100% (no file) -> alt 240x144 mm (800x480 px)`, `aid scale: 100% (aid_scale_path empty: off) -> ...` (INFO);
+  what was found but not taken as a WARN, the content shown as printable ASCII (others as `?`), at most 16 characters:
+  `aid scale: 100% (<path> holds "070", not 100/90/80) -> alt 240x144 mm (800x480 px)`, `... unreadable, errno N`,
+  `... is not a regular file`. The command port's `status` ends in `aidscale=<percent in force>`.
+
+Configuration example:
+
+```
+# AID map scale: the CP settings file (one line 100 / 90 / 80); "" = off (always 100)
+aid_scale_path = /mnt/persist/pmcp/AID_SCALE_CP
+# the 100 % base (the phone gets base * 100 / percent mm)
+alt_width_mm = 240
+alt_height_mm = 144
+```
 
 ## Not here (yet)
 

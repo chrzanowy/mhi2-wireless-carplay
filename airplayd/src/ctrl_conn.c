@@ -7,7 +7,6 @@
 #include "ctrl_conn.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +19,7 @@
 #include "pcrypto.h"
 #include "rtsp.h"
 #include "tlv8.h"
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 #define PLIST_TYPE "application/x-apple-binary-plist"
@@ -383,29 +383,7 @@ static int on_info(ctrl_conn *c, const rtsp_msg *m)
 /* the phone asked the car to drop Bluetooth (it moves to the Wi-Fi session): request file for the bridge library in btstack, which
    closes the phone's iAP2 RFCOMM channel at once (as another receiver does) when its switch BT_RELEASE_ON exists (every working receiver drops Bluetooth
    here; clean-room report iap2-in-airplay-20261122.md section 5). v=1, ts_ms (this daemon's clock), .new + rename. 0 = written */
-static int bt_release_request(const ap_conf *conf)
-{
-    char tmp[AP_PATH_MAX + 8], line[64];
-    int fd, n, ok;
-    if (!conf->bt_release_path[0])
-        return -1;
-    if (snprintf(tmp, sizeof tmp, "%s.new", conf->bt_release_path) >= (int)sizeof tmp)
-        return -1;
-    n = snprintf(line, sizeof line, "v=1\nts_ms=%llu\n", (unsigned long long)(ap_now_ns() / 1000000u));
-    if (n < 0 || n >= (int)sizeof line)
-        return -1;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, line, (size_t)n) == n;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, conf->bt_release_path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
+static int bt_release_request(const ap_conf *conf) { return appf_request_write(conf->bt_release_path, ap_now_ns() / 1000000u); }
 
 static int on_command(ctrl_conn *c, const rtsp_msg *m)
 {
@@ -652,7 +630,7 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
     idle = c->env->conf->idle_timeout_s;
     session_tick(&c->sess, now);
     if (!c->verified && c->env->conf->preverify_timeout_s &&
-        now - c->opened_ns > (uint64_t)c->env->conf->preverify_timeout_s * 1000000000ull) {
+        wl_elapsed_ns(now, c->opened_ns) > (uint64_t)c->env->conf->preverify_timeout_s * 1000000000ull) {
         wlcp_log(WL_INFO, "control %s: not verified within %u s, closed", c->mask, c->env->conf->preverify_timeout_s);
         if (c->pv.state) /* a phone that began pair-verify (not any hotspot client) */
             appf_err_set(c->env->conf->err_path, "E_SESSION_TIMEOUT", "verify", now / 1000000u);
@@ -665,12 +643,12 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
            (issue #11 tester 2026-12-16). Fail fast: end the session, the phone starts a new one with a new channel. */
         const ap_conf *cf = c->env->conf;
         events_check(&c->sess.ev, now, cf->events_stall_s * 1000u);
-        if (cf->events_lost_end_s && c->sess.recorded && c->sess.ev.lost_ns && now >= c->sess.ev.lost_ns &&
-            now - c->sess.ev.lost_ns >= (uint64_t)cf->events_lost_end_s * 1000000000ull) {
+        if (cf->events_lost_end_s && c->sess.recorded && c->sess.ev.lost_ns &&
+            wl_elapsed_ns(now, c->sess.ev.lost_ns) >= (uint64_t)cf->events_lost_end_s * 1000000000ull) {
             wlcp_log(WL_WARN,
                      "control %s: the event channel is lost (%s, %llu ms ago) and the phone cannot reopen it: session ended so the "
                      "phone starts a new one (touch, keyframes, night mode); %lu stale commands were dropped",
-                     c->mask, c->sess.ev.lost_why, (unsigned long long)((now - c->sess.ev.lost_ns) / 1000000u), c->sess.ev.dropped_old);
+                     c->mask, c->sess.ev.lost_why, (unsigned long long)(wl_elapsed_ns(now, c->sess.ev.lost_ns) / 1000000u), c->sess.ev.dropped_old);
             c->dead = 1;
             return;
         }
@@ -678,11 +656,12 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
     if (idle) {
         /* anything from the phone counts: control bytes, keep-alive beacons, timing replies, stream data, event channel (with the
            screen taken by the car the phone may send only keep-alive beacons every ~10 s) */
-        uint64_t last = c->last_rx_ns;
+        uint64_t last = c->last_rx_ns, silent;
         if (c->sess.last_activity_ns > last)
             last = c->sess.last_activity_ns;
         if (c->sess.ev.last_rx_ns > last)
             last = c->sess.ev.last_rx_ns;
+        silent = wl_elapsed_ns(now, last);
         {
             /* V5-8 (visit 4: Wi-Fi off in the phone -> black screen for ~48 s): the phone is gone when nothing came for
                gone_silence_s AND our timing requests (every ~3 s) went unanswered several times in a row. Video is never the
@@ -697,23 +676,23 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
             }
             /* also before RECORD (car 2026-12-17): a phone that closed the event channel of a set-up session has given it up */
             if (cf->gone_after_events_s && (c->sess.recorded || c->sess.active) && c->evclose_ns &&
-                now - last > (uint64_t)cf->gone_after_events_s * 1000000000ull) {
+                silent > (uint64_t)cf->gone_after_events_s * 1000000000ull) {
                 unsigned from = c->sess.tc.sent_at_rx > c->evclose_sent ? c->sess.tc.sent_at_rx : c->evclose_sent;
                 unsigned since = c->sess.tc.sent - from;
                 if (since >= 1) {
                     wlcp_log(WL_INFO,
                              "control %s: the phone is gone: event channel closed by the phone %llu ms ago, nothing for %llu ms, %u timing "
                              "requests unanswered",
-                             c->mask, (unsigned long long)((now > c->evclose_ns ? now - c->evclose_ns : 0) / 1000000u),
-                             (unsigned long long)((now - last) / 1000000u), since);
+                             c->mask, (unsigned long long)(wl_elapsed_ns(now, c->evclose_ns) / 1000000u),
+                             (unsigned long long)(silent / 1000000u), since);
                     c->dead = 1;
                     return;
                 }
             }
             if (cf->gone_timing_miss && c->sess.recorded && cf->gone_silence_s < idle &&
-                now - last > (uint64_t)cf->gone_silence_s * 1000000000ull && miss >= cf->gone_timing_miss) {
+                silent > (uint64_t)cf->gone_silence_s * 1000000000ull && miss >= cf->gone_timing_miss) {
                 wlcp_log(WL_INFO, "control %s: the phone is gone: nothing for %llu ms and %u timing requests unanswered in a row",
-                         c->mask, (unsigned long long)((now - last) / 1000000u), miss);
+                         c->mask, (unsigned long long)(silent / 1000000u), miss);
                 c->dead = 1;
                 return;
             }
@@ -725,17 +704,17 @@ void ctrl_conn_tick(ctrl_conn *c, uint64_t now)
                timing port); off by default (setup_gone_miss = 0): the dnsmasq fix of wlcp-guard removes the main trigger. */
             if (cf->setup_gone_miss && c->sess.active && !c->sess.recorded && c->sess.timing_on && c->sess.tc.received > 0 &&
                 cf->setup_gone_s < idle &&
-                now - last > (uint64_t)cf->setup_gone_s * 1000000000ull && miss >= cf->setup_gone_miss) {
+                silent > (uint64_t)cf->setup_gone_s * 1000000000ull && miss >= cf->setup_gone_miss) {
                 wlcp_log(WL_INFO,
                          "control %s: the phone is gone before RECORD: nothing for %llu ms and %u timing requests unanswered in a row "
                          "(setup_gone_s)",
-                         c->mask, (unsigned long long)((now - last) / 1000000u), miss);
+                         c->mask, (unsigned long long)(silent / 1000000u), miss);
                 appf_err_set(c->env->conf->err_path, "E_SESSION_TIMEOUT", "setup", now / 1000000u);
                 c->dead = 1;
                 return;
             }
         }
-        if (now - last <= (uint64_t)idle * 1000000000ull)
+        if (silent <= (uint64_t)idle * 1000000000ull)
             return;
         wlcp_log(WL_INFO, "control %s: nothing from the phone for %u s", c->mask, idle);
         if (!c->sess.recorded)

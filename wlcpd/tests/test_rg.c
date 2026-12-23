@@ -135,7 +135,7 @@ static void m_u64(msg *m, uint16_t key, uint64_t v)
 }
 static void m_s16(msg *m, uint16_t key, int v) { iap2_wr_param_u16(&m->w, key, (uint16_t)(int16_t)v); }
 /* hands the parameters (after the 6-byte message header) to the mailbox */
-static void m_send(wlcp_rg *g, msg *m, uint32_t now)
+static void m_send(wlcp_rg *g, msg *m, uint64_t now)
 {
     m->n = iap2_wr_msg_end(&m->w);
     if (m->n < IAP2_MSG_HDR) {
@@ -146,7 +146,7 @@ static void m_send(wlcp_rg *g, msg *m, uint32_t now)
     wlcp_rg_message(g, (uint16_t)(m->b[4] << 8 | m->b[5]), m->b + IAP2_MSG_HDR, (size_t)m->n - IAP2_MSG_HDR, now);
 }
 static void route(wlcp_rg *g, uint16_t comp, int state, int index, long dist, long rem_m, long rem_s, const char *road, int lanes,
-                  uint32_t now)
+                  uint64_t now)
 {
     msg m;
     m_begin(&m, 0x5201, comp);
@@ -169,7 +169,7 @@ static void route(wlcp_rg *g, uint16_t comp, int state, int index, long dist, lo
     iap2_wr_param_str(&m.w, 19, "Apple Maps");
     m_send(g, &m, now);
 }
-static void maneuver(wlcp_rg *g, uint16_t comp, int index, int type, int side, int junction, int angle, int has_angle, uint32_t now)
+static void maneuver(wlcp_rg *g, uint16_t comp, int index, int type, int side, int junction, int angle, int has_angle, uint64_t now)
 {
     msg m;
     m_begin(&m, 0x5202, comp);
@@ -183,7 +183,7 @@ static void maneuver(wlcp_rg *g, uint16_t comp, int index, int type, int side, i
     m_send(g, &m, now);
 }
 /* lane guidance: lane 0 left (-90), lane 1 straight (0, preferred and highlighted) */
-static void lanes(wlcp_rg *g, uint16_t comp, int index, uint32_t now)
+static void lanes(wlcp_rg *g, uint16_t comp, int index, uint64_t now)
 {
     msg m;
     m_begin(&m, 0x5204, comp);

@@ -1,6 +1,6 @@
 #!/bin/ksh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# wlcp: wireless CarPlay for the VW MHI2 head unit, firmware MU1161 (QNX 6.5, ksh). Small fail-closed dispatcher that is started
+# wlcp: wireless CarPlay for the VW MHI2 head unit, firmware @@FIRMWARE@@ (QNX 6.5, ksh). Small fail-closed dispatcher that is started
 # from the green engineering menu (GEM) through the M.I.B. tool on the SD card. It belongs to this project only: it installs under
 # /mnt/app/wlcp, keeps switches and markers under /mnt/persist/wlcp and volatile files under /ramdisk/wlcp. The only file of any
 # other project that it looks at is /mnt/persist/pmcp/DISABLED (read only, an extra kill switch).
@@ -55,7 +55,7 @@ MANIFEST='
 '
 SELFTEST_SHA="@@SELFTEST_SHA@@"
 SELFTEST_SIZE="@@SELFTEST_SIZE@@"
-# the factory Bluetooth stack of firmware MU1161 (any other content is refused)
+# the factory Bluetooth stack of firmware @@FIRMWARE@@ (any other content is refused)
 STOCK_BT_SHA="@@STOCK_BT_SHA@@"
 STOCK_BT_SIZE="@@STOCK_BT_SIZE@@"
 # Every SHA-256 above (manifest, IDs, factory file) -> the SHA-1 the unit actually computes (factory sha1sum, hash_of).
@@ -469,7 +469,7 @@ hs_say() {
 
 # ---------------------------------------------------------------- WL install
 # What is installed (rows of MANIFEST): btstack = the wrapper (BT_WRAPPER); /mnt/app/wlcp/bt/NAME for every other row bt/NAME (the
-# bridge library, wlcpd, wlcp-guard.sh, airplayd, wlcp-bonjour, their configs, wlcp-fw.sh, wlcpd-mac.conf);
+# bridge library, wlcpd, wlcp-guard.sh, airplayd, wlcp-bonjour, their configs, wlcp-fw.sh, wlcpd-mac.conf, FLAGS = the flag list);
 # wlcpd.conf is the card's config plus ONE line "uaputl_path = DIR/uaputl" for the first DIR of WLCPD_UAP that holds an executable
 # uaputl (pinned per directory); bt/real/btstack = the factory btstack; bt/INSTALLED = the install record (below).
 # The order of WL install (every step can be interrupted: running WL install again finishes it, from any state):
@@ -809,8 +809,28 @@ wl_off_fail() { # a failure after ENABLED was deleted
     fail "$1"
 }
 
+# foreign_wl: another project's port of this receiver, which uses the same folders, is on the unit (MU1367: CarPlay Maps v1.7.x with
+# wireless). Its Bluetooth start file is named in the launcher configuration, or its own folder says anything but "removed" (its
+# uninstall leaves the folder with that word). What cannot be read counts as installed. Shell built-ins only; read-only.
+foreign_wl() {
+    _fo_d="$APP/carplay-mu1367-openwl-s2"
+    if [ -e "$_fo_d" ]; then
+        _fo_s=""
+        [ -r "$_fo_d/STATE" ] && read _fo_s < "$_fo_d/STATE"
+        [ "$_fo_s" = removed ] || return 0
+    fi
+    _fo_c="$MMX/mnt/system/etc/eso/production/connectivity.json"
+    [ -e "$_fo_c" ] || return 1
+    [ -r "$_fo_c" ] || return 0
+    while read _fo_l || [ -n "$_fo_l" ]; do
+        case "$_fo_l" in *btstack_wrap*) return 0 ;; esac
+    done < "$_fo_c"
+    return 1
+}
+
 do_wl_install() {
     selftest
+    foreign_wl && fail "OTHER_WIRELESS_CARPLAY_INSTALLED (another project's wireless CarPlay is on this unit: remove it with its own card first; nothing was changed)"
     verify_payload
     [ -f "$BTS" ] || fail "BT_BTSTACK_NOT_FOUND"
     need_free /mnt/persist $FLOOR_PERSIST PERSIST
@@ -818,7 +838,7 @@ do_wl_install() {
     # 1. the factory btstack this install keeps: checked before anything is written
     if matches "$BTS" "$STOCK_BT_SHA" "$STOCK_BT_SIZE"; then FSRC=$BTS
     elif matches "$BTDIR/real/btstack" "$STOCK_BT_SHA" "$STOCK_BT_SIZE"; then FSRC="$BTDIR/real/btstack"
-    else fail "NO_VERIFIED_FACTORY_BTSTACK (btstack is not the factory file of MU1161 and /mnt/app/wlcp/bt/real/btstack does not verify: nothing was changed)"; fi
+    else fail "NO_VERIFIED_FACTORY_BTSTACK (btstack is not the factory file of @@FIRMWARE@@ and /mnt/app/wlcp/bt/real/btstack does not verify: nothing was changed)"; fi
     FRESH=yes
     if wl_present || [ "$FSRC" != "$BTS" ]; then FRESH=no; fi
     if [ $FRESH = yes ]; then say "New install (no earlier WL install on this unit)"
@@ -849,7 +869,7 @@ do_wl_install() {
                 { cat "$PAYLOAD/$_i_p" > "$NEWB/wlcpd.conf"; } 2>/dev/null || wl_fail "COPY_WLCPD_CONF"
                 if [ -n "$WD_UAP_DIR" ]; then { echo "uaputl_path = $WD_UAP_DIR/uaputl" >> "$NEWB/wlcpd.conf"; } 2>/dev/null || wl_fail "COPY_WLCPD_CONF"; fi
                 chmod 644 "$NEWB/wlcpd.conf" || wl_fail "COPY_WLCPD_CONF" ;;
-            *)  case "$_i_f" in *.conf|*.so) _i_m=644 ;; *) _i_m=755 ;; esac
+            *)  case "$_i_f" in *.conf|*.so|FLAGS) _i_m=644 ;; *) _i_m=755 ;; esac
                 cp "$PAYLOAD/$_i_p" "$NEWB/$_i_f" && chmod $_i_m "$NEWB/$_i_f" || wl_fail "COPY_$_i_k" ;;
         esac
     done <<IEOF
@@ -930,6 +950,10 @@ IEOF
 
 do_wl_uninstall() {
     selftest
+    # the files in bt/ are the other project's, unless our install record is there (a mix of both must stay removable)
+    if [ ! -s "$INSTALLED" ] && foreign_wl; then
+        fail "OTHER_WIRELESS_CARPLAY_INSTALLED (another project's wireless CarPlay is on this unit: remove it with its own card; nothing was changed)"
+    fi
     # switched off before anything is checked: that direction is always safe
     rm -f "$PERSIST/ENABLED" 2>/dev/null
     [ ! -e "$PERSIST/ENABLED" ] || fail "ENABLED_MARKER_NOT_REMOVED"
@@ -1153,11 +1177,23 @@ tail3() {
     fi
 }
 
+# the flag list bt/FLAGS (contract FLAGS 1, read by the CP project's flags view): its header and the number of flag records
+flags_say() {
+    [ -e "$BTDIR/FLAGS" ] || return 0
+    _fl_h=""; _fl_n=0
+    while read _fl_l; do
+        if [ -z "$_fl_h" ]; then _fl_h=$_fl_l; continue; fi
+        case "$_fl_l" in flag\|*) _fl_n=$((_fl_n + 1)) ;; esac
+    done < "$BTDIR/FLAGS"
+    if [ "$_fl_h" = "FLAGS 1" ]; then say "  flag list: FLAGS 1, $_fl_n flags"; else say "  flag list: unreadable"; fi
+}
+
 do_wl_status() {
     selftest
     wl_state
     say "WL: `wl_state_text`"
     wl_record
+    flags_say
     if [ -e "$PERSIST/ENABLED" ]; then say "  ENABLED: yes"; else say "  ENABLED: no (the wrapper does nothing: factory btstack)"; fi
     [ -e "$AID_OFF" ] && say "  the AID project's DISABLED switch exists: the wrapper does nothing"
     [ -e "$PERSIST/BT_DISABLED" ] && say "  BT_DISABLED exists (the rescue card's switch): the wrapper does nothing; WL install deletes it"

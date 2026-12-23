@@ -35,6 +35,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wl_clock.h"
 #include "wlcp_conf.h"
 
 #define WLCP_RG_SNAP 33088u         /* RGI1 image size (field at +8), = 64 + 16 x 2064 */
@@ -56,11 +57,11 @@ typedef struct {
     uint16_t comp_in, comp_out; /* the component we declared; what the mailbox shows (0 = unchanged) */
     /* state */
     int active;                 /* begun, not ended */
-    int lingering;              /* ended: latest.bin is removed at delete_at */
-    uint32_t delete_at;
+    wl_deadline linger;         /* ended: latest.bin is removed then */
     int dirty;                  /* events not yet written */
     uint32_t unwritten;         /* events since the last write */
-    uint32_t last_write, begin_at;
+    wl_deadline beat;           /* the next heartbeat write: WLCP_RG_HEARTBEAT_MS after the last write */
+    uint64_t begin_at;
     uint32_t seq, session, serial, life_s, life_ns, n_begin;
     uint64_t nonce;
     int route_state;            /* last 0x5201 state seen in this mailbox session, -1 none */
@@ -80,12 +81,12 @@ int wlcp_rg_enabled(const wlcp_rg *g);
 void wlcp_rg_startup_clean(const wlcp_rg *g);
 /* 0 = mailbox session started (or already running), -1 = off or the directory/baseline could not be written (logged; it tries
  * again at every poll while active). */
-int wlcp_rg_begin(wlcp_rg *g, uint32_t now);
-void wlcp_rg_message(wlcp_rg *g, uint16_t id, const uint8_t *params, size_t len, uint32_t now);
-int wlcp_rg_poll(wlcp_rg *g, uint32_t now);
-void wlcp_rg_end(wlcp_rg *g, uint32_t now);
+int wlcp_rg_begin(wlcp_rg *g, uint64_t now);
+void wlcp_rg_message(wlcp_rg *g, uint16_t id, const uint8_t *params, size_t len, uint64_t now);
+int wlcp_rg_poll(wlcp_rg *g, uint64_t now);
+void wlcp_rg_end(wlcp_rg *g, uint64_t now);
 /* Daemon exit: ends an active session and removes latest.bin at once. */
-void wlcp_rg_shutdown(wlcp_rg *g, uint32_t now);
+void wlcp_rg_shutdown(wlcp_rg *g, uint64_t now);
 
 /* test support: builds the current image (RGM1 + RGI1) into g->img without writing; returns its size */
 size_t wlcp_rg_build(wlcp_rg *g);

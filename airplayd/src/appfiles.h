@@ -13,6 +13,8 @@
 
 /* D1: v=1, peer=<hex>, bt=<AA:..|->, name=<percent-encoded>, ts_ms=<CLOCK_MONOTONIC ms>; mode 0600. 0 written. */
 int appf_peer_seen_write(const char *path, const char *peer_hex, const char *bt, const char *name, uint64_t ts_ms);
+/* a request for the bridge library in btstack (bt_release_path, bt_reopen_path): v=1, ts_ms; mode 0644. 0 written, -1 (errno) */
+int appf_request_write(const char *path, uint64_t ts_ms);
 /* D3: 0 no file or allow=all (every phone), 1 allow=<bt> in allow, -1 unreadable or malformed (treated as every phone) */
 int appf_policy_read(const char *path, char allow[18]);
 /* the Bluetooth addresses wlcpd's phones file gives for this pairing; how many were put in out (at most max) */

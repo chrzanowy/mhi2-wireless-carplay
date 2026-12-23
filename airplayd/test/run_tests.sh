@@ -14,7 +14,8 @@
 #     microphone, input, HMI files)
 #     5 and 6 need AIRPLAYD_SAILPLAY_DIR (or PAIR_SAILPLAY_DIR) = a checkout of harbour-sailplay you made yourself, else SKIPPED
 #  7. app_e2e.py (../test): the settings app's daemon side end to end with the real wlcpd main loop (automatic forget)
-#  8. airplayd -n on the example config
+#  8. airplayd -n on the example config, then the daemon alone: overlays, a stuck thread, reopen requests, the cable, a state file
+#     or a reopen request that cannot be written
 # AddressSanitizer: `make test SAN="-fsanitize=address,undefined"` where it works (it hangs at start-up on the author's Mac).
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
@@ -228,5 +229,84 @@ no_self_yield() {
     echo "airplayd: 6 cable cycles on the interface address, one yield each"
 }
 step "cable cycles on the interface" no_self_yield
+# The receiver state file cannot be written (a directory where its temporary file goes): tried again until it says what is, also
+# when the state does not change any more; one log line per streak
+state_file_retry() {
+    local D="$T/staterr" pid port i s
+    rm -rf "$D"; mkdir -p "$D/pair" "$D/hmi" "$D/fs" "$D/pps" "$D/receiver-state.new"
+    port=$((20000 + RANDOM % 20000))
+    { echo "log_path = $D/airplayd.log"; echo "pid_path = $D/airplayd.pid"; echo "log_level = 3"; echo "log_floor_kb = 0"
+      echo "listen_addr = 127.0.0.1"; echo "listen_port = $port"; echo "ctl_port = 0"; echo "hmi_nudge_port = 0"; echo "hmi_audio_port = 0"
+      echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
+      echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
+      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
+      echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
+      echo "bt_reopen_path = $D/btro"; echo "bt_reopen_after_session_s = 0"
+      echo "video_backend = file"; echo "video_file = $D/video.h264"; echo "audio_sink = none"
+    } > "$D/airplayd.conf"
+    "$B/airplayd" -c "$D/airplayd.conf" > "$D/out.txt" 2>&1 & pid=$!
+    for i in $(seq 1 50); do grep -q "airplayd started" "$D/airplayd.log" 2>/dev/null && break; sleep 0.1; done
+    sleep 1.5
+    s="first: $(cat "$D/receiver-state" 2>/dev/null || echo absent), $(grep -c "state file not written" "$D/airplayd.log") line(s)"
+    rmdir "$D/receiver-state.new"
+    for i in $(seq 1 30); do grep -q "state=listening" "$D/receiver-state" 2>/dev/null && break; sleep 0.1; done
+    s="$s; then: $(grep state= "$D/receiver-state" 2>/dev/null)"
+    # the cable while the file says listening: the change that must not get lost
+    mkdir "$D/receiver-state.new"; printf 'vendor_id::0x05ac\n' > "$D/pps/iphone"
+    for i in $(seq 1 50); do grep -q "receiver .* -> yielded" "$D/airplayd.log" && break; sleep 0.1; done
+    rmdir "$D/receiver-state.new"
+    for i in $(seq 1 30); do grep -q "state=yielded" "$D/receiver-state" 2>/dev/null && break; sleep 0.1; done
+    s="$s; cable: $(grep state= "$D/receiver-state" 2>/dev/null)"
+    kill $pid 2>/dev/null; wait $pid 2>/dev/null
+    [ "$s" = "first: absent, 1 line(s); then: state=listening; cable: state=yielded" ] || { echo "$s"; tail -20 "$D/airplayd.log"; return 1; }
+    echo "airplayd: $s"
+}
+step "receiver state file retried" state_file_retry
+# back from the cable, but the reopen request or the receiver state cannot be written (a directory where the temporary file goes):
+# the request follows once both work; none when a phone has connected or the cable is back meanwhile
+reopen_retry() {
+    local D="$T/reoperr" pid port i s
+    rm -rf "$D"; mkdir -p "$D/pair" "$D/hmi" "$D/fs" "$D/pps"
+    port=$((20000 + RANDOM % 20000))
+    { echo "log_path = $D/airplayd.log"; echo "pid_path = $D/airplayd.pid"; echo "log_level = 3"; echo "log_floor_kb = 0"
+      echo "listen_addr = 127.0.0.1"; echo "listen_port = $port"; echo "ctl_port = 0"; echo "hmi_nudge_port = 0"; echo "hmi_audio_port = 0"
+      echo "pi_file = $D/pair/pi"; echo "pk_file = $D/pair/pk.hex"; echo "ltsk_file = $D/pair/ltsk"; echo "peers_file = $D/pair/peers"
+      echo "bt_phone_path = "; echo "auth_signer = fake"; echo "test_hooks = yes"; echo "wired_ipod_dev = "
+      echo "wired_fs_dir = $D/fs"; echo "wired_pps_dir = $D/pps"
+      echo "receiver_state_path = $D/receiver-state"; echo "heartbeat_path = $D/hb"; echo "phone_gone_path = $D/gone"
+      echo "bt_reopen_path = $D/btro"; echo "bt_reopen_after_session_s = 0"
+      echo "video_backend = file"; echo "video_file = $D/video.h264"; echo "audio_sink = none"
+      echo "wired_quiet_s = 1"
+    } > "$D/airplayd.conf"
+    "$B/airplayd" -c "$D/airplayd.conf" > "$D/out.txt" 2>&1 & pid=$!
+    rx() { local i; for i in $(seq 1 80); do [ "$(grep "receiver .* -> " "$D/airplayd.log" 2>/dev/null | tail -1 | sed 's/.* -> \([a-z]*\).*/\1/')" = $1 ] && return; sleep 0.1; done; s="$s never-$1"; }
+    plug() { printf 'vendor_id::0x05ac\n' > "$D/pps/iphone"; rx yielded; }
+    unplug() { rm -f "$D/pps/iphone"; rx listening; }
+    asked() { [ -e "$D/btro" ] && echo asked || echo none; }
+    said() { grep -c "$1" "$D/airplayd.log"; }
+    s=
+    rx listening
+    # the request cannot be written: one log line over several tries, then one request
+    plug; mkdir "$D/btro.new"; unplug; sleep 4.5
+    s="$s request:$(asked),$(said "reopen request not written")"
+    rmdir "$D/btro.new"; for i in $(seq 1 30); do [ -e "$D/btro" ] && break; sleep 0.1; done
+    s="$s,$(asked),$(said "back from the cable: Bluetooth reopen request written")"
+    rm -f "$D/btro"; sleep 2.5; s="$s,$(asked)"
+    # the receiver state cannot be written: no request before it says listening
+    plug; mkdir "$D/receiver-state.new"; unplug; sleep 2.5
+    s="$s state:$(asked),$(said "reopen request waits for the receiver state file")"
+    rmdir "$D/receiver-state.new"; for i in $(seq 1 30); do [ -e "$D/btro" ] && break; sleep 0.1; done
+    s="$s,$(asked),$(grep state= "$D/receiver-state")"; rm -f "$D/btro"
+    # a phone connects while the request waits, and leaves before it is due
+    plug; mkdir "$D/btro.new"; unplug; exec 9<> "/dev/tcp/127.0.0.1/$port"; sleep 0.7; exec 9>&-; rmdir "$D/btro.new"; sleep 3
+    s="$s phone:$(asked)"
+    # the cable is back while the request waits
+    plug; mkdir "$D/btro.new"; unplug; plug; rmdir "$D/btro.new"; sleep 3
+    s="$s cable:$(asked)"
+    kill $pid 2>/dev/null; wait $pid 2>/dev/null
+    [ "$s" = " request:none,1,asked,1,none state:none,1,asked,state=listening phone:none cable:none" ] || { echo "$s"; tail -30 "$D/airplayd.log"; return 1; }
+    echo "airplayd:$s"
+}
+step "bt reopen request retried" reopen_retry
 echo "airplayd tests: $PASSED passed, $FAILED failed, $SKIPPED skipped"
 [ $FAILED = 0 ]

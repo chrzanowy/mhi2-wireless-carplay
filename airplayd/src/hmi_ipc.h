@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wl_clock.h"
+
 enum { HMI_NONE = 0, HMI_OFFERED = 1, HMI_UP = 2 };
 enum { HMI_REQ_NONE = 0, HMI_REQ_CONNECT = 1, HMI_REQ_DISCONNECT = 2 };
 
@@ -26,17 +28,17 @@ typedef struct {
     unsigned refresh_ms;
     int state;
     char id[33], name[64], bt[18], extra[128];
-    uint64_t last_write_ms;
+    wl_deadline rewrite;      /* the next refresh of the file: refresh_ms after the last try, written or not */
     int have_seen;
     char seen_hmi[24];
     unsigned long seen_seq;
+    int on_disk;              /* a file of ours is at session_path: a session's, or the one without a session (v=1 + hotspot=want) */
     unsigned writes, write_errors, requests, stale;
     /* hint file */
     int hint;                 /* hotspot=want read at the last check */
-    int hint_file;            /* the file without a session (v=1 + hotspot=want) is ours on disk */
-    int hint_checked;         /* without a session: checked since the last state change */
     int hint_junk_logged;     /* other lines were logged (once, until the hint file goes away) */
-    uint64_t hint_check_ms;
+    wl_deadline idle_step;    /* without a session: the next look at the hint, or try to remove a file that could not be
+                                 removed (unarmed = at once) */
     unsigned hint_ignored;    /* lines ignored */
 } hmi_ipc;
 
@@ -47,14 +49,14 @@ void hmi_init(hmi_ipc *h, const char *session_path, const char *request_path, un
 void hmi_new_id(hmi_ipc *h, uint64_t now_ms);
 /* Writes the file at once when anything changed; name/bt may be NULL (kept). extra: the modes text (may be NULL). 0 or -1. */
 int hmi_publish(hmi_ipc *h, int state, const char *name, const char *bt, const char *extra, uint64_t now_ms);
-/* Removes the session file (state none). With a hint the file without a session follows at the next hmi_tick. */
+/* Removes the session file (state none); hmi_tick tries again when that failed. With a hint the file without a session follows at the next hmi_tick. */
 void hmi_clear(hmi_ipc *h);
 /* The supervisor's hint file ("" or NULL = off); read at the next hmi_tick / hmi_publish. */
 void hmi_set_hint_path(hmi_ipc *h, const char *path);
 /* At exit: removes the session file or the file without a session, whichever is ours. */
 void hmi_close(hmi_ipc *h);
 /* Heartbeat: rewrites the file when refresh_ms passed; without a session reads the hint file every refresh_ms and writes or
-   removes the file without a session. */
+   removes the file without a session. A write or removal that failed is tried again every refresh_ms, without a log line. */
 void hmi_tick(hmi_ipc *h, uint64_t now_ms);
 /* ms until hmi_tick has work (-1 none). */
 int hmi_timeout_ms(const hmi_ipc *h, uint64_t now_ms);

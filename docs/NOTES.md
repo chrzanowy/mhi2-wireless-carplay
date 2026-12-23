@@ -64,7 +64,8 @@ longer need any other project's install state; no log folder and nothing else is
   build equal what `wlcp.sh` prints in `WL_INSTALL_OK`, prefixes `WL_INSTALL_OK `/`WLCP_FAIL=`/`WLCP_UNINSTALL_OK`, listed in the manifest.
   `shell` + `command`/`uninstall_command` and each `wl-screen.json` button's `rel` are relative to the card root; the CP installer
   adds the medium (`sda0`, `sdb0`, `usb0_0`); the absolute `script` stays for v1 consumers.
-* Ducking mode without telnet (2026-12-21): GEM buttons "WL ducking: soft / factory / off" (`wlcp.sh duck MODE`) edit only the `duck_mode` line of `/mnt/persist/wlcp/airplayd-tune.conf` (atomic, checked with airplayd's overlay rules); applies at airplayd's next start (WL Reset or unit restart).
+* Ducking mode without telnet (2026-12-21): GEM buttons "WL ducking: soft / factory / off" (`wlcp.sh duck MODE`) edit only the `duck_mode` line of `/mnt/persist/wlcp/airplayd-tune.conf` (atomic, checked with airplayd's overlay rules); applies at airplayd's next start (WL Reset or unit restart); FLAGS lists `duck_mode` from that file.
+* `/mnt/app/wlcp/bt/FLAGS` (flag list, contract `FLAGS 1` with the CP and AA projects, `card/wlcp_card.py` `flags_file`): every WL switch file, known file, safe conf key and feature token; README "Flag list".
 
 * No file pinned as factory by the other project (`ipod-drvr-iap2.so`, `iap2.cfg`, `lsd.sh`, the `dio_manager` launcher target,
   `gal`) is a write target. The later CarPlay work starts its own `dio_manager` instance instead of wrapping the launcher's.

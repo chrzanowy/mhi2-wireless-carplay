@@ -13,6 +13,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 
+#include "aidscale.h"
 #include "ap_conf.h"
 #include "ap_ident.h"
 #include "ap_net.h"
@@ -30,6 +31,15 @@
 #include "setup.h"
 #include "tcheck.h"
 #include "wlcp_log.h"
+
+/* fsync of everything linked into this test, wl_file.c included (the executable's symbol comes before the C library's): counted */
+static unsigned g_syncs;
+int fsync(int fd)
+{
+    (void)fd;
+    g_syncs++;
+    return 0;
+}
 
 static char g_dir[256];
 
@@ -184,7 +194,9 @@ static void ident_tests(void)
     path(pk, "pairing/pk.hex");
     path(sk, "pairing/ltsk");
     path(peers, "pairing/peers");
+    g_syncs = 0;
     CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0, "identity created (%s)", err);
+    CHECK(g_syncs == 3, "pi, ltsk and pk.hex are on the flash before their rename (%u fsync)", g_syncs);
     CHECK(strlen(a.pi) == 36 && a.pi[14] == '4', "pi is a version 4 UUID");
     f = fopen(pk, "r");
     CHECK(f && fgets(buf, sizeof buf, f) && strlen(buf) == 65, "pk.hex: 64 hex + newline");
@@ -203,7 +215,9 @@ static void ident_tests(void)
     memset(id, 'p', sizeof id);
     memset(key, 0x42, sizeof key);
     CHECK(h.find_peer(h.ctx, id, sizeof id, got) != 0, "unknown peer");
+    g_syncs = 0;
     CHECK(h.save_peer(h.ctx, id, sizeof id, key) == 0, "peer saved");
+    CHECK(g_syncs == 1, "peers is on the flash before its rename (%u fsync)", g_syncs);
     CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0 && a.npeers == 1, "peer file read back");
     h = ap_ident_hooks(&a);
     CHECK(h.find_peer(h.ctx, id, sizeof id, got) == 0 && !memcmp(got, key, 32), "peer found after a restart");
@@ -233,7 +247,7 @@ static void ident_tests(void)
 
 /* ---- pairing guard (guard.h) ---- */
 static uint64_t g_fake_ms;
-static uint64_t fake_mono(void) { return g_fake_ms; }
+static uint64_t fake_mono(void *ctx) { (void)ctx; return g_fake_ms; }
 static uint8_t g_fake_mac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 static int g_fake_mac_ok;
 static int fake_mac(uint32_t ip, uint8_t mac[6])
@@ -313,7 +327,7 @@ static void guard_tests(void)
     CHECK(guard_parse_record("v=1\nt=1\nwifi_ts_ms=9z\n", 22, &r) == -1, "record with a bad wifi_ts_ms refused");
     path(rp, "bt-phone");
     guard_init(&g, rp, 120, 5);
-    g.mono_ms = fake_mono;
+    g.clock.now_ms = fake_mono;
     g.mac_of = fake_mac;
     g_fake_ms = 1000000;
     CHECK(guard_window(&g, 0x0a000005u, &why) == -1 && why, "no record: pair-setup refused (%s)", why ? why : "-");
@@ -362,7 +376,7 @@ static void guard_tests(void)
     CHECK(guard_parse_record("v=1 bt=- id=- ts_ms=5 wifi_ts_ms=4 mac=02:11:22:33:44:55\n", 56, &r) == 0 && r.key[0] == 0 &&
               r.have_wifi_t && r.wifi_t == 4 && r.have_mac, "unknown phone (bt=- id=-): no key; wifi_ts_ms and mac parsed");
     guard_init(&g, rp, 120, 5);
-    g.mono_ms = fake_mono;
+    g.clock.now_ms = fake_mono;
     g.mac_of = fake_mac;
     {
         uint64_t hand = g_fake_ms;
@@ -1204,6 +1218,32 @@ static int fake_nolink(const char *a, const char *b)
     return -1;
 }
 
+static const char OTHER_PI[] = "11111111-2222-4333-8444-555555555555";
+static int racing_link(const char *a, const char *b)
+{
+    put_file("race/pi", "11111111-2222-4333-8444-555555555555\n"); /* wlcp-bonjour was a moment faster */
+    return link(a, b);
+}
+
+/* pi appears between the look for it and its creation: that one is taken, never replaced (both daemons must announce one pi) */
+static void pi_race_tests(void)
+{
+    ap_ident a;
+    char d[300], pi[300], pk[300], sk[300], peers[300], tmp[330], err[200];
+    struct stat st;
+    path(d, "race");
+    mkdir(d, 0700);
+    path(pi, "race/pi");
+    path(pk, "race/pk.hex");
+    path(sk, "race/ltsk");
+    path(peers, "race/peers");
+    snprintf(tmp, sizeof tmp, "%s.tmp%ld", pi, (long)getpid());
+    ap_ident_link = racing_link;
+    CHECK(ap_ident_load(&a, pi, pk, sk, peers, err, sizeof err) == 0 && !strcmp(a.pi, OTHER_PI), "pi made by another meanwhile: taken (%s)", err);
+    CHECK(stat(tmp, &st) != 0, "pi made by another meanwhile: no temporary file left");
+    ap_ident_link = link;
+}
+
 /* a file system without hard links (the unit's /mnt/persist, seen in the car): pi is created by rename, the identity loads */
 static void nolink_tests(void)
 {
@@ -1253,6 +1293,9 @@ static void idle_tests(void)
     cc.sess.last_activity_ns = t0 + 25 * S; /* a keep-alive beacon */
     ctrl_conn_tick(&cc, t0 + 50 * S);
     CHECK(!cc.dead, "idle: a beacon 25 s after the last control byte keeps the session at 50 s");
+    cc.sess.last_activity_ns = t0 + 51 * S; /* the audio thread's stamp, newer than this round's clock */
+    ctrl_conn_tick(&cc, t0 + 50 * S);
+    CHECK(!cc.dead, "idle: bytes that came after this round's clock are no silence");
     cc.sess.ev.last_rx_ns = t0 + 60 * S; /* event channel */
     ctrl_conn_tick(&cc, t0 + 85 * S);
     CHECK(!cc.dead, "idle: event-channel bytes count too");
@@ -1732,8 +1775,12 @@ static void events_iap_tests(void)
         pump(&e, 50);
         CHECK(e.bad_replies - bad0 == 4 && e.iap_bad == 3 && e.iap_bad_unlogged == 2 && e.iap_bad_last == 400,
               "iAP: 3 non-200 iAP replies counted apart from the keyframe's (%lu, %lu)", e.iap_bad, e.iap_bad_unlogged);
-        events_iap_report(&e, ap_now_ns());
+        events_iap_report(&e, ap_now_ns() + 5000000000ull); /* a clock newer than that of the rounds below (iaps.c: a fresh one) */
         CHECK(e.iap_bad_unlogged == 0, "iAP: the summary empties the unlogged count");
+        CHECK(events_iap_send(&e, g_bpkt, plen) == 0 && big_read(&e, &d, &cs[0], 2000) == 0, "iAP: one more packet read");
+        big_reply(cs[0], 400);
+        pump(&e, 50);
+        CHECK(e.iap_bad == 4 && e.iap_bad_unlogged == 1, "iAP: a round older than the last summary keeps the log's rate limit (no wrap)");
     }
     close(g_bph.fd);
     events_close(&e);
@@ -2240,6 +2287,19 @@ static void app_tests(void)
                   stat(ps, &st) == 0 && (st.st_mode & 0777) == 0600, "peer-seen: v=1, peer, bt, name percent-encoded, ts_ms; 0600");
         CHECK(appf_peer_seen_write(ps, "abcd", "", "", 78) == 0 && slurp_eq("app/peer-seen", "v=1\npeer=abcd\nbt=-\nname=-\nts_ms=78\n"),
               "peer-seen without bt and name: -");
+        {   /* bt-release / bt-reopen, and what a caller's log line gets when it cannot be written */
+            char rq[300], nw[310];
+            path(rq, "app/bt-release");
+            snprintf(nw, sizeof nw, "%s.new", rq);
+            g_syncs = 0;
+            CHECK(appf_request_write(rq, 4200000001ull) == 0 && !g_syncs && slurp_eq("app/bt-release", "v=1\nts_ms=4200000001\n") && stat(rq, &st) == 0 &&
+                      (st.st_mode & 0777) == 0644 && stat(nw, &st) != 0, "request file: v=1, ts_ms; 0644; no .new left");
+            CHECK(mkdir(nw, 0755) == 0 && appf_request_write(rq, 5) == -1 && errno == EEXIST && slurp_eq("app/bt-release", "v=1\nts_ms=4200000001\n"),
+                  "request file not written: -1 with errno, the old one stays");
+            CHECK(appf_request_write("", 5) == -1, "request file: no path");
+            remove(nw);
+            remove(rq);
+        }
         appf_err_set(ep, "E_PAIR_REFUSED", "window", 1000);
         CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_PAIR_REFUSED\nts_ms=1000\ndetail=window\n"), "err file: E_PAIR_REFUSED");
         appf_err_set(ep, "E_PAIR_REFUSED", "window", 1500);
@@ -2250,6 +2310,14 @@ static void app_tests(void)
         CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=1700\ndetail=idle\n"), "err file: E_SESSION_TIMEOUT");
         appf_err_clear(ep);
         CHECK(stat(ep, &st) != 0, "err file removed when cleared (RECORD)");
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 5);
+        CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=5\ndetail=idle\n"),
+              "err file: after a clear the first one is written, also in the first second of the clock");
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 2000);
+        appf_err_set(ep, "E_SESSION_TIMEOUT", "idle", 1990);
+        CHECK(slurp_eq("app/airplayd.err", "v=1\ncode=E_SESSION_TIMEOUT\nts_ms=2000\ndetail=idle\n"),
+              "err file: the same code with a clock read just before the last one is not rewritten");
+        appf_err_clear(ep);
         appf_err_set("", "E_UNKNOWN_PEER", "verify", 1800);
         CHECK(stat(ep, &st) != 0, "err_path empty: nothing written");
     }
@@ -2259,7 +2327,7 @@ static void app_tests(void)
         char rp[300], rec[300], bt[18];
         path(rp, "app/bt-phone");
         guard_init(&g, rp, 120, 5);
-        g.mono_ms = fake_mono;
+        g.clock.now_ms = fake_mono;
         g.mac_of = fake_mac;
         g_fake_ms = 5000000;
         CHECK(guard_phone_bt(&g, 0x0a000005u, bt) == -1 && !bt[0], "record bt: no record");
@@ -2290,6 +2358,118 @@ static void app_tests(void)
     }
 }
 
+/* AID map scale (aidscale.h): the CP settings file, read once; only /info's physical size of the alt display changes */
+static unsigned scale_with(const char *text, ap_conf *c, char *msg, size_t cap, int *bad)
+{
+    char p[300];
+    ap_conf_defaults(c);
+    path(p, "AID_SCALE_CP");
+    unlink(p);
+    if (text) {
+        FILE *f = fopen(p, "wb");
+        fwrite(text, 1, strlen(text), f);
+        fclose(f);
+    }
+    strcpy(c->aid_scale_path, p);
+    *bad = aidscale_apply(c, msg, cap);
+    return c->aid_scale_pct;
+}
+
+static void aidscale_tests(void)
+{
+    static const struct {
+        const char *text;
+        unsigned pct, w, h;
+        int bad;
+    } cases[] = {
+        {"100", 100, 240, 144, 0},  {"90", 90, 267, 160, 0},     {"80", 80, 300, 180, 0},   {"100\r\n", 100, 240, 144, 0},
+        {"90\n", 90, 267, 160, 0},  {"80 \t\r\n", 80, 300, 180, 0}, {"070", 100, 240, 144, 1}, {"9 0", 100, 240, 144, 1},
+        {"", 100, 240, 144, 1},     {" 90", 100, 240, 144, 1},   {"70", 100, 240, 144, 1},  {"90\n90\n", 100, 240, 144, 1},
+        {"+90", 100, 240, 144, 1},  {"90%", 100, 240, 144, 1},   {"\xff\x01garbage", 100, 240, 144, 1},
+    };
+    ap_conf c;
+    char msg[600], big[200];
+    size_t i;
+    int bad;
+    CHECK(aidscale_mm(240, 90) == 267 && aidscale_mm(144, 90) == 160 && aidscale_mm(240, 80) == 300 && aidscale_mm(144, 80) == 180 &&
+              aidscale_mm(240, 100) == 240 && aidscale_mm(144, 100) == 144,
+          "aid scale: 240x144 at 90 -> 267x160, at 80 -> 300x180");
+    CHECK(aidscale_mm(241, 90) == 268 && aidscale_mm(100, 90) == 111 && aidscale_mm(5, 90) == 6 && aidscale_mm(9, 80) == 11,
+          "aid scale: rounded to the nearest mm (241/0.9 = 267.8 -> 268, 5/0.9 = 5.56 -> 6, 9/0.8 = 11.25 -> 11)");
+    CHECK(aidscale_parse("90", 2) == 90 && aidscale_parse("90\r\n", 4) == 90 && aidscale_parse("900", 3) == 0 &&
+              aidscale_parse("9", 1) == 0 && aidscale_parse("", 0) == 0 && aidscale_parse("0x5a", 4) == 0,
+          "aid scale: strict parse");
+    ap_conf_defaults(&c);
+    CHECK(!strcmp(c.aid_scale_path, AIDSCALE_DEFAULT_PATH) && c.aid_scale_pct == 100, "aid scale: default path, 100 before the start");
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsigned pct = scale_with(cases[i].text, &c, msg, sizeof msg, &bad);
+        CHECK(pct == cases[i].pct && c.alt.width_mm == cases[i].w && c.alt.height_mm == cases[i].h && bad == cases[i].bad &&
+                  c.alt.width == 800 && c.alt.height == 480 && c.alt.safe_x == 240 && c.alt.safe_y == 60 && c.alt.safe_w == 320 &&
+                  c.alt.safe_h == 340 && c.main.width_mm == 210 && c.main.height_mm == 106,
+              "aid scale case %u: %u%% -> %ux%u mm, pixels and safe area kept (%s)", (unsigned)i, pct, c.alt.width_mm,
+              c.alt.height_mm, msg);
+    }
+    scale_with("90", &c, msg, sizeof msg, &bad);
+    CHECK(strstr(msg, "aid scale: 90% from ") && strstr(msg, "AID_SCALE_CP -> alt 267x160 mm (800x480 px)"), "aid scale: log line (%s)", msg);
+    scale_with("070", &c, msg, sizeof msg, &bad);
+    CHECK(strstr(msg, "holds \"070\", not 100/90/80) -> alt 240x144 mm"), "aid scale: garbage named (%s)", msg);
+    scale_with("\x01\x02" "abcdefghijklmnopqrstuvwxyz", &c, msg, sizeof msg, &bad);
+    CHECK(strstr(msg, "holds \"??abcdefghijklmn...\"") != NULL, "aid scale: shown sanitized and cut to 16 (%s)", msg);
+    memset(big, '9', sizeof big - 1);
+    big[sizeof big - 1] = 0;
+    CHECK(scale_with(big, &c, msg, sizeof msg, &bad) == 100 && bad && strstr(msg, "more than 64 bytes"), "aid scale: oversized file (%s)", msg);
+    CHECK(scale_with(NULL, &c, msg, sizeof msg, &bad) == 100 && !bad && strstr(msg, "aid scale: 100% (no file) -> alt 240x144 mm"),
+          "aid scale: no file = 100 (%s)", msg);
+    ap_conf_defaults(&c);
+    c.aid_scale_path[0] = 0;
+    CHECK(aidscale_apply(&c, msg, sizeof msg) == 0 && c.aid_scale_pct == 100 && c.alt.width_mm == 240 && strstr(msg, "off"),
+          "aid scale: empty path = off (%s)", msg);
+    ap_conf_defaults(&c);
+    strcpy(c.aid_scale_path, g_dir); /* a directory */
+    CHECK(aidscale_apply(&c, msg, sizeof msg) == 1 && c.aid_scale_pct == 100 && c.alt.width_mm == 240, "aid scale: a directory = 100 (%s)", msg);
+    /* the configured alt_*_mm are the 100 % base */
+    put_file("AID_SCALE_CP", "80\n");
+    ap_conf_defaults(&c);
+    path(c.aid_scale_path, "AID_SCALE_CP");
+    CHECK(ap_conf_set(&c, "alt_width_mm", "200", msg, sizeof msg) == 0 && ap_conf_set(&c, "alt_height_mm", "121", msg, sizeof msg) == 0,
+          "aid scale: conf base override");
+    aidscale_apply(&c, msg, sizeof msg);
+    CHECK(c.alt.width_mm == 250 && c.alt.height_mm == 151 && c.aid_scale_pct == 80, "aid scale: 200x121 at 80 -> 250x151 (%s)", msg);
+    CHECK(ap_conf_set(&c, "aid_scale_path", "", msg, sizeof msg) == 0 && c.aid_scale_path[0] == 0, "aid scale: aid_scale_path key");
+    /* /info carries the scaled size, the pixels and the safe area stay */
+    {
+        static uint8_t out[16384];
+        uint8_t pk[32];
+        long n;
+        bp_doc d;
+        bp_obj arr, e, sa;
+        uint64_t v, x, y, w, h;
+        memset(pk, 7, sizeof pk);
+        scale_with("90\r\n", &c, msg, sizeof msg, &bad);
+        n = info_build(&c, "x", pk, out, sizeof out);
+        CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK, "aid scale: /info parses");
+        arr = bp_dict_get(&d, bp_root(&d), "displays");
+        e = bp_array_at(&d, arr, 1);
+        CHECK(bp_get_uint(&d, e, "widthPhysical", &v) == 0 && v == 267 && bp_get_uint(&d, e, "heightPhysical", &v) == 0 && v == 160 &&
+                  bp_get_uint(&d, e, "widthPixels", &v) == 0 && v == 800 && bp_get_uint(&d, e, "heightPixels", &v) == 0 && v == 480,
+              "aid scale: /info alt 267x160 mm, 800x480 px");
+        sa = bp_dict_get(&d, bp_array_at(&d, bp_dict_get(&d, e, "viewAreas"), 0), "safeArea");
+        CHECK(bp_get_uint(&d, sa, "originXPixels", &x) == 0 && bp_get_uint(&d, sa, "originYPixels", &y) == 0 &&
+                  bp_get_uint(&d, sa, "widthPixels", &w) == 0 && bp_get_uint(&d, sa, "heightPixels", &h) == 0 && x == 240 && y == 60 &&
+                  w == 320 && h == 340,
+              "aid scale: /info safe area unchanged");
+        e = bp_array_at(&d, arr, 0);
+        CHECK(bp_get_uint(&d, e, "widthPhysical", &v) == 0 && v == 210 && bp_get_uint(&d, e, "heightPhysical", &v) == 0 && v == 106,
+              "aid scale: main display unchanged");
+        scale_with("80", &c, msg, sizeof msg, &bad);
+        n = info_build(&c, "x", pk, out, sizeof out);
+        CHECK(n > 0 && bp_open(&d, out, (size_t)n, NULL) == BP_OK, "aid scale: /info parses (80)");
+        e = bp_array_at(&d, bp_dict_get(&d, bp_root(&d), "displays"), 1);
+        CHECK(bp_get_uint(&d, e, "widthPhysical", &v) == 0 && v == 300 && bp_get_uint(&d, e, "heightPhysical", &v) == 0 && v == 180,
+              "aid scale: /info alt 300x180 mm at 80");
+    }
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/airplayd-units.XXXXXX";
@@ -2308,6 +2488,7 @@ int main(void)
     app_tests();
     presence_tests();
     info_tests();
+    aidscale_tests();
     events_tests();
     events_iap_tests();
     events_drop_tests();
@@ -2316,6 +2497,7 @@ int main(void)
     emfile_tests();
     idle_tests();
     nolink_tests();
+    pi_race_tests();
     split_tests();
     wlcp_log_close();
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", g_dir);

@@ -14,6 +14,7 @@
 #include "bplist.h"
 #include "pair.h"
 #include "rtsp.h"
+#include "wl_clock.h"
 #include "wlcp_log.h"
 
 #define PLIST_TYPE "application/x-apple-binary-plist"
@@ -253,7 +254,7 @@ static void iap_bad_reply(ap_events *e, int status, unsigned long cs, uint64_t n
         return;
     }
     e->iap_bad_unlogged++;
-    if (now - e->iap_bad_log_ns >= (uint64_t)EV_IAP_BAD_LOG_MS * 1000000ull)
+    if (wl_elapsed_ns(now, e->iap_bad_log_ns) >= (uint64_t)EV_IAP_BAD_LOG_MS * 1000000ull)
         events_iap_report(e, now);
 }
 
@@ -696,9 +697,9 @@ void events_add_poll(ap_events *e, ap_pollset *ps)
 
 void events_check(ap_events *e, uint64_t now, unsigned stall_ms)
 {
-    if (!stall_ms || e->fd < 0 || !e->olen || !e->out_wait_ns || now < e->out_wait_ns)
+    if (!stall_ms || e->fd < 0 || !e->olen || !e->out_wait_ns)
         return;
-    if (now - e->out_wait_ns >= (uint64_t)stall_ms * 1000000ull) {
+    if (wl_elapsed_ns(now, e->out_wait_ns) >= (uint64_t)stall_ms * 1000000ull) {
         char why[64];
         snprintf(why, sizeof why, "stalled (%lu bytes not taken for %u ms)", (unsigned long)e->olen, stall_ms);
         fail(e, now, why);

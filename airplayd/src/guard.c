@@ -8,7 +8,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__) || defined(__QNX__) || defined(__NetBSD__)
@@ -21,13 +20,6 @@
 #define GUARD_HAVE_RTSYSCTL 1
 #endif
 
-static uint64_t mono_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 void guard_init(ap_guard *g, const char *bt_phone_path, unsigned window_s, unsigned auth_gap_s)
 {
     memset(g, 0, sizeof *g);
@@ -35,7 +27,7 @@ void guard_init(ap_guard *g, const char *bt_phone_path, unsigned window_s, unsig
     g->window_s = window_s;
     g->auth_gap_s = auth_gap_s;
     g->mac_of = guard_arp_mac;
-    g->mono_ms = mono_ms;
+    g->clock = wl_clock_mono();
 }
 
 static guard_peer *find(ap_guard *g, uint32_t ip)
@@ -84,7 +76,7 @@ static unsigned secs_left(uint64_t until, uint64_t now)
 
 static int count(uint64_t *win, unsigned *n, unsigned max, uint64_t now)
 {
-    if (!*win || now - *win >= GUARD_WIN_NS) {
+    if (!*win || wl_elapsed_ns(now, *win) >= GUARD_WIN_NS) {
         *win = now;
         *n = 0;
     }
@@ -268,7 +260,7 @@ int guard_window(ap_guard *g, uint32_t ip, const char **why)
         return -1;
     }
     /* the window runs from the handover (wlcpd's 0x5703 reply), once; the refreshed ts_ms of a living link does not extend it */
-    now = g->mono_ms();
+    now = wl_clock_now_ms(&g->clock);
     if (r.wifi_t > now || now - r.wifi_t > (uint64_t)g->window_s * 1000u) {
         *why = "outside the pairing window of the Bluetooth handover";
         return -1;
@@ -313,7 +305,7 @@ int guard_phone_bt(ap_guard *g, uint32_t ip, char bt[18])
     close(fd);
     if (n <= 0 || n > 512 || guard_parse_record(buf, (size_t)n, &r) || !r.have_wifi_t || !r.key[0] || r.key[0] == '|')
         return -1;
-    now = g->mono_ms();
+    now = wl_clock_now_ms(&g->clock);
     if (r.wifi_t > now || now - r.wifi_t > (uint64_t)g->window_s * 1000u)
         return -1;
     if (r.have_ip ? r.ip != ip : !r.have_mac || !g->mac_of || g->mac_of(ip, mac) || memcmp(mac, r.mac, 6))
@@ -340,7 +332,7 @@ unsigned guard_auth_setup(ap_guard *g, uint32_t ip, uint64_t now)
 {
     uint64_t gap = (uint64_t)g->auth_gap_s * 1000000000ull;
     guard_peer *p = peer(g, ip, now);
-    if (p->auth_any && now - p->last_auth_ns < gap)
+    if (p->auth_any && wl_elapsed_ns(now, p->last_auth_ns) < gap)
         return secs_left(p->last_auth_ns + gap, now);
     p->auth_any = 1;
     p->last_auth_ns = now;

@@ -2,7 +2,7 @@
 # airplayd: own wireless CarPlay receiver (route B), milestones 1 and 2. Needs libsodium of pairing/ (../pairing/fetch-libsodium.sh)
 # and the codecs of audio/ (../audio/fetch-codecs.sh). `make test` runs test/run_tests.sh (unit tests, plistlib fixtures, media
 # tests against stand-in libraries, end-to-end session against a simulated phone).
-# Links, unchanged unless noted: ../pairing/src (pairing, frames, /auth-setup, screen records, audio packets), ../wlcpd/wlcp_log.c
+# Uses ../common (wl_clock.h: clock and deadlines, wl_file.c: small files replaced as a whole). Links, unchanged unless noted: ../pairing/src (pairing, frames, /auth-setup, screen records, audio packets), ../wlcpd/wlcp_log.c
 # (log), ../cluster/src (cluster_rx, cluster_producer) with ../cluster/vendor/pmcp-contract (the ring producer library), and
 # ../audio/src (relay, jitter buffer, codecs, sinks incl. sink_nvaudio, microphone), each module as its own archive.
 # Cross build for the unit: `bash build.sh OUT` (docker, two identical builds) runs this Makefile with the QNX compiler, SAN=,
@@ -15,6 +15,7 @@ SODIUM ?= $(HERE)../pairing/build/sodium
 CODECS ?= $(HERE)../audio/build/host
 PAIR   := $(HERE)../pairing/src
 WLCPD  := $(HERE)../wlcpd
+COMMON := $(HERE)../common
 CLU    := $(HERE)../cluster
 AUD    := $(HERE)../audio
 VEND   := $(CLU)/vendor/pmcp-contract
@@ -25,14 +26,14 @@ WARN   := -std=c99 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pedantic -Wall 
 MWARN  := -std=c99 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -pedantic -Wall -Wextra -Wshadow -Werror
 LAX    := -std=c99 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -Wall -Wextra -Wno-unused-parameter
 VLAX   := -std=c99 -Wall -Wextra -Wno-unused-parameter
-INC    := -I$(HERE)src -I$(PAIR) -I$(WLCPD) -I$(SODIUM)/include -I$(CLU)/src -I$(VEND) -I$(AUD)/src -I$(CODECS)/include/opus \
+INC    := -I$(HERE)src -I$(PAIR) -I$(WLCPD) -I$(COMMON) -I$(SODIUM)/include -I$(CLU)/src -I$(VEND) -I$(AUD)/src -I$(CODECS)/include/opus \
           -I$(CODECS)/include/faad
 SRC    := bplist rtsp timing ap_conf ap_net ap_ident appfiles guard presence info events iaps setup ctrl_conn hid modes h264 video video_file video_nvss \
-          hmi_ipc hmi_audio softduck media ctl prio tlog mworker statlog
+          hmi_ipc hmi_audio softduck aidscale media ctl prio tlog mworker statlog
 PSRC   := tlv8 bn srp pcrypto pair frame authsetup screen audio
 CSRC   := cluster_rx cluster_producer
 ASRC   := relay jitter codec codec_faad codec_opus codec_nvmedia sink resample stretch mic wav sink_nvaudio
-HDR    := $(wildcard $(HERE)src/*.h) $(wildcard $(PAIR)/*.h) $(WLCPD)/wlcp_log.h $(wildcard $(CLU)/src/*.h) $(wildcard $(AUD)/src/*.h) \
+HDR    := $(wildcard $(HERE)src/*.h) $(wildcard $(PAIR)/*.h) $(WLCPD)/wlcp_log.h $(wildcard $(COMMON)/*.h) $(wildcard $(CLU)/src/*.h) $(wildcard $(AUD)/src/*.h) \
           $(VEND)/pmcp_most_producer.h $(VEND)/pmcp_most_contract.h
 EXTRA_LIBS ?=
 ARCH   := $(OUT)/libairplayd.a $(OUT)/libap_cluster.a $(OUT)/libap_audio.a $(OUT)/libap_pair.a
@@ -47,11 +48,12 @@ check-deps:
 	@test -f $(SODIUM)/lib/libsodium.a || { echo "libsodium missing: run ../pairing/fetch-libsodium.sh"; exit 3; }
 	@test -f $(CODECS)/libopus.a -a -f $(CODECS)/libfaad.a || { echo "codecs missing: run ../audio/fetch-codecs.sh"; exit 3; }
 
-$(OUT)/libairplayd.a: $(addprefix $(HERE)src/,$(addsuffix .c,$(SRC))) $(WLCPD)/wlcp_log.c $(HDR) | check-deps
+$(OUT)/libairplayd.a: $(addprefix $(HERE)src/,$(addsuffix .c,$(SRC))) $(WLCPD)/wlcp_log.c $(COMMON)/wl_file.c $(HDR) | check-deps
 	@mkdir -p $(OUT)/obj/ap
 	@rm -f $(OUT)/obj/ap/*.o
 	@for f in $(SRC); do $(CC) $(CFLAGS) $(SAN) $(WARN) $(INC) -c $(HERE)src/$$f.c -o $(OUT)/obj/ap/$$f.o || exit 1; done
 	@$(CC) $(CFLAGS) $(SAN) $(LAX) $(INC) -c $(WLCPD)/wlcp_log.c -o $(OUT)/obj/ap/wlcp_log.o
+	@$(CC) $(CFLAGS) $(SAN) $(WARN) $(INC) -c $(COMMON)/wl_file.c -o $(OUT)/obj/ap/wl_file.o
 	@rm -f $@ && $(AR) rcs $@ $(OUT)/obj/ap/*.o
 
 $(OUT)/libap_pair.a: $(addprefix $(PAIR)/,$(addsuffix .c,$(PSRC))) $(HDR) | check-deps

@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wl_file.h"
 #include "wlcp_btphone.h"
 #include "wlcp_log.h"
 
@@ -876,27 +877,6 @@ void wlcp_pct_encode(const char *in, char *out, size_t cap)
 
 /* ================================================================ file I/O */
 
-int wlcp_app_write_file(const char *path, const char *data, size_t n, unsigned mode, int do_fsync)
-{
-    char tmp[240];
-    int fd, ok;
-    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
-        return -1;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, (mode_t)mode);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, data, n) == (ssize_t)n;
-    if (ok && do_fsync && fsync(fd) != 0)
-        ok = 0;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
-
 int wlcp_app_read_file(const char *path, char *buf, size_t cap, size_t *n, int *over)
 {
     ssize_t r;
@@ -936,14 +916,6 @@ static void file_sig(const char *path, unsigned long long sig[4])
     sig[3] = (unsigned long long)st.st_ctime;
 }
 
-/* CLOCK_MONOTONIC in ms, 64 bit: the time stamps of the status file (the same clock as airplayd's ts_ms) */
-static unsigned long long mono64(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
-}
-
 /* ---- flash (app_persist_dir): every access goes through these, counted in persist_io ---- */
 static int ps_read(wlcp_app *a, const char *path, char *buf, size_t cap, size_t *n, int *over)
 {
@@ -953,7 +925,7 @@ static int ps_read(wlcp_app *a, const char *path, char *buf, size_t cap, size_t 
 static int ps_write(wlcp_app *a, const char *path, const char *data, size_t n)
 {
     a->persist_io++;
-    return wlcp_app_write_file(path, data, n, 0600, 1);
+    return wl_file_replace(path, data, n, 0600, WL_FILE_SYNC);
 }
 static int ps_unlink(wlcp_app *a, const char *path)
 {
@@ -1039,7 +1011,7 @@ static void boot_init(wlcp_app *a)
                 (unsigned long long)mt.tv_nsec * 2654435761ull ^ (unsigned long long)mt.tv_sec << 20;
             snprintf(id, sizeof id, "%llx", x);
             snprintf(buf, sizeof buf, "%s\n", id);
-            if (wlcp_app_write_file(a->p_bootid, buf, strlen(buf), 0644, 0) == 0)
+            if (wl_file_replace(a->p_bootid, buf, strlen(buf), 0644, WL_FILE_NOSYNC) == 0)
                 wlcp_log(WL_INFO, "%s", "boot-id made (first wlcpd start of this unit boot)");
         }
     }
@@ -1064,7 +1036,7 @@ static void pend_remember(wlcp_app *a, const char *peer, const char *const *bts,
         strcpy(a->pend[i].peer, peer);
     }
     e = &a->pend[i];
-    e->added_ms = mono64();
+    e->added_ms = wl_mono_ms();
     for (; nbt && e->nbt < WLCP_PEND_BTS; nbt--, bts++) {
         unsigned k;
         for (k = 0; k < e->nbt && strcmp(e->bt[k], *bts); k++)
@@ -1089,7 +1061,7 @@ static void pend_load(wlcp_app *a, const char *path)
             pend_remember(a, peer, NULL, 0);
         } else if (!strcmp(k, "all") && !strcmp(v, "1")) { /* a forget all waiting for airplayd: watched like a pairing */
             if (!a->pend_all) {
-                a->fa_at = mono64();
+                a->fa_at = wl_mono_ms();
                 a->fa_gap = 0;
             }
             a->pend_all = 1;
@@ -1255,7 +1227,7 @@ static void deldone_flush(wlcp_app *a)
     if (!a->dd_dirty)
         return;
     n = snprintf(buf, sizeof buf, "v=1\nhmi=%s\nseq=%lu\n", a->dd_hmi, a->dd_seq);
-    if (n < 0 || (size_t)n >= sizeof buf || wlcp_app_write_file(a->p_deldone, buf, (size_t)n, 0644, 0)) {
+    if (n < 0 || (size_t)n >= sizeof buf || wl_file_replace(a->p_deldone, buf, (size_t)n, 0644, WL_FILE_NOSYNC)) {
         if (!a->dd_warned)
             wlcp_log(WL_WARN, "bt-deleted.done not written (errno %d): tried again every second", errno);
         a->dd_warned = 1;
@@ -1375,9 +1347,9 @@ void wlcp_app_init(wlcp_app *a, const wlcp_conf *c)
         unsigned i;
         for (i = 0; i < a->ph.n; i++)
             if (a->ph.p[i].del)
-                a->ph.p[i].del_at = mono64();
+                a->ph.p[i].del_at = wl_mono_ms();
         if (a->ph.fall)
-            a->fa_at = mono64();
+            a->fa_at = wl_mono_ms();
     }
     deldone_load(a);
     /* pairings waiting for airplayd: watched, so a phone that comes back keeps its pairing */
@@ -1450,14 +1422,14 @@ static void settings_apply(wlcp_app *a, int r, const char *buf, size_t n, int ov
                      s.auto_connect < 0 ? "not set" : s.auto_connect ? "on" : "off");
     }
     if (bad && !a->set_bad)
-        a->set_bad_at = mono64();
+        a->set_bad_at = wl_mono_ms();
     a->set_bad = bad;
     a->set_have = r == 1 && !bad;
     a->set = s;
     a->set_init = 1;
 }
 
-static void settings_tick(wlcp_app *a, uint32_t now)
+static void settings_tick(wlcp_app *a, uint64_t now)
 {
     unsigned long long sig[4];
     char buf[WLCP_SETTINGS_MAX + 2];
@@ -1470,7 +1442,7 @@ static void settings_tick(wlcp_app *a, uint32_t now)
             strcpy(a->set_assig, a->as_sig);
             return;
         }
-        if (a->set_init && !strcmp(a->as_sig, a->set_assig) && (uint32_t)(now - a->set_read_at) < WLCP_SET_POLL_MS)
+        if (a->set_init && !strcmp(a->as_sig, a->set_assig) && wl_elapsed_ms(now, a->set_read_at) < WLCP_SET_POLL_MS)
             return;
         r = ps_read(a, a->p_settings, buf, sizeof buf, &n, &over);
         if (r < 0)
@@ -1481,13 +1453,13 @@ static void settings_tick(wlcp_app *a, uint32_t now)
         return;
     }
     /* no live guard: a look every 30 s (RECEIVER_DISABLED too), a read on a change or every 60 s */
-    if (a->set_init && (uint32_t)(now - a->set_look_at) < WLCP_SET_POLL_MS)
+    if (a->set_init && wl_elapsed_ms(now, a->set_look_at) < WLCP_SET_POLL_MS)
         return;
     a->set_look_at = now;
     a->rx_off_seen = ps_exists(a, a->p_rxoff);
     ps_sig(a, a->p_settings, sig);
     if (a->set_init && !a->set_assig[0] && !memcmp(sig, a->set_sig, sizeof sig) &&
-        (uint32_t)(now - a->set_read_at) < WLCP_SET_REREAD_MS)
+        wl_elapsed_ms(now, a->set_read_at) < WLCP_SET_REREAD_MS)
         return;
     r = sig[0] || sig[1] || sig[2] || sig[3] ? ps_read(a, a->p_settings, buf, sizeof buf, &n, &over) : 0;
     if (r < 0)
@@ -1605,7 +1577,7 @@ static void del_skip(wlcp_app *a, const wlcp_deleted *d)
    of an HMI start older than the newest one seen in this boot is ignored */
 static void deleted_tick(wlcp_app *a)
 {
-    unsigned long long sig[4], now = mono64();
+    unsigned long long sig[4], now = wl_mono_ms();
     char buf[WLCP_DELETED_FILE_MAX + 2], mask[18];
     size_t n;
     int over, r;
@@ -1792,15 +1764,15 @@ static void seen_tick(wlcp_app *a, const char *const *links, unsigned nl)
     }
 }
 
-static void phones_flush(wlcp_app *a, uint32_t now)
+static void phones_flush(wlcp_app *a, uint64_t now)
 {
     char buf[WLCP_PHONES_FILE_MAX];
     int n;
-    if (!a->ph_on || !a->ph_dirty || (a->ph_retry_at && (int32_t)(now - a->ph_retry_at) < 0))
+    if (!a->ph_on || !a->ph_dirty || wl_deadline_waiting(&a->ph_retry, now))
         return;
     n = wlcp_phones_format(&a->ph, buf, sizeof buf);
     if (n < 0 || ps_write(a, a->p_phones, buf, (size_t)n)) {
-        a->ph_retry_at = now + 10000;
+        wl_deadline_set(&a->ph_retry, now, 10000);
         if (!a->ph_warned)
             wlcp_log(WL_WARN, "phones: file not written (errno %d), tried again every 10 s", errno);
         a->ph_warned = 1;
@@ -1810,11 +1782,11 @@ static void phones_flush(wlcp_app *a, uint32_t now)
         wlcp_log(WL_INFO, "%s", "phones: file written again");
     a->ph_warned = 0;
     a->ph_dirty = 0;
-    a->ph_retry_at = 0;
+    wl_deadline_clear(&a->ph_retry);
 }
 
 /* bt-phone: the phone of the Bluetooth link (fresh while the link lives); 1 with bt */
-static int btphone_read(wlcp_app *a, uint32_t now, char bt[18])
+static int btphone_read(wlcp_app *a, uint64_t now, char bt[18])
 {
     char buf[600], k[16], v[64];
     size_t n, off = 0;
@@ -1830,7 +1802,7 @@ static int btphone_read(wlcp_app *a, uint32_t now, char bt[18])
         } else if (!strcmp(k, "ts_ms") && digits(v, 19))
             ts = strtoull(v, NULL, 10);
     }
-    if (r < 0 || !bt[0] || !ts || (uint32_t)(now - (uint32_t)ts) > WLCP_BT_FRESH_MS) {
+    if (r < 0 || !bt[0] || !ts || ts > now || now - ts > WLCP_BT_FRESH_MS) { /* a time still to come is no live link either */
         bt[0] = 0;
         return 0;
     }
@@ -1946,7 +1918,7 @@ static void policy_write(wlcp_app *a)
         }
     } else {
         n = snprintf(buf, sizeof buf, "v=1\nallow=%s\n", want);
-        if (wlcp_app_write_file(a->p_policy, buf, (size_t)n, 0644, 0)) {
+        if (wl_file_replace(a->p_policy, buf, (size_t)n, 0644, WL_FILE_NOSYNC)) {
             if (!a->pol_bad)
                 wlcp_log(WL_WARN, "policy file not written (errno %d)", errno);
             a->pol_bad = 1;
@@ -2091,16 +2063,16 @@ static void fa_done(wlcp_app *a, const char *how)
                       "a pairing now)", how, k, k == 1 ? "y" : "ies", c);
 }
 
-static void fg_fail(wlcp_app *a, uint32_t now, const char *what)
+static void fg_fail(wlcp_app *a, uint64_t now, const char *what)
 {
     if (!a->fg_warned)
         wlcp_log(WL_WARN, "forget: %s: tried again every 60 s", what);
     a->fg_warned = 1;
-    a->fg_next_at = now + 60000;
+    wl_deadline_set(&a->fg_next, now, 60000);
 }
 
 /* one command datagram to airplayd's command port while airplayd runs; 0 sent (the answer is collected in later rounds) */
-static int fg_send(wlcp_app *a, uint32_t now, const char *cmd)
+static int fg_send(wlcp_app *a, uint64_t now, const char *cmd)
 {
     struct sockaddr_in to;
     size_t n = strlen(cmd);
@@ -2127,7 +2099,7 @@ static int fg_send(wlcp_app *a, uint32_t now, const char *cmd)
     return 0;
 }
 
-static void forget_tick(wlcp_app *a, uint32_t now, const char *const *busy, unsigned n_busy, int sess, int rx)
+static void forget_tick(wlcp_app *a, uint64_t now, const char *const *busy, unsigned n_busy, int sess, int rx)
 {
     wlcp_fg_action act;
     if (a->fg_wait) {
@@ -2162,7 +2134,7 @@ static void forget_tick(wlcp_app *a, uint32_t now, const char *const *busy, unsi
             a->fg_warned = 0;
             return;
         }
-        if ((uint32_t)(now - a->fg_sent_at) < 3000)
+        if (wl_elapsed_ms(now, a->fg_sent_at) < 3000)
             return;
         a->fg_wait = 0;
         if (a->fg_all) {
@@ -2181,7 +2153,7 @@ static void forget_tick(wlcp_app *a, uint32_t now, const char *const *busy, unsi
             fg_fail(a, now, "no answer and forget.pending not written");
         return;
     }
-    if (a->fg_next_at && (int32_t)(now - a->fg_next_at) < 0)
+    if (wl_deadline_waiting(&a->fg_next, now))
         return;
     wlcp_forget_pick(&a->ph, busy, n_busy, sess != 0, rx == WLCP_RX_YIELDED, &act);
     if (act.kind == WLCP_FG_DROP) {
@@ -2234,8 +2206,8 @@ static void status_write(wlcp_app *a, const wlcp_status_out *o, const char *name
     int n = snprintf(buf, sizeof buf,
                      "v=1\nwriter=wlcpd\nhb=%lu\nver=%s\nstate=%s\nname=%s\napplied=%lu\nerr=%s\nerr_ts_ms=%llu\nnow_ms=%llu\n", a->hb,
                      WLCPD_VERSION, o->state, name[0] ? name : "-", a->set_have ? a->set.seq : 0ul, o->err,
-                     strcmp(o->err, "-") ? err_ts : 0ull, mono64());
-    if (n < 0 || (size_t)n >= sizeof buf || wlcp_app_write_file(a->p_status, buf, (size_t)n, 0644, 0)) {
+                     strcmp(o->err, "-") ? err_ts : 0ull, (unsigned long long)wl_mono_ms());
+    if (n < 0 || (size_t)n >= sizeof buf || wl_file_replace(a->p_status, buf, (size_t)n, 0644, WL_FILE_NOSYNC)) {
         if (!a->st_warned)
             wlcp_log(WL_WARN, "status file not written (errno %d)", errno);
         a->st_warned = 1;
@@ -2244,7 +2216,7 @@ static void status_write(wlcp_app *a, const wlcp_status_out *o, const char *name
     a->st_warned = 0;
 }
 
-void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
+void wlcp_app_tick(wlcp_app *a, uint64_t now, const wlcp_app_live *live)
 {
     char bt[18], lbt[18], name[128];
     const char *busy[2], *gerr, *aerr;
@@ -2253,7 +2225,7 @@ void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
     int rx, sess, bt_recent, setup_busy = live && live->setup_busy;
     wlcp_status_in in;
     wlcp_status_out out;
-    if (!a->on || (a->started && (uint32_t)(now - a->last_tick) < 1000))
+    if (!a->on || (a->started && wl_elapsed_ms(now, a->last_tick) < 1000))
         return;
     a->last_tick = now;
     a->tick_n++;
@@ -2281,7 +2253,7 @@ void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
     a->def_ok = a->tr_ok && a->tr.have_default && wlcp_default_verify(&a->ph, a->tr.deflt, busy, nb, a->def_bt);
     rx = rxstate_read(a);
     if (rx == WLCP_RX_IDLE && !a->idle_at)
-        a->idle_at = mono64();
+        a->idle_at = wl_mono_ms();
     else if (rx != WLCP_RX_IDLE)
         a->idle_at = 0;
     sess = session_read(a, name, sizeof name);
@@ -2301,8 +2273,8 @@ void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
     }
     policy_write(a);
     /* errors: wlcpd's own last event, airplayd's err file, the guard's (latch / stuck); the newest event wins */
-    aerr = ext_err(a, 0, mono64(), &ats);
-    gerr = ext_err(a, 1, mono64(), &gts);
+    aerr = ext_err(a, 0, wl_mono_ms(), &ats);
+    gerr = ext_err(a, 1, wl_mono_ms(), &gts);
     memset(&in, 0, sizeof in);
     in.wireless_off = a->as_ok ? !a->as_wireless : !a->set.wireless;
     in.rx_disabled = a->as_ok ? a->as_rx_off : a->rx_off_seen;
@@ -2314,7 +2286,7 @@ void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
     in.settings_bad = a->set_bad;
     in.no_default = a->set.wireless && a->set.phones_default && !a->def_ok;
     if (in.no_default && !a->nodef_at)
-        a->nodef_at = mono64();
+        a->nodef_at = wl_mono_ms();
     else if (!in.no_default)
         a->nodef_at = 0;
     if (sess == 2) /* a running session clears the last event error */
@@ -2344,7 +2316,7 @@ void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live)
     status_write(a, &out, sess ? name : "", ets);
 }
 
-int wlcp_app_policy(wlcp_app *a, const char *bt, uint32_t now)
+int wlcp_app_policy(wlcp_app *a, const char *bt, uint64_t now)
 {
     char nb[18], d[18];
     const char *links[1];
@@ -2368,13 +2340,13 @@ int wlcp_app_policy(wlcp_app *a, const char *bt, uint32_t now)
     return r == WLCP_POL_REFUSE ? 0 : r == WLCP_POL_UNKNOWN ? 2 : 1;
 }
 
-void wlcp_app_note(wlcp_app *a, const char *code, uint32_t now)
+void wlcp_app_note(wlcp_app *a, const char *code, uint64_t now)
 {
     if (!a || !a->on || !code)
         return;
     (void)now;
     snprintf(a->ev_err, sizeof a->ev_err, "%s", code);
-    a->ev_ts = mono64();
+    a->ev_ts = wl_mono_ms();
 }
 
 void wlcp_app_stop(wlcp_app *a)

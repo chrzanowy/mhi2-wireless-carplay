@@ -131,7 +131,7 @@ public final class AppView implements MenuExtension {
     private void show() {
         rt.touch();
         AppModel.Snapshot s = rt.snapshot();
-        long now = System.currentTimeMillis();
+        long now = AppRuntime.CLOCK.now();
         AppModel.reconcile(s, ui, now);
         Page p = host.openPage(AppModel.title(ui.view));
         page = p;
@@ -229,7 +229,7 @@ public final class AppView implements MenuExtension {
         if (action == AppModel.Q_RESTART) {
             long seq = System.currentTimeMillis() % 999999999L + 1;
             ui.restartSeq = seq;
-            ui.restartAt = System.currentTimeMillis();
+            ui.restartAt = AppRuntime.CLOCK.now();
             rt.enqueueRestart(seq);
         } else if (action == AppModel.Q_OFF) {
             setChoice(SettingsFile.K_WIRELESS, 0);

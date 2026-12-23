@@ -69,9 +69,9 @@ void video_stream_start(ap_video *v, const uint8_t key[32])
     v->busy = 0;
     v->consec_err = 0;
     v->backlog = v->backlog_logged = 0;
-    v->last_try_ms = 0;
+    wl_deadline_clear(&v->retry);
     v->kf_pending = 0;
-    v->kf_ever = 0;
+    wl_deadline_clear(&v->kf_next);
     v->since_key = 0;
     memset(&v->fmt, 0, sizeof v->fmt);
     memset(&v->st, 0, sizeof v->st);
@@ -102,8 +102,7 @@ void video_stream_end(ap_video *v, const char *why)
 static void fire_keyframe(ap_video *v, uint64_t now_ms)
 {
     v->kf_pending = 0;
-    v->kf_ever = 1;
-    v->kf_last_ms = now_ms;
+    wl_deadline_set(&v->kf_next, now_ms, v->c.keyframe_min_ms);
     v->st.kf_requests++;
     if (strcmp(v->kf_why, "periodic")) /* main_keyframe_frames: counted (kfreq), not logged one by one, as the cluster's */
         tlog(WL_INFO, "video: keyframe request (%s)", v->kf_why);
@@ -119,13 +118,13 @@ void video_request_keyframe(ap_video *v, const char *why, uint64_t now_ms)
     memcpy(v->kf_why, why, n);
     v->kf_why[n] = 0;
     v->kf_pending = 1;
-    if (!v->kf_ever || now_ms - v->kf_last_ms >= v->c.keyframe_min_ms)
+    if (!wl_deadline_waiting(&v->kf_next, now_ms))
         fire_keyframe(v, now_ms);
 }
 
 void video_tick(ap_video *v, uint64_t now_ms)
 {
-    if (v->active && v->kf_pending && (!v->kf_ever || now_ms - v->kf_last_ms >= v->c.keyframe_min_ms))
+    if (v->active && v->kf_pending && !wl_deadline_waiting(&v->kf_next, now_ms))
         fire_keyframe(v, now_ms);
 }
 
@@ -196,11 +195,11 @@ static void on_frame(ap_video *v, const uint8_t *b, size_t n, uint64_t now_ms)
     if (key)
         v->st.keyframes++;
     if (!v->open) {
-        if (v->busy && now_ms - v->last_try_ms < v->c.busy_retry_ms) {
+        if (v->busy && wl_deadline_waiting(&v->retry, now_ms)) {
             v->st.drop_busy++;
             return;
         }
-        v->last_try_ms = now_ms;
+        wl_deadline_set(&v->retry, now_ms, v->c.busy_retry_ms);
         r = v->sink ? v->sink->ops->open(v->sink, &v->fmt) : VS_ERR;
         if (r != VS_OK) {
             if (!v->busy) {

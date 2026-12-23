@@ -21,6 +21,7 @@
 
 #include "screen.h"
 #include "video_sink.h"
+#include "wl_clock.h"
 
 #define VIDEO_MAX_RECORD (4u * 1024u * 1024u)  /* larger bodies are skipped (the reference used a 4 MiB buffer) */
 #define VIDEO_ERRORS_RESET 10
@@ -67,11 +68,11 @@ typedef struct {
     int stale;                      /* set by the caller around a feed of data that waited too long: its pictures are dropped and
                                        an IDR awaited (a keyframe requested through the rate limit); configs still count */
     uint64_t last_ntp;              /* header bytes 8..15 of the last frame record: the phone's NTP time (Q32.32), statistics only */
-    uint64_t last_try_ms;
-    int kf_pending, kf_ever;
+    wl_deadline retry;            /* busy: no new open before */
+    int kf_pending;
     unsigned since_key;             /* decoded non-IDR pictures since the last keyframe (keyframe_frames) */
     char kf_why[24];
-    uint64_t kf_last_ms;
+    wl_deadline kf_next;          /* no new keyframe request before (unarmed = none sent yet) */
     ap_video_stats st;
 } ap_video;
 

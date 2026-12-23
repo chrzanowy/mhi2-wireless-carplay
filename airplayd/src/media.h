@@ -73,6 +73,7 @@
 #include "statlog.h"
 #include "video.h"
 #include "video_sink.h"
+#include "wl_clock.h"
 
 #define MEDIA_AUDIO_SLOTS 4
 #define MEDIA_DEC_BUCKETS 101 /* decode time histogram: 1 ms steps 0..99, the last one 100 ms and more */
@@ -214,7 +215,7 @@ typedef struct ap_media {
     /* cluster: cluster thread */
     cluster_producer cp;
     int ct_on, ct_last_start, ct_dead; /* ct_dead: 1 = fatal stream error, 2 = no connection (owner may still be held) */
-    uint64_t ct_last_try;
+    wl_deadline ct_retake;    /* the ring owner is taken (BUSY, PREEMPTED): the next try to get it back */
     int ct_stale, ct_stale_waiting;    /* the item in hand is too old; a keyframe wait was started for this stale run */
     unsigned long long ct_stale_frames;
     /* audio */
@@ -246,13 +247,13 @@ typedef struct ap_media {
     int duck_lin_logged;      /* a duckAudio volume in 0..1 (not dB) was named once ("read as linear") */
     int sduck_on;             /* soft: a duck is in force (no unduck yet) */
     unsigned sduck_q15, sduck_ms; /* its gain and ramp */
-    uint64_t sduck_due_ms;    /* a duck with no unduck by then is undone (the duck's clock + duck_soft_max_ms) */
+    wl_deadline sduck_due;    /* a duck with no unduck by then is undone (the duck's clock + duck_soft_max_ms) */
     uint64_t sduck_win_end_ms; /* soft duck log lines: the end of the 10 s window, lines in it, lines left out */
     unsigned sduck_lines, sduck_quiet;
     int hau_kind[3];          /* the want of streams 100, 101, 102 (HA_*) */
     const ap_session *hau_ss[3]; /* the session of each of them (soft mode's choice: a music stream of the HMI's session) */
     ap_session *hmi_ss;
-    uint64_t hmi_last_poll_ms;
+    wl_deadline hmi_poll;     /* the next look at the HMI's request file */
     unsigned oem_ui;          /* requestUI commands of the phone (its OEM icon tapped): "oemui=" in the session file */
     media_stats st;
     /* the caller's hook for an HMI disconnect request: TEARDOWN the session and drop the connection */

@@ -323,7 +323,7 @@ static void fd_sleep(void *c, unsigned ms)
     d->sleeps++;
     d->now += ms;
 }
-static uint32_t fd_now(void *c) { return ((fdev *)c)->now; }
+static uint64_t fd_now(void *c) { return ((fdev *)c)->now; }
 static mfi_dev fd_dev(fdev *d)
 {
     mfi_dev m;
@@ -333,7 +333,8 @@ static mfi_dev fd_dev(fdev *d)
     m.write = fd_write;
     m.read = fd_read;
     m.sleep_ms = fd_sleep;
-    m.now_ms = fd_now;
+    m.clock.now_ms = fd_now;
+    m.clock.ctx = m.ctx;
     m.limit_ms = fd_limit;
     return m;
 }
@@ -1528,7 +1529,8 @@ static void mem_open(mrig *r, const char *mod_k, const char *mod_v, int phone_st
     env.ctx = r;
     env.tx = mem_tx;
     env.gate_ready = mem_gate;
-    env.uptime_ms = mem_uptime;
+    env.uptime.now_ms = mem_uptime;
+    env.uptime.ctx = r;
     env.policy = g_mem_policy;
     env.note = g_mem_note;
     env.ap_session = g_mem_aps;
@@ -1560,6 +1562,13 @@ static int mem_to_auth_done(mrig *r)
 {
     (void)r;
     return ph_wait_up(&g_ph, 1000) && ph_happy(&g_ph, 500);
+}
+
+static int g_gone_notes; /* E_PHONE_GONE for the status file */
+static void gone_note(void *c, const char *code)
+{
+    (void)c;
+    g_gone_notes += !strcmp(code, "E_PHONE_GONE");
 }
 
 static void test_phase_memory(void)
@@ -2069,6 +2078,18 @@ static void test_phase_memory(void)
     CHECK(!file_has(r->logp, RT_PASS) && !file_has(r->logp, RT_SSID));
     mem_close(r);
 
+    /* 13b. link_start=auto, waiting for the phone's SYN: the channel watch's shorter wait counts, not the auto-start's longer one */
+    mem_open(r, "wifi_source", "uaputl", 0);
+    SETC(&r->c, "uaputl_path", g_fk_tool);
+    SETC(&r->c, "uaputl_timeout_ms", "300");
+    SETC(&r->c, "wifi_chan_settle_ms", "3000");
+    SETC(&r->c, "wifi_chan_poll_ms", "500");
+    fk_good();
+    wl_deadline_set(&r->s.auto_start, g_now, 1000);
+    CHECK(wlcp_session_poll(&r->s, g_now) == 500);
+    CHECK(wlcp_session_poll(&r->s, g_now + 400) == 100);
+    mem_close(r);
+
     /* 14. hotspot join watch: after the Wi-Fi reply the station count (uaputl sta_list) is polled; a rise above the count at the
      * reply is logged once; the reply line names whether uap0 has an IPv4 address (yes/no only); no MAC address of the fake
      * output ever reaches the log */
@@ -2153,6 +2174,51 @@ static void test_phase_memory(void)
         fk_out("sta_list", STA2);
         GONE_RUN(t + 1100);
         CHECK(!r->s.gone_fired && file_has(r->logp, "the bound phone is back on the hotspot"));
+        /* the notice cannot be written (a directory where the temporary file goes): not marked as sent, no note for the status
+           file; the next list without the phone writes it, once */
+        {
+            char block[300];
+            int k;
+            snprintf(block, sizeof block, "%s.new", P("phone-gone"));
+            fk_out("sta_list", "Number of STA = 1\n\nSTA 1 information:\nMAC Address: " FK_MAC1 "\n\n");
+            CHECK(mkdir(block, 0755) == 0);
+            g_gone_notes = 0;
+            r->s.env.note = gone_note;
+            for (k = 0; k < 3; k++)
+                GONE_RUN(t + 1100);
+            CHECK(access(P("phone-gone"), F_OK) != 0 && !r->s.gone_fired && r->s.gone_on && g_gone_notes == 0);
+            CHECK(count_in(r->logp, "phone-gone file not written") == 1);
+            CHECK(wlcp_gone_poll(&r->s, t + 500) > 0); /* no busy loop: the next list waits its turn */
+            rmdir(block);
+            GONE_RUN(t + 1100);
+            CHECK(access(P("phone-gone"), F_OK) == 0 && r->s.gone_fired && g_gone_notes == 1);
+            unlink(P("phone-gone"));
+            for (k = 0; k < 4; k++)
+                GONE_RUN(t + 1100);
+            CHECK(access(P("phone-gone"), F_OK) != 0 && g_gone_notes == 1);
+            /* three failed writes: given up (a late notice could end a new connection), until the phone is seen again */
+            fk_out("sta_list", STA2);
+            GONE_RUN(t + 1100);
+            fk_out("sta_list", "Number of STA = 1\n\nSTA 1 information:\nMAC Address: " FK_MAC1 "\n\n");
+            CHECK(mkdir(block, 0755) == 0);
+            for (k = 0; k < 10; k++)
+                GONE_RUN(t + 1100);
+            CHECK(r->s.gone_write_errs == 3 && count_in(r->logp, "phone-gone given up") == 1);
+            rmdir(block);
+            for (k = 0; k < 4; k++)
+                GONE_RUN(t + 1100);
+            CHECK(access(P("phone-gone"), F_OK) != 0 && !r->s.gone_fired && g_gone_notes == 1);
+            fk_out("sta_list", STA2);
+            GONE_RUN(t + 1100);
+            fk_out("sta_list", "Number of STA = 1\n\nSTA 1 information:\nMAC Address: " FK_MAC1 "\n\n");
+            for (k = 0; k < 3; k++)
+                GONE_RUN(t + 1100);
+            CHECK(access(P("phone-gone"), F_OK) == 0 && r->s.gone_fired && g_gone_notes == 2);
+            unlink(P("phone-gone"));
+            fk_out("sta_list", STA2);
+            GONE_RUN(t + 1100);
+            r->s.env.note = NULL;
+        }
         /* unreadable lists in a row end the watch */
         fk_file("sta_list", "exit", "1");
         for (unsigned k = 0; k < 8 && r->s.gone_on; k++)
@@ -4183,6 +4249,15 @@ static void test_session_memory(void)
     mem_close(r);
     CHECK(file_has(P("session-iap2"), "state=closed"));
 
+    /* 5c. "closed" cannot be written (a directory where the temporary file goes): the file of the live link goes, for the bridge
+       library no file is the end of the session too */
+    mem_open(r, NULL, NULL, 0);
+    CHECK(ph_wait_up(&g_ph, 50) && ph_happy(&g_ph, 500) && file_has(P("session-iap2"), "state=authenticated"));
+    CHECK(mkdir(P("session-iap2.new"), 0755) == 0);
+    mem_close(r);
+    CHECK(file_size(P("session-iap2")) < 0 && count_in(r->logp, "session state file not written") == 1);
+    rmdir(P("session-iap2.new"));
+
     /* 6. session_start_on_avail = yes: 0x4300 is answered as on Bluetooth */
     mem_open(r, "session_start_on_avail", "yes", 0);
     SETC(&r->c, "send_start_session", "yes");
@@ -4339,6 +4414,8 @@ static void test_session_tcp(void)
     CHECK(d_start(&d, "session_port", b, "send_start_session", "yes", SG_FAKE) == 0);
     CHECK(wait_log(d.logp, "listening on session link port", 1000));
     put_file(d.c.gate_file, "1");
+    CHECK(mkdir(P("bt-release.wlcpd.new"), 0755) == 0); /* the release request below cannot be written at first */
+    put_file(P("bt-release.new"), "airplayd is writing");  /* the other writer's temporary file: never ours to touch */
 
     /* Bluetooth first, up to the Wi-Fi reply */
     d_phone(&d, bt, 1);
@@ -4354,8 +4431,14 @@ static void test_session_tcp(void)
     CHECK(file_has(P("session-iap2"), "state=authenticated"));
     /* fallback seen on another receiver: Bluetooth still open 300 ms (test value; 5 s by default) after the session link authenticated ->
        one release request for the bridge library */
-    CHECK(wait_log(d.logp, "bt release: the Bluetooth iAP2 link is still open 300 ms after the session link authenticated", 1500));
-    CHECK(file_has(P("bt-release"), "v=1\nts_ms=") && access(P("bt-release.new"), F_OK) != 0);
+    CHECK(wait_log(d.logp, "bt release: request file not written", 1500) && access(P("bt-release"), F_OK) != 0);
+    ph_run(se, 2300, NULL, NULL); /* over the next try, 2 s after the first */
+    CHECK(count_in(d.logp, "bt release: request file not written") == 1 && access(P("bt-release"), F_OK) != 0);
+    rmdir(P("bt-release.wlcpd.new")); /* a failed write is no request: tried again while both links are up */
+    CHECK(wait_log(d.logp, "bt release: the Bluetooth iAP2 link is still open 300 ms after the session link authenticated", 3500));
+    CHECK(file_has(P("bt-release"), "v=1\nts_ms=") && access(P("bt-release.wlcpd.new"), F_OK) != 0);
+    CHECK(file_has(P("bt-release.new"), "airplayd is writing"));
+    unlink(P("bt-release.new"));
     unlink(P("bt-release"));
     ph_run(se, 500, NULL, NULL);
     CHECK(access(P("bt-release"), F_OK) != 0); /* once per session connection */

@@ -6,30 +6,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "hmi_ipc.h"
+#include "wl_clock.h"
+#include "wl_file.h"
 #include "wlcp_log.h"
-
-static int write_file(const char *path, const char *data, size_t n, mode_t mode)
-{
-    char tmp[260];
-    int fd, ok;
-    if (!path[0] || snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
-        return -1;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, data, n) == (ssize_t)n;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
 
 /* 1 read (NUL-terminated), 0 missing, -1 error or larger than cap - 1 */
 static int read_file(const char *path, char *buf, size_t cap)
@@ -88,7 +70,14 @@ int appf_peer_seen_write(const char *path, const char *peer_hex, const char *bt,
                  (unsigned long long)ts_ms);
     if (n < 0 || (size_t)n >= sizeof buf)
         return -1;
-    return write_file(path, buf, (size_t)n, 0600);
+    return wl_file_replace(path, buf, (size_t)n, 0600, WL_FILE_NOSYNC);
+}
+
+int appf_request_write(const char *path, uint64_t ts_ms)
+{
+    char buf[48];
+    int n = snprintf(buf, sizeof buf, "v=1\nts_ms=%llu\n", (unsigned long long)ts_ms);
+    return wl_file_replace(path, buf, (size_t)n, 0644, WL_FILE_NOSYNC);
 }
 
 int appf_policy_read(const char *path, char allow[18])
@@ -205,7 +194,7 @@ int appf_policy_allows(const char *allow, char cand[][18], int n)
 
 int appf_rate_ok(appf_rate *r, uint64_t now_ns, unsigned *suppressed)
 {
-    if (r->started && now_ns - r->last_ns < APPF_RATE_NS) {
+    if (r->started && wl_elapsed_ns(now_ns, r->last_ns) < APPF_RATE_NS) {
         r->suppressed++;
         return 0;
     }
@@ -223,10 +212,10 @@ void appf_err_set(const char *path, const char *code, const char *detail, uint64
 {
     char buf[160];
     int n;
-    if (!path[0] || (!strcmp(code, g_err_code) && ts_ms - g_err_ts < 1000u))
+    if (!path[0] || (!strcmp(code, g_err_code) && wl_elapsed_ms(ts_ms, g_err_ts) < 1000u))
         return;
     n = snprintf(buf, sizeof buf, "v=1\ncode=%s\nts_ms=%llu\ndetail=%s\n", code, (unsigned long long)ts_ms, detail);
-    if (n < 0 || (size_t)n >= sizeof buf || write_file(path, buf, (size_t)n, 0644)) {
+    if (n < 0 || (size_t)n >= sizeof buf || wl_file_replace(path, buf, (size_t)n, 0644, WL_FILE_NOSYNC)) {
         wlcp_log(WL_WARN, "error file for the settings app not written (errno %d)", errno);
         return;
     }

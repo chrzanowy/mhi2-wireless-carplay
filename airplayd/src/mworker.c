@@ -13,6 +13,7 @@
 
 #include "ap_net.h"
 #include "prio.h"
+#include "wl_clock.h"
 
 void mw_lock(mworker *w) { pthread_mutex_lock(&w->mx); }
 void mw_unlock(mworker *w) { pthread_mutex_unlock(&w->mx); }
@@ -84,8 +85,8 @@ static void *mw_main(void *arg)
                 w->qitems--;
                 if (it->kind == MW_DATA)
                     w->qbytes -= it->len;
-                if (now > it->t_ns && now - it->t_ns > w->qwait_max_ns)
-                    w->qwait_max_ns = now - it->t_ns;
+                if (wl_elapsed_ns(now, it->t_ns) > w->qwait_max_ns)
+                    w->qwait_max_ns = wl_elapsed_ns(now, it->t_ns);
                 if (w->full && w->qbytes < w->c.cap_bytes / 4 * 3) {
                     w->full = 0;
                     room = 1;
@@ -321,7 +322,7 @@ uint64_t mw_busy_ns(mworker *w, uint64_t now_ns)
     mw_lock(w);
     b = w->busy_since_ns;
     mw_unlock(w);
-    return b && now_ns > b ? now_ns - b : 0;
+    return b ? wl_elapsed_ns(now_ns, b) : 0;
 }
 
 void mw_take_queue_max(mworker *w, size_t *bytes_now, size_t *bytes_max, size_t *items_max, uint64_t *wait_max_ns)

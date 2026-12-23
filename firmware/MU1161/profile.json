@@ -1,0 +1,33 @@
+{
+  "format": 1,
+  "name": "MU1161",
+  "mu": "1161",
+  "train": "MHI2_ER_VWG13_P4512_1",
+  "btstack": {
+    "path": "/mnt/app/eso/bin/apps/btstack",
+    "sha256": "77d99b88b924f1776ec78b14ef447cc01b03b894dd4b39f0f15c38dafbbfa708",
+    "sha1": "871072f44ad793a2110bb50cd41e001723b46d0e",
+    "size": 1846500
+  },
+  "bridge_lib": {
+    "sha256": "b21a3f42516cc758d925aead40c1b63d3032ccceb0c811530475b03fe04470eb",
+    "size": 62945
+  },
+  "hmi": {
+    "api": "connection-method",
+    "lsd_jar_sha256": [
+      "a0cc737ce40cf0ef95127fd9bf6d3c21a8ca2edeffe815a5d1adbbd2ae0f2599",
+      "573b603a0b79b6c150d6c4363d5db2f9a1b644b21f81ab4a2329d5cdda0f1576"
+    ],
+    "hsm_target_sha256": "79d339826da467420f7250922007684a39b86e6d36f501ad16ed48175696a960",
+    "identity": "cacbcf7a38b189d3"
+  },
+  "airplayd": {
+    "main_width": "1264",
+    "main_height": "640",
+    "main_width_mm": "210",
+    "main_height_mm": "106",
+    "alt_enable": "yes",
+    "cluster_enable": "yes"
+  }
+}

@@ -11,6 +11,7 @@
 
 #include "appfiles.h"
 #include "pcrypto.h"
+#include "wl_file.h"
 #include "wlcp_log.h"
 
 static void seterr(char *err, size_t n, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
@@ -62,35 +63,25 @@ int (*ap_ident_link)(const char *, const char *) = link;
 static int write_atomic(const char *path, const char *data, size_t n, mode_t mode, int create_only)
 {
     char tmp[300];
-    int fd, rc = 0;
+    int rc = 0;
     if (mkparent(path))
         return -1;
     snprintf(tmp, sizeof tmp, "%s.tmp%ld", path, (long)getpid());
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-    if (fd < 0)
+    if (!create_only)
+        return wl_file_replace_via(tmp, path, data, n, mode, WL_FILE_SYNC);
+    if (wl_file_create(tmp, data, n, mode, WL_FILE_SYNC))
         return -1;
-    if (write(fd, data, n) != (ssize_t)n || fsync(fd)) {
-        close(fd);
-        unlink(tmp);
-        return -1;
+    if (ap_ident_link(tmp, path)) {
+        if (errno == EEXIST)
+            rc = -2;
+        else if (access(path, F_OK) == 0) /* appeared meanwhile */
+            rc = -2;
+        else if (rename(tmp, path)) /* no hard links (the unit's flash file system, /mnt/persist): rename; the reader re-reads */
+            rc = -1;
+        else
+            return 0;
     }
-    close(fd);
-    if (create_only) {
-        if (ap_ident_link(tmp, path)) {
-            if (errno == EEXIST)
-                rc = -2;
-            else if (access(path, F_OK) == 0) /* appeared meanwhile */
-                rc = -2;
-            else if (rename(tmp, path)) /* no hard links (the unit's flash file system, /mnt/persist): rename; the reader re-reads */
-                rc = -1;
-            else
-                return 0;
-        }
-        unlink(tmp);
-    } else if (rename(tmp, path)) {
-        unlink(tmp);
-        rc = -1;
-    }
+    unlink(tmp);
     return rc;
 }
 

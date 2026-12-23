@@ -104,8 +104,7 @@ extern unsigned long long wlcp_test_floor_kb;     /* host test: the floor can ch
 #define BT_SLOT_SIZE 16u
 
 #define A_ELF        0x100000u
-#define A_REGISTRAR  0x2035c0u
-#define A_SLOTS      0x494adcu
+#include "bthook_addrs.h"                   /* every firmware address below (firmware/<NAME>/, picked by the build's include path) */
 
 /* Where btstack memory is read. On the unit the address is the pointer; the host test maps it into a buffer. */
 #ifdef WLCP_BTHOOK_TEST
@@ -219,7 +218,6 @@ __attribute__((unused)) static int addr_info(const void *p, const char **fname, 
 }
 #endif
 #endif
-#define A_CHAN_BTSERV_ID 0x2c2ffcu          /* __tracing__channel_CON_BTSTACK_BTSERVICES (exported data symbol of btstack) */
 #ifdef WLCP_BTHOOK_TEST
 extern void *wlcp_test_chan;                /* the fake channel object of the host test */
 extern void *wlcp_test_chan_sym;            /* what dlsym(RTLD_DEFAULT, channel symbol) answers in the host test */
@@ -233,7 +231,7 @@ static int chan_sym_ok(void)
 #ifdef WLCP_BTHOOK_TEST
     return wlcp_test_chan_sym != NULL && wlcp_test_chan_sym == wlcp_test_chan;
 #else
-    return dlsym(RTLD_DEFAULT, "__tracing__channel_CON_BTSTACK_BTSERVICES") == (void *)(uintptr_t)A_CHAN_BTSERV_ID;
+    return dlsym(RTLD_DEFAULT, "__tracing__channel_CON_BTSTACK_BTSERVICES") == (void *)(uintptr_t)A_CHAN_BTSERV;
 #endif
 }
 #endif
@@ -258,7 +256,7 @@ static int bt_identity(int reg)
                 blog("identity mismatch at 0x%06x (%s)", g_funcs_reg[i].addr, g_funcs_reg[i].name);
                 return 1;
             }
-        if (!chan_sym_ok()) { blog("identity mismatch (the BTSERVICES channel object is not at 0x%06x)", A_CHAN_BTSERV_ID); return 1; }
+        if (!chan_sym_ok()) { blog("identity mismatch (the BTSERVICES channel object is not at 0x%06x)", A_CHAN_BTSERV); return 1; }
     }
 #else
     (void)reg;
@@ -474,20 +472,8 @@ typedef char pkt_size_check[(PKT_SIZE >= PKT_STACK_SIZE && PKT_SIZE % 8u == 0) ?
 #define POOL_FILL      0xa5
 
 /* ---- btstack addresses (btstack-addresses.md / bthook-3b-contracts.md) ---- */
-#define A_RF_REGISTER   0x277a30u
-#define A_RF_DEREGISTER 0x2779ccu
-#define A_RF_SEND       0x277210u
-#define A_RF_RESPOND    0x277354u
-#define A_RF_FRAMESIZE  0x27708cu
-#define A_RF_ADVCREDIT  0x277174u
-#define A_SDP_ADD       0x20725cu
-#define A_SDP_REMOVE    0x2071dcu
-#define A_CHAN_BTSERV   0x2c2ffcu        /* __tracing__channel_CON_BTSTACK_BTSERVICES (exported data symbol) */
 #define CHAN_THRESHOLD  0x38u            /* short, "log if threshold <= level" */
 /* return addresses (call site + 4) of the three logCV calls in startBtStack: Primary DID registered / failed / disabled */
-#define RA_DID_OK       0x11ed14u
-#define RA_DID_FAIL     0x11edb0u
-#define RA_DID_OFF      0x11ee14u
 
 /* The btstack functions as a table; the host test points it at fakes. All are called from the worker thread only, except
  * advance_credit / respond which the RFCOMM callback calls (the stock callbacks do the same, the stack lock is recursive). */
@@ -767,7 +753,7 @@ static void build_records(unsigned channel)
 }
 
 /* ---- bridge state ---- */
-static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;   /* protects ring and packet pool flags; never held across a call into btstack or a socket call */
+static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;   /* protects ring, packet pool flags and g_open / g_pend / g_pend_since; never held across a call into btstack or a socket call */
 static uint8_t g_ring[RING_SIZE];
 static uint32_t g_rhead, g_rtail;                          /* monotonic byte counts */
 static struct {
@@ -819,6 +805,7 @@ unsigned wlcp_test_stat(int i)
     case 10: return (unsigned)g_armed;   case 11: return (unsigned)trig_seen();
     case 12: return g_cnt_credit_err;
     case 13: return (unsigned)(g_rhead - g_rtail);
+    case 14: return (unsigned)(g_pend | g_open << 1);
     default: return 0;
     }
 }
@@ -909,7 +896,6 @@ static void pkt_handled(const uint8_t *p)
 #define CL_STUCK_MS    60000u             /* an outstanding SDP token / close for this long: one log line */
 
 /* ---- btstack addresses and layouts of the client mode (all checked: bthook_ids_client.h, README "Client open") ---- */
-#define A_BT            0x2d5914u         /* dynamic symbol "bt" (the stack context), compared with dlsym at start */
 #define RDEV_TAB        (A_BT + 0x360u)   /* BtRemoteDevice[4], stride 0x234 (remote device lookup 0x1d9b68) */
 #define RDEV_N          4u
 #define RDEV_SIZE       0x234u
@@ -917,10 +903,6 @@ static void pkt_handled(const uint8_t *p)
 #define RDEV_STATE      0x26u             /* 0 free, 3 connected (ME_CreateLink 0x1dd4f4/0x1dd51c, SDP_Query 0x1d0d68), > 3 being torn down */
 #define RDEV_CONNECTED  3u
 #define RDEV_READ       0x28u
-#define A_SDP_QUERY     0x1d0c20u
-#define A_SDP_PARSE     0x1d0228u
-#define A_RF_OPENCLIENT 0x2774dcu
-#define A_RF_CLOSE      0x277410u
 /* SdpQueryToken (from SDP_Query 0x1d0c20, the dispatcher 0x1cfdf0 and the stock clients SimClient 0x24ae5c/0x24b578 and HF 0x246eb0) */
 #define TOK_RM          0x08u             /* BtRemoteDevice* */
 #define TOK_TYPE        0x0cu             /* 6 = service search attribute request (as SimClient and HF) */
@@ -1100,7 +1082,10 @@ static void rf_cb(void *chan, const uint8_t *p)
         int accept_now = 0;
         if (g_open || g_pend) why = "rejected (busy)";
         else if (g_rmode == M_BRIDGE) {                         /* review F6: only a phone that has a daemon behind it; the worker connects first */
-            g_pend = 1; g_ind = 1; g_pend_since = now_ms();
+            uint64_t t = now_ms();
+            pthread_mutex_lock(&g_mx);                          /* the three together, for the worker on another core */
+            g_pend_since = t; g_pend = 1; g_ind = 1;
+            pthread_mutex_unlock(&g_mx);
             blog("rfcomm open indication: the worker checks that the daemon is reachable before it answers");
             wake();
             break;
@@ -1121,9 +1106,9 @@ static void rf_cb(void *chan, const uint8_t *p)
         g_bchan = g_chan;
         g_srv_open_n++;
 #endif
-        pthread_mutex_unlock(&g_mx);
         g_pend = 0;
         g_open = 1;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm open");
 #ifdef WLCP_BTHOOK_BRIDGE
         if (g_client) { g_srv_rm = RM_ADDR(U2P(r32(p, 0xc))); g_learn = 1; }   /* events 1-4: parms +0xc = the mux's remote device (0x203de4) */
@@ -1131,12 +1116,14 @@ static void rf_cb(void *chan, const uint8_t *p)
         wake();
         break;
     case 4:                                                     /* CLOSED */
+        pthread_mutex_lock(&g_mx);
 #ifdef WLCP_BTHOOK_BRIDGE
         if (g_bchan == g_chan) g_open = 0;                      /* (our client channel is the bridged one: not this channel's business) */
 #else
         g_open = 0;
 #endif
         g_pend = 0;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm closed, reason %u", r16(p, 4));
         wake();
         break;
@@ -1163,7 +1150,10 @@ static void rf_cb(void *chan, const uint8_t *p)
         int accept_now = 0;
         if (g_open || g_pend) why = "rejected (busy)";
         else if (g_rmode == M_BRIDGE) {                         /* review F6: only a phone that has a daemon behind it; the worker connects first */
-            g_pend = 1; g_ind = 1; g_pend_since = now_ms();
+            uint64_t t = now_ms();
+            pthread_mutex_lock(&g_mx);                          /* the three together, for the worker on another core */
+            g_pend_since = t; g_pend = 1; g_ind = 1;
+            pthread_mutex_unlock(&g_mx);
             blog("rfcomm open indication: the worker checks that the daemon is reachable before it answers");
             wake();
             break;
@@ -1180,15 +1170,17 @@ static void rf_cb(void *chan, const uint8_t *p)
         pthread_mutex_lock(&g_mx);
         g_rhead = g_rtail = 0;
         g_gen++;
-        pthread_mutex_unlock(&g_mx);
         g_pend = 0;
         g_open = 1;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm open");
         wake();
         break;
     case 4:                                                     /* CLOSED */
+        pthread_mutex_lock(&g_mx);
         g_open = 0;
         g_pend = 0;
+        pthread_mutex_unlock(&g_mx);
         blog("rfcomm closed, reason %u", r16(p, 4));
         wake();
         break;
@@ -1905,7 +1897,8 @@ static void cl_tick(void)
         }
     }
     st = g_cl_state;
-    if (!w_stuck_logged && ((st == CL_STALE && now - w_stale_t >= CL_STUCK_MS) || (st == CL_CLOSING && now - w_close_t >= CL_STUCK_MS))) {
+    /* compared as deadlines: a cl_close() of this very step stamped w_close_t after our now (a difference would wrap) */
+    if (!w_stuck_logged && ((st == CL_STALE && now >= w_stale_t + CL_STUCK_MS) || (st == CL_CLOSING && now >= w_close_t + CL_STUCK_MS))) {
         w_stuck_logged = 1;
         blog("client: %s for %u s: no attempt until it does", st == CL_STALE ? "the stack has not answered the SDP query" : "our channel has not closed",
              CL_STUCK_MS / 1000u);
@@ -2318,12 +2311,24 @@ static void rel_tick(void)
 }
 #endif /* WLCP_BTHOOK_BRIDGE */
 
+/* the pending open is over. Not when g_ind is set again: the phone dropped its request after our answer and sent a new one, which waits for
+ * the next round (g_pend and g_ind of a new request are set together under g_mx) */
+static void pend_clear(void)
+{
+    pthread_mutex_lock(&g_mx);
+    if (!g_ind) g_pend = 0;
+    pthread_mutex_unlock(&g_mx);
+}
+
+#ifdef WLCP_BTHOOK_TEST
+void (*wlcp_test_pend_hook)(void);              /* host test: called between the worker's clock and its look at the pending open */
+#endif
 static void bridge_loop(void)
 {
     for (;;) {
         struct pollfd pf[2];
         unsigned np = 0;
-        int to = 1000, i, any_free = 0;
+        int to = 1000, i, any_free = 0, is_open, is_pend, lost = 0;
         uint64_t now;
         char junk[64];
         pf[np].fd = g_wake[0]; pf[np].events = POLLIN; pf[np].revents = 0; np++;
@@ -2371,28 +2376,33 @@ static void bridge_loop(void)
             if (e == 0) {
                 rc = API->respond(g_chan, 1);
                 blog("rfcomm open indication: daemon reachable (127.0.0.1:%u), accepted, RF_RespondChannel rc=%u", g_port, (unsigned)rc);
-                if (rc != 0 && rc != 2) { g_pend = 0; sock_close("RF_RespondChannel failed"); }
+                if (rc != 0 && rc != 2) { pend_clear(); sock_close("RF_RespondChannel failed"); }
             } else {
                 rc = API->respond(g_chan, 0);
-                g_pend = 0;
+                pend_clear();
                 blog("rfcomm open indication: refused, no daemon on 127.0.0.1:%u (errno %d), RF_RespondChannel rc=%u", g_port, e, (unsigned)rc);
             }
         }
-        if (g_pend && !g_open && now_ms() - g_pend_since > 30000u) {     /* accepted, but the phone never completed the open */
-            g_pend = 0;
-            blog("rfcomm open did not follow the accepted indication within 30 s: connection forgotten");
-        }
+        now = now_ms();                                   /* before the lock: an indication may come after it, so a deadline, no difference */
+#ifdef WLCP_BTHOOK_TEST
+        if (wlcp_test_pend_hook) wlcp_test_pend_hook();
+#endif
+        pthread_mutex_lock(&g_mx);
+        if (g_pend && !g_open && now > g_pend_since + 30000u) { g_pend = 0; lost = 1; }  /* accepted, but the phone never completed the open */
+        is_open = g_open; is_pend = g_pend;               /* one look for the rest of the round; a later change wakes the worker again */
+        pthread_mutex_unlock(&g_mx);
+        if (lost) blog("rfcomm open did not follow the accepted indication within 30 s: connection forgotten");
 #ifdef WLCP_BTHOOK_BRIDGE
-        if (!g_open && !g_pend && !g_cl_busy) {
+        if (!is_open && !is_pend && !g_cl_busy) {
 #else
-        if (!g_open && !g_pend) {
+        if (!is_open && !is_pend) {
 #endif
             if (g_sock >= 0) sock_close("rfcomm closed");
             g_conn_logged = 0;
             g_next_try = 0;
             continue;
         }
-        if (!g_open) continue;                            /* accepted, waiting for event 2 */
+        if (!is_open) continue;                           /* accepted, waiting for event 2 */
         if (g_sock < 0) {
             now = now_ms();
             if (now >= g_next_try) {
@@ -2658,7 +2668,7 @@ static int probe_def_agrees(const char *what, void *def, void *next)
     uint8_t g[4];
     if (def == next) return 1;
     if (def == NULL || next == NULL) return 0;
-    if (!addr_info(def, &fn, &b_def) || !addr_info((const void *)(uintptr_t)A_CHAN_BTSERV_ID, &fn, &b_bt) || b_def != b_bt) return 0;
+    if (!addr_info(def, &fn, &b_def) || !addr_info((const void *)(uintptr_t)A_CHAN_BTSERV, &fn, &b_bt) || b_def != b_bt) return 0;
     slot = plt_got_slot((uint32_t)(uintptr_t)def);
     if (slot == 0u || !bt_read_n(slot, g, 4)) return 0;
     got = (uint32_t)g[0] | (uint32_t)g[1] << 8 | (uint32_t)g[2] << 16 | (uint32_t)g[3] << 24;

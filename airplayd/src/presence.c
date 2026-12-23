@@ -2,6 +2,8 @@
 /* Wired iPhone and hotspot address checks, see presence.h. */
 #include "presence.h"
 #include "ap_net.h"
+#include "wl_clock.h"
+#include "wl_file.h"
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -99,27 +101,15 @@ int presence_if_addr(const char *ifname, char out[40])
 
 int presence_write_state(const char *path, const char *state, const char *addr, unsigned port)
 {
-    char tmp[AP_PATH_MAX + 8], buf[256];
-    int fd, n, ok;
+    char buf[256];
+    int n;
     if (!path || !*path)
         return 0;
-    if (snprintf(tmp, sizeof tmp, "%s.new", path) >= (int)sizeof tmp)
-        return -1;
     n = snprintf(buf, sizeof buf, "v=1\nstate=%s\npid=%ld\n%s%s%sport=%u\n", state, (long)getpid(), addr ? "addr=" : "",
                  addr ? addr : "", addr ? "\n" : "", port);
     if (n < 0 || n >= (int)sizeof buf)
         return -1;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        return -1;
-    ok = write(fd, buf, (size_t)n) == n;
-    if (close(fd) != 0)
-        ok = 0;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
+    return wl_file_replace(path, buf, (size_t)n, 0644, WL_FILE_NOSYNC);
 }
 
 /* ---- the checker thread (presence.h) ---- */
@@ -167,21 +157,17 @@ int presence_start(const ap_conf *c)
 int presence_get(uint64_t now_ns, uint64_t *age_ns)
 {
     int kind;
-    uint64_t stamp, lim = (uint64_t)PRESENCE_STALE_MS * 1000000ull;
+    uint64_t stamp, age, lim = (uint64_t)PRESENCE_STALE_MS * 1000000ull;
     pthread_mutex_lock(&g_pw_mx);
     kind = g_pw_kind;
     stamp = g_pw_stamp;
     pthread_mutex_unlock(&g_pw_mx);
-    if (!stamp) {
-        if (age_ns)
-            *age_ns = now_ns > g_pw_t0 ? now_ns - g_pw_t0 : 0;
-        return now_ns - g_pw_t0 < lim || now_ns < g_pw_t0 ? PRESENCE_WAIT : PRESENCE_STALE;
-    }
+    age = wl_elapsed_ns(now_ns, stamp ? stamp : g_pw_t0);
     if (age_ns)
-        *age_ns = now_ns > stamp ? now_ns - stamp : 0;
-    if (now_ns > stamp && now_ns - stamp > lim)
-        return PRESENCE_STALE;
-    return kind;
+        *age_ns = age;
+    if (!stamp)
+        return age < lim ? PRESENCE_WAIT : PRESENCE_STALE;
+    return age > lim ? PRESENCE_STALE : kind;
 }
 
 /* ---- phone-gone (presence.h) ---- */

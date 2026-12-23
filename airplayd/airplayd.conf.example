@@ -247,6 +247,10 @@ device_id = 00:11:22:33:44:55
 #alt_fps = 40
 #alt_primary_input = 3
 #alt_features = 2
+# AID map scale (IPC.md "AID map scale"): the CP settings page writes 100, 90 or 80 to this file; read once at start, /info then
+# declares alt_width_mm x alt_height_mm * 100 / percent (90: 267x160, 80: 300x180; pixels and safe area stay). Absent or any other
+# content = 100; "" = off (always 100).
+#aid_scale_path = /mnt/persist/pmcp/AID_SCALE_CP
 # safe area of the alt display (pixels of alt_width x alt_height; the wired path's 240/60/320/340, the middle the dials leave free).
 # /info then carries viewAreas = [{the whole display, safeArea {originXPixels, originYPixels, widthPixels, heightPixels}}] and
 # initialViewArea 0 as LIVI builds them (livi-cp info.rs). alt_safe_w = alt_safe_h = 0: no viewAreas. See feature_view_areas.

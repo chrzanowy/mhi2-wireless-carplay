@@ -7,11 +7,14 @@
 /* tracing::Channel::logCV(short, const char *, ...) is variadic, so it is NOT wrapped by a C function (a wrapper cannot know how many
  * stack words to pass on). This is a tail-jump thunk: it never touches r0-r3, sp or the stacked arguments and ends in `bx ip`, so
  * the real logCV runs with exactly the caller's registers and stack and returns straight to btstack. Only ip is used as scratch, plus
- * lr, which is shifted down by 0x11ed00 for the three compares and shifted back before the jump (any signal saves/restores it whole).
- * With lr - 0x11ed00 equal to 0x14 / 0xb0 / 0x114 (return addresses 0x11ed14 / 0x11edb0 / 0x11ee14) the matching site word is set
+ * lr, which is shifted down by THUNK_SHIFT_HI + _LO (MU1161: 0x11ed00) for the three compares and shifted back before the jump (any signal saves/restores it whole).
+ * On the MU1161, with lr - 0x11ed00 equal to 0x14 / 0xb0 / 0x114 (return addresses 0x11ed14 / 0x11edb0 / 0x11ee14) the matching site word is set
  * (the value stored is lr, non-zero). Slow path only, real pointer NULL: push r0-r3,r4,lr (24 bytes, keeps 8 byte alignment), call
  * wlcp_resolve_real, pop all, jump; if it is still NULL return 0 to the caller. ARM mode, position independent (one pc relative
  * word to the state struct, no GOT, no text relocation). */
+#include "bthook_addrs.h"
+#define THUNK_STR_(x) #x
+#define THUNK_STR(x) THUNK_STR_(x)
 __asm__(
     "    .text\n"
     "    .arm\n"
@@ -23,16 +26,16 @@ __asm__(
     "    ldr   ip, .Lwlcp_ts\n"
     ".Lwlcp_pc:\n"
     "    add   ip, pc, ip\n"
-    "    sub   lr, lr, #0x110000\n"
-    "    sub   lr, lr, #0xed00\n"
-    "    cmp   lr, #0x14\n"
+    "    sub   lr, lr, #" THUNK_STR(THUNK_SHIFT_HI) "\n"
+    "    sub   lr, lr, #" THUNK_STR(THUNK_SHIFT_LO) "\n"
+    "    cmp   lr, #" THUNK_STR(THUNK_DID_OK) "\n"
     "    streq lr, [ip, #8]\n"
-    "    cmp   lr, #0xb0\n"
+    "    cmp   lr, #" THUNK_STR(THUNK_DID_FAIL) "\n"
     "    streq lr, [ip, #12]\n"
-    "    cmp   lr, #0x114\n"
+    "    cmp   lr, #" THUNK_STR(THUNK_DID_OFF) "\n"
     "    streq lr, [ip, #16]\n"
-    "    add   lr, lr, #0xed00\n"
-    "    add   lr, lr, #0x110000\n"
+    "    add   lr, lr, #" THUNK_STR(THUNK_SHIFT_LO) "\n"
+    "    add   lr, lr, #" THUNK_STR(THUNK_SHIFT_HI) "\n"
     "    ldr   ip, [ip]\n"
     "    cmp   ip, #0\n"
     "    bxne  ip\n"

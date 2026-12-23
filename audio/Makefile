@@ -48,6 +48,10 @@ $(OUT)/fake_nva.so: test/fake_nva.c
 $(OUT)/test_nvaudio: test/test_nvaudio.c $(OUT)/libaudiorelay.a $(OUT)/fake_nva.so
 	$(CC) $(CFLAGS) $(SAN) $(WARN) $(INC) test/test_nvaudio.c $(OUT)/libaudiorelay.a $(LIBS) -o $@
 
+$(OUT)/test_alog: test/test_alog.c src/alog.c src/alog.h src/rtp.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) $(SAN) $(WARN) $(INC) test/test_alog.c -o $@
+
 $(OUT)/fakephone: test/fakephone.c test/testlib.c $(TESTH) $(OUT)/libaudiorelay.a
 	$(CC) $(CFLAGS) $(SAN) $(WARN) $(INC) -Itest test/fakephone.c test/testlib.c $(OUT)/libaudiorelay.a $(LIBS) -o $@
 
@@ -55,4 +59,4 @@ test:
 	bash $(HERE)test/run_tests.sh
 
 clean:
-	rm -f $(OUT)/obj/*.o $(OUT)/libaudiorelay.a $(OUT)/audio_relay $(OUT)/test_audio $(OUT)/fakephone $(OUT)/test_nvaudio $(OUT)/fake_nva.so
+	rm -f $(OUT)/obj/*.o $(OUT)/libaudiorelay.a $(OUT)/audio_relay $(OUT)/test_audio $(OUT)/fakephone $(OUT)/test_nvaudio $(OUT)/test_alog $(OUT)/fake_nva.so

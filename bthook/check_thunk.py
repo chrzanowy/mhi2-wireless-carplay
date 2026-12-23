@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""check_thunk.py <objdump -d output> <listing out>
+"""check_thunk.py <firmware name> <objdump -d output> <listing out>
 
 Structural check of the ARM interposers in libwlcp_bthook_reg.so (bthook/logcv_thunk.h). Fails (exit 1) unless:
   * _ZN7tracing7Channel5logCVEsPKcz (the variadic tracing::Channel::logCV interposer, a tail-jump thunk):
       - the fast path (up to the first `bxne ip`) uses only ldr / add / sub / cmp / streq / bxne, no push, pop, bl, ldm/stm, no instruction
         that names sp, no write to r0-r3 (destination register or load target), and ends in `bxne ip` (a tail jump, never `bl`);
-      - the three compared constants are exactly 0x14, 0xb0, 0x114 (return addresses 0x11ed14 / 0x11edb0 / 0x11ee14 once lr is shifted
+      - the three compared constants are exactly the profile's (MU1161: 0x14, 0xb0, 0x114 for the return addresses 0x11ed14 / 0x11edb0 / 0x11ee14 once lr is shifted
         down by 0x11ed00), each followed by a store of lr into state word +8 / +12 / +16 and by nothing else; the two shifts of lr add up
         to 0x11ed00 and cancel exactly before the jump;
       - the slow path (real pointer not resolved) is exactly: push {r0-r3,r4,lr}; bl wlcp_resolve_real; mov ip, r0; pop {same}; cmp ip, #0;
@@ -14,7 +14,13 @@ Structural check of the ARM interposers in libwlcp_bthook_reg.so (bthook/logcv_t
   * _ZN7tracing7ChannelC1... (the constructor interposer) is exactly one instruction: a branch to wlcp_ctor_c;
   * wlcp_self_logcv / wlcp_self_ctor are `adr r0, <interposer>; bx lr` and the computed address is the interposer's own address.
 Writes the logCV thunk's listing to the second file."""
-import re, sys
+import pathlib, re, sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "firmware"))
+import fw_profile  # noqa: E402
+
+FW = fw_profile.load(sys.argv[1])
+SHIFT = sum(FW.shift)
 
 def die(m):
     print("check_thunk: FAIL: " + m, file=sys.stderr)
@@ -22,7 +28,7 @@ def die(m):
 
 SYM = "_ZN7tracing7Channel5logCVEsPKcz"
 CTOR = "_ZN7tracing7ChannelC1ERKN3ipl12basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEsj"
-lines = open(sys.argv[1]).read().splitlines()
+lines = open(sys.argv[2]).read().splitlines()
 
 def symbol_body(sym):
     """(address of the symbol, [raw body lines])"""
@@ -90,11 +96,11 @@ for a, w, mn, op, txt in fast:
         die("fast path: unexpected lr arithmetic: " + txt)
 if net != 0:
     die("lr is not restored before the jump (net %#x)" % net)
-if down != 0x11ed00:
-    die("lr is shifted down by %#x, expected 0x11ed00" % down)
+if down != SHIFT:
+    die("lr is shifted down by %#x, expected %#x" % (down, SHIFT))
 # the three compared constants, in order, each directly followed by its store
 seq = [(c[2], c[3]) for c in fast if c[2] in ("cmp", "streq")]
-want_cmp = [0x14, 0xb0, 0x114]
+want_cmp = [v - SHIFT for _, v in FW.returns]
 want_store = ["lr, [ip, #8]", "lr, [ip, #12]", "lr, [ip, #16]"]
 sites = []
 for idx, (mn, op) in enumerate(seq):
@@ -137,6 +143,6 @@ for helper, target in (("wlcp_self_logcv", addr), ("wlcp_self_ctor", caddr)):
     got = h[0][0] + 8 + (v if h[0][2] == "add" else -v)
     if got != target:
         die("%s computes %#x, the interposer is at %#x" % (helper, got, target))
-with open(sys.argv[2], "w") as f:
+with open(sys.argv[3], "w") as f:
     f.write("\n".join(body) + "\n")
 print("check_thunk: ok (%d fast path instructions, %d slow path instructions, 1 literal word; constructor stub and address helpers checked)" % (len(fast), len(slow)))

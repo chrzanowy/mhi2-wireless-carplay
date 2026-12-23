@@ -18,6 +18,8 @@ final class AppRuntime implements Runnable {
 
     /** Directories (tests point them elsewhere). */
     static String persistDir = PERSIST, ramDir = RAM;
+    /** The app's timers. The worker reads it at least every IDLE_MS; a change of the unit's clock counts as no time. */
+    static final Clock CLOCK = new MonoClock(2L * IDLE_MS, 0L);
     static String logPath = WlRuntime.LOG, logOkPath = WlRuntime.LOG_OK;
 
     private static AppRuntime current;
@@ -43,7 +45,7 @@ final class AppRuntime implements Runnable {
         this.pdir = persistDir;
         this.rdir = ramDir;
         this.logFile = new WlFiles("", "", "", "", logPath, logOkPath, 0);
-        this.touched = System.currentTimeMillis();
+        this.touched = CLOCK.now();
     }
 
     /** true: the app must not add its entry (HMI_DISABLED, HMI_APP_DISABLED, or off after a Throwable). Two stats. */
@@ -151,7 +153,7 @@ final class AppRuntime implements Runnable {
 
     /** A callback happened: tick again soon (the 60 s idle rule restarts). */
     void touch() {
-        touched = System.currentTimeMillis();
+        touched = CLOCK.now();
         synchronized (jobs) {
             jobs.notifyAll();
         }
@@ -165,7 +167,7 @@ final class AppRuntime implements Runnable {
             jobs.addElement(new long[] {id, key, value});
             jobs.notifyAll();
         }
-        touched = System.currentTimeMillis();
+        touched = CLOCK.now();
         return id;
     }
 
@@ -175,7 +177,7 @@ final class AppRuntime implements Runnable {
             jobs.addElement(new long[] {0L, -1L, seq});
             jobs.notifyAll();
         }
-        touched = System.currentTimeMillis();
+        touched = CLOCK.now();
     }
 
     /** A line for hmi.log ("app " prefix); written by the worker. */
@@ -192,10 +194,10 @@ final class AppRuntime implements Runnable {
         }
         try {
             while (!stopping) {
-                tick(System.currentTimeMillis());
+                tick(CLOCK.now());
                 synchronized (jobs) {
                     if (!stopping && jobs.isEmpty() && logs.isEmpty()) {
-                        long idle = System.currentTimeMillis() - touched;
+                        long idle = CLOCK.now() - touched;
                         jobs.wait(idle > IDLE_MS ? IDLE_MS : TICK_MS);
                     }
                 }
@@ -212,7 +214,7 @@ final class AppRuntime implements Runnable {
         }
     }
 
-    /** One round: logs, jobs, files, snapshot. Package-private for the host tests (now = wall clock ms). */
+    /** One round: logs, jobs, files, snapshot. Package-private for the host tests (now = CLOCK ms). */
     void tick(long now) {
         flushLogs();
         if (new File(pdir, "HMI_APP_DISABLED").exists()) {
@@ -235,7 +237,7 @@ final class AppRuntime implements Runnable {
                         .toString());
             } else {
                 int key = (int) job[1];
-                boolean ok = SettingsFile.write(pdir, key, (int) job[2], now);
+                boolean ok = SettingsFile.write(pdir, key, (int) job[2]);
                 if (!ok) s.writeFailed[key] = job[0];
                 s.writeDone = job[0];
                 writeLog(new StringBuffer("setting ").append(key).append('=').append(job[2]).append(ok ? " saved" : " NOT saved")

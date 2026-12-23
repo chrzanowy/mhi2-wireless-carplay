@@ -82,7 +82,7 @@ if test ! -e $LOGOK && test -d $LOGD; then
         WS_P=$WS_W
     done
     set +f
-    if test -n "$WS_V" && test "$WS_V" -ge $LFLOOR; then { : > $LOGOK; } 2>/dev/null; fi
+    if test -n "$WS_V" && test "$WS_V" -ge $LFLOOR; then ( : > $LOGOK ) 2>/dev/null; fi
 fi
 # one line into the wrapper log while LOGOK exists; at 4 KB it becomes bt-wrapper.log.1 (the positional parameters stay: the
 # work is in a subshell; an existing log whose size cannot be read, e.g. no usable ls, is not appended to: the cap must hold)
@@ -153,7 +153,8 @@ if test $USE = yes; then
     test -n "$GD_LV" && ! kill -0 $GD_LV 2>/dev/null && GD_LV=
     if test -n "$GD_LV"; then
         rm -f $GD_STOP 2>/dev/null
-        { echo v=1; echo seq=$((N + 9000)); echo from=bt; } > $R/reset.request 2>/dev/null
+        # written beside and renamed, so the guard never reads half of it (its own .new name: the button and the HMI use reset.request.new)
+        { echo v=1; echo seq=$((N + 9000)); echo from=bt; } > $R/reset.request.bt 2>/dev/null && mv -f $R/reset.request.bt $R/reset.request 2>/dev/null
         logline "wlcp-bt: hooked start $((N + 1)): wlcp-guard pid $GD_LV of an earlier start still runs: kept, asked to start its daemons again (reset.request); btstack starts with the bridge library"
     else
     rm -f $WD_MINE $GD_STOP 2>/dev/null

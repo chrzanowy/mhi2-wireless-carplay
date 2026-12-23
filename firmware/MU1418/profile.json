@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "name": "MU1418",
+  "mu": "1418",
+  "train": "MHI2_US_VWG13_P3662_1",
+  "btstack": {
+    "path": "/mnt/app/eso/bin/apps/btstack",
+    "sha256": "7dc16efe6bd132f199b7c23c8fb40585976489a99ae81f6f15bc24db383c9072",
+    "sha1": "c01cae0ab02dbc27056a37c995afabbb04043bea",
+    "size": 1865890
+  },
+  "bridge_lib": {
+    "sha256": "5aca3f59726cbcf3fe0ff1e5f61c7fc834ee4c4495f8d8d88bb471c123232416",
+    "size": 62937
+  },
+  "hmi": {
+    "api": "connection-mode",
+    "lsd_jar_sha256": [
+      "1ca9a5ffbb93ed61aa056dfedfffec803dace9ecb03405d4d1b5e82aebb26e8a"
+    ],
+    "hsm_target_sha256": "56b9c4fc8ee69d8666fb7ee2bb10da032f5cbcc69f7d1e12e3722fbdaaabce09",
+    "identity": "70499e5c88181c8a"
+  },
+  "airplayd": {
+    "main_width": "1264",
+    "main_height": "640",
+    "main_width_mm": "210",
+    "main_height_mm": "106",
+    "alt_enable": "yes",
+    "cluster_enable": "yes"
+  }
+}

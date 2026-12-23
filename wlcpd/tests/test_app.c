@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wl_file.h"
 #include "../wlcp_app.h"
 #include "../wlcp_conf.h"
 #include "../wlcp_log.h"
@@ -30,6 +31,15 @@ static int g_fail, g_checks;
         } \
     } while (0)
 
+/* fsync of everything linked into this test, wl_file.c included (the executable's symbol comes before the C library's): counted */
+static unsigned g_syncs;
+int fsync(int fd)
+{
+    (void)fd;
+    g_syncs++;
+    return 0;
+}
+
 static char g_dir[128];
 static const char *P(const char *name)
 {
@@ -41,7 +51,7 @@ static const char *P(const char *name)
 }
 static void put(const char *path, const char *text)
 {
-    CHECK(wlcp_app_write_file(path, text, strlen(text), 0644, 0) == 0);
+    CHECK(wl_file_replace(path, text, strlen(text), 0644, WL_FILE_NOSYNC) == 0);
 }
 static char *slurp(const char *path)
 {
@@ -902,7 +912,7 @@ static void test_settings_runtime(void)
     memset(big, 'x', sizeof big);
     memcpy(big, "v=1\nseq=8\nwireless=off\nz=", 25);
     big[sizeof big - 1] = '\n';
-    CHECK(wlcp_app_write_file(P("persist/settings"), big, sizeof big, 0644, 0) == 0);
+    CHECK(wl_file_replace(P("persist/settings"), big, sizeof big, 0644, WL_FILE_NOSYNC) == 0);
     appstate("on", "on", "bad", "-/on/-/on/all/1200");
     tick(&a, NULL);
     CHECK(!strcmp(stv("err"), "E_SETTINGS") && !strcmp(stv("state"), "waiting")); /* oversize: refused, not wireless=off */
@@ -1857,6 +1867,29 @@ static void test_bt_delete_hold(void)
     close(ctl);
 }
 
+/* the files on flash reach it before their rename, the ones in RAM never ask for it */
+static void test_fsync(void)
+{
+    wlcp_app a;
+    unsigned ram, i;
+    printf("runtime: fsync for the files on flash only\n");
+    clean();
+    conf_init(0);
+    g_t = 120000;
+    appstate("on", "on", "absent", "-");
+    g_syncs = 0;
+    wlcp_app_init(&a, &g_c);
+    for (i = 0; i < 3; i++)
+        tick(&a, NULL);
+    ram = g_syncs;
+    CHECK(exists(P("ram/status")) && exists(P("ram/boot-id")) && !exists(P("persist/phones")) && ram == 0);
+    trusted("1000", 1, A1, A1, NULL);
+    for (i = 0; i < 20 && !exists(P("persist/phones")); i++)
+        tick(&a, NULL);
+    CHECK(exists(P("persist/phones")) && g_syncs == 1);
+    wlcp_app_stop(&a);
+}
+
 /* review M8: a write that keeps failing is logged once per streak */
 static void test_write_failures(void)
 {
@@ -1918,6 +1951,7 @@ int main(void)
     test_deleted_runtime();
     test_deleted_review();
     test_bt_delete_hold();
+    test_fsync();
     test_write_failures();
     wlcp_log_close();
     if (g_fail) {

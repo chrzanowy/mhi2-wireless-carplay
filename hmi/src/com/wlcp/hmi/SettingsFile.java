@@ -95,13 +95,22 @@ final class SettingsFile {
     }
 
     /**
-     * One user choice written to dir/settings: lock dir/settings.lock (create-exclusive; a lock older than 5 s is stale and
+     * One user choice written to dir/settings: lock dir/settings.lock (create-exclusive; a stale one, see lockStale, is
      * removed once), read the current file (damaged or missing: defaults), seq + 1, the change, settings.new, fsync, rename,
-     * read back and compare. false = not saved (the old file stays). now: wall clock ms for the stale check.
+     * read back and compare. false = not saved (the old file stays). One write at a time in this HMI (writeMutex): called by
+     * the app's worker threads only, never by a thread of the HMI, which must not wait for the flash.
      */
-    static boolean write(String dir, int key, int value, long now) {
+    static boolean write(String dir, int key, int value) {
+        synchronized (writeMutex) {
+            return writeLocked(dir, key, value);
+        }
+    }
+
+    private static final Object writeMutex = new Object();
+
+    private static boolean writeLocked(String dir, int key, int value) {
         File lock = new File(dir, "settings.lock");
-        if (!takeLock(lock, now)) return false;
+        if (!takeLock(lock)) return false;
         try {
             String path = new File(dir, "settings").getPath();
             byte[] cur = KvFile.read(path, MAX);
@@ -128,7 +137,17 @@ final class SettingsFile {
         }
     }
 
-    private static boolean takeLock(File lock, long now) {
+    /**
+     * 5 s old or older, or dated 5 s or more in the future: the unit's clock was set back after it was made, and without this
+     * rule it would block every save until the clock catches up. Less than 5 s ahead (rounded mtime) counts as live. now must
+     * be read after mtime: an old now makes a lock made meanwhile look like one of the future.
+     */
+    static boolean lockStale(long mtime, long now) {
+        long age = now - mtime;
+        return age >= LOCK_STALE_MS || age <= -LOCK_STALE_MS;
+    }
+
+    private static boolean takeLock(File lock) {
         for (int i = 0; i < 2; i++) {
             try {
                 if (lock.createNewFile()) return true;
@@ -136,7 +155,7 @@ final class SettingsFile {
                 return false;
             }
             long m = lock.lastModified();
-            if (i > 0 || m == 0L || now - m < LOCK_STALE_MS) return false;
+            if (i > 0 || m == 0L || !lockStale(m, System.currentTimeMillis())) return false;
             lock.delete();
         }
         return false;

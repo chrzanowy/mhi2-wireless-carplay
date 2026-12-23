@@ -43,6 +43,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wl_clock.h"
 #include "wlcp_conf.h"
 
 #define WLCPD_VERSION "wlcpd 2026-11-22 app-1"
@@ -246,7 +247,7 @@ typedef struct wlcp_app {
     char p_status[200], p_policy[200], p_trusted[200], p_seen[200], p_rxstate[200], p_session[200], p_aperr[200], p_gerr[200];
     char p_appstate[200], p_appid[200], p_bootid[200], p_deleted[200], p_deldone[200], p_bdwoff[200];
     int started;
-    uint32_t last_tick;
+    uint64_t last_tick;
     unsigned long tick_n;     /* ticks done (once a second) */
     unsigned long bdw_look;   /* the tick in which BT_DELETE_WATCH_OFF was looked at last */
     int bdw_off;              /* BT_DELETE_WATCH_OFF as looked at last: the immediate path is held */
@@ -261,7 +262,7 @@ typedef struct wlcp_app {
     int set_bad, set_have, set_init;
     unsigned long long set_sig[4];
     char set_assig[96];      /* the app-state signature of the last read */
-    uint32_t set_read_at, set_look_at;
+    uint64_t set_read_at, set_look_at;
     int rx_off_seen;         /* RECEIVER_DISABLED as looked at without a guard */
     unsigned long long set_bad_at;
     /* trusted list */
@@ -274,7 +275,7 @@ typedef struct wlcp_app {
     /* phones */
     wlcp_phones ph;
     int ph_on, ph_dirty, ph_full_warned, ph_warned;
-    uint32_t ph_retry_at;
+    wl_deadline ph_retry;    /* after a failed write: not before */
     /* the verified default phone (wlcp_default_verify) */
     int def_ok;
     char def_bt[18];
@@ -304,7 +305,8 @@ typedef struct wlcp_app {
     int fg_sock, fg_wait;
     char fg_peer[WLCP_PEER_HEX_MAX + 1];
     int fg_all;              /* the request in flight is "forget all" */
-    uint32_t fg_sent_at, fg_next_at;
+    uint64_t fg_sent_at;
+    wl_deadline fg_next;     /* after a failure: no new request before */
     int fg_warned;
     unsigned long n_forgot, n_dropped;
     /* policy file */
@@ -324,18 +326,16 @@ typedef struct wlcp_app {
 
 void wlcp_app_init(wlcp_app *a, const wlcp_conf *c);
 /* every main-loop round; does its work at most once per second */
-void wlcp_app_tick(wlcp_app *a, uint32_t now, const wlcp_app_live *live);
+void wlcp_app_tick(wlcp_app *a, uint64_t now, const wlcp_app_live *live);
 /* the 0x4301 decision for a Bluetooth phone (wlcp_env.policy): 1 allowed, 0 refused (E_POLICY), 2 the phone's address is not
    known (the caller holds it for WLCP_POLICY_UNKNOWN_MS, then allows it) */
-int wlcp_app_policy(wlcp_app *a, const char *bt, uint32_t now);
+int wlcp_app_policy(wlcp_app *a, const char *bt, uint64_t now);
 /* an event error of wlcpd itself (wlcp_env.note) */
-void wlcp_app_note(wlcp_app *a, const char *code, uint32_t now);
+void wlcp_app_note(wlcp_app *a, const char *code, uint64_t now);
 /* clean exit: status removed (the guard takes over), socket closed */
 void wlcp_app_stop(wlcp_app *a);
 
-/* small file I/O shared with the tests: write <path>.new (mode), fsync when asked, rename; 0 ok */
-int wlcp_app_write_file(const char *path, const char *data, size_t n, unsigned mode, int do_fsync);
-/* 1 read (n bytes, NUL-terminated, cap-1 at most; *over = the file is larger), 0 missing, -1 error */
+/* small file read, shared with the tests: 1 read (n bytes, NUL-terminated, cap-1 at most; *over = the file is larger), 0 missing, -1 error */
 int wlcp_app_read_file(const char *path, char *buf, size_t cap, size_t *n, int *over);
 /* airplayd's session file (airplayd/IPC.md "Session file"): 2 a session with RECORD (state=up), 1 a session without (offered), id
    (at most cap-1 characters) set for both; 0 no session (file missing, or the hint-only file without id/state); -1 unreadable or

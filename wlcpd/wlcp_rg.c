@@ -6,13 +6,13 @@
 #include "wlcp_rg.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "wl_file.h"
 #include "wlcp_log.h"
 
 #define LOG_EVERY 100ul /* repeated errors: the first and then every 100th */
@@ -30,12 +30,6 @@ static void le16(uint8_t *p, unsigned v)
     p[1] = (uint8_t)(v >> 8);
 }
 static unsigned be16(const uint8_t *p) { return ((unsigned)p[0] << 8) | p[1]; }
-static int due(uint32_t now, uint32_t at) { return (int32_t)(now - at) >= 0; }
-static int until(uint32_t now, uint32_t at)
-{
-    int32_t d = (int32_t)(at - now);
-    return d < 0 ? 0 : (int)d;
-}
 
 void wlcp_rg_init(wlcp_rg *g, const wlcp_conf *c)
 {
@@ -118,28 +112,16 @@ size_t wlcp_rg_build(wlcp_rg *g)
     return g->img_len;
 }
 
-static int write_img(wlcp_rg *g, uint32_t now)
+static int write_img(wlcp_rg *g, uint64_t now)
 {
-    int fd, bad = 0;
-    ssize_t w;
+    int bad;
     wlcp_rg_build(g);
-    fd = open(g->tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0 && errno == ENOENT && !make_dir(g)) /* the directory went away (ramdisk cleaned by someone): made again */
-        fd = open(g->tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0)
-        bad = errno ? errno : EIO;
-    else {
-        w = write(fd, g->img, g->img_len);
-        if (w != (ssize_t)g->img_len)
-            bad = w < 0 ? errno : EIO;
-        if (close(fd) != 0 && !bad)
-            bad = errno ? errno : EIO;
-        if (!bad && rename(g->tmp, g->path) != 0)
-            bad = errno ? errno : EIO;
-        if (bad)
-            unlink(g->tmp);
-    }
-    g->last_write = now;
+    bad = wl_file_replace_via(g->tmp, g->path, g->img, g->img_len, 0644, WL_FILE_NOSYNC);
+    if (bad && errno == ENOENT && !make_dir(g)) /* the directory went away (ramdisk cleaned by someone): made again */
+        bad = wl_file_replace_via(g->tmp, g->path, g->img, g->img_len, 0644, WL_FILE_NOSYNC);
+    if (bad)
+        bad = errno;
+    wl_deadline_set(&g->beat, now, WLCP_RG_HEARTBEAT_MS);
     g->wfail = bad != 0;
     if (bad) {
         if (g->n_werr++ % LOG_EVERY == 0)
@@ -268,7 +250,7 @@ static void sample_fields(sbuf *o, const uint8_t *p, size_t len, const signed ch
         sb_put(o, " [tail]");
 }
 
-static void sample(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint32_t now)
+static void sample(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint64_t now)
 {
     static char line[256 + 8 * WLCP_RG_EV_MAX];
     sbuf o;
@@ -281,7 +263,7 @@ static void sample(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint32
     o.n = 0;
     o.cap = sizeof line;
     line[0] = 0;
-    sb_num(&o, "t=%lld ", (long long)(uint32_t)(now - g->begin_at));
+    sb_num(&o, "t=%lld ", (long long)wl_elapsed_ms(now, g->begin_at));
     {
         char t[48];
         snprintf(t, sizeof t, "%04x len=%u | ", id, (unsigned)len);
@@ -312,7 +294,7 @@ static void sample(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint32
 }
 
 /* ---- life cycle ---- */
-int wlcp_rg_begin(wlcp_rg *g, uint32_t now)
+int wlcp_rg_begin(wlcp_rg *g, uint64_t now)
 {
     struct timespec ts;
     struct stat st;
@@ -320,7 +302,7 @@ int wlcp_rg_begin(wlcp_rg *g, uint32_t now)
         return -1;
     if (g->active)
         return 0; /* 0x5200 again on the same connection (link restart): the mailbox session goes on */
-    g->lingering = 0;
+    wl_deadline_clear(&g->linger);
     g->active = 1;
     g->dirty = 0;
     g->unwritten = 0;
@@ -404,7 +386,7 @@ static int shape_ok(const uint8_t *p, size_t len)
     return 1;
 }
 
-static void push(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint32_t now)
+static void push(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint64_t now)
 {
     wlcp_rg_ev *e;
     /* the ring holds 16: an event that would push out one never written is preceded by a write */
@@ -420,7 +402,7 @@ static void push(wlcp_rg *g, uint16_t id, const uint8_t *p, size_t len, uint32_t
     g->unwritten++;
 }
 
-void wlcp_rg_message(wlcp_rg *g, uint16_t id, const uint8_t *params, size_t len, uint32_t now)
+void wlcp_rg_message(wlcp_rg *g, uint16_t id, const uint8_t *params, size_t len, uint64_t now)
 {
     uint8_t buf[WLCP_RG_EV_MAX];
     int k = id == 0x5201 ? 0 : id == 0x5202 ? 1 : id == 0x5204 ? 2 : -1;
@@ -463,12 +445,12 @@ void wlcp_rg_message(wlcp_rg *g, uint16_t id, const uint8_t *params, size_t len,
     push(g, id, buf, len, now);
 }
 
-int wlcp_rg_poll(wlcp_rg *g, uint32_t now)
+int wlcp_rg_poll(wlcp_rg *g, uint64_t now)
 {
-    if (g->lingering) {
-        if (!due(now, g->delete_at))
-            return until(now, g->delete_at);
-        g->lingering = 0;
+    if (wl_deadline_waiting(&g->linger, now))
+        return wl_deadline_left_ms(&g->linger, now);
+    if (g->linger.armed) {
+        wl_deadline_clear(&g->linger);
         if (unlink(g->path) == 0 || errno == ENOENT)
             wlcp_log(WL_INFO, "route guidance mailbox: latest.bin removed");
         else
@@ -479,12 +461,12 @@ int wlcp_rg_poll(wlcp_rg *g, uint32_t now)
     if (!g->active)
         return -1;
     /* events, or the heartbeat (the same image with the next serial); after a failed write the next try waits one heartbeat */
-    if ((g->dirty && !g->wfail) || due(now, g->last_write + WLCP_RG_HEARTBEAT_MS))
+    if ((g->dirty && !g->wfail) || wl_deadline_due(&g->beat, now))
         write_img(g, now);
-    return g->dirty && !g->wfail ? 0 : until(now, g->last_write + WLCP_RG_HEARTBEAT_MS);
+    return g->dirty && !g->wfail ? 0 : wl_deadline_left_ms(&g->beat, now);
 }
 
-void wlcp_rg_end(wlcp_rg *g, uint32_t now)
+void wlcp_rg_end(wlcp_rg *g, uint64_t now)
 {
     uint8_t b[16];
     uint16_t comp = g->comp_out ? g->comp_out : g->comp_in;
@@ -505,8 +487,7 @@ void wlcp_rg_end(wlcp_rg *g, uint32_t now)
     push(g, 0x5201, b, 11, now);
     write_img(g, now);
     g->active = 0;
-    g->lingering = 1;
-    g->delete_at = now + WLCP_RG_END_LINGER_MS;
+    wl_deadline_set(&g->linger, now, WLCP_RG_END_LINGER_MS);
     wlcp_log(WL_INFO,
              "route guidance mailbox: session ended (route state 0 written); messages 0x5201 %lu, 0x5202 %lu, 0x5204 %lu, left out "
              "%lu malformed / %lu too large / %lu other component, writes %lu, write errors %lu%s",
@@ -515,9 +496,9 @@ void wlcp_rg_end(wlcp_rg *g, uint32_t now)
         wlcp_log(WL_INFO, "route guidance sample: %lu lines, %lu errors%s", g->n_sample, g->n_sample_err, g->sample_full ? ", cap reached" : "");
 }
 
-void wlcp_rg_shutdown(wlcp_rg *g, uint32_t now)
+void wlcp_rg_shutdown(wlcp_rg *g, uint64_t now)
 {
     wlcp_rg_end(g, now);
-    if (g->lingering)
-        wlcp_rg_poll(g, g->delete_at);
+    if (g->linger.armed)
+        wlcp_rg_poll(g, g->linger.at_ms);
 }

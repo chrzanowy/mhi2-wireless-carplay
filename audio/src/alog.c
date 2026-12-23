@@ -35,9 +35,11 @@ void alog(int level, const char *fmt, ...)
 {
     char line[512];
     int n, h;
+    int64_t now;
     va_list ap;
     if (level > lvl) return;
-    h = snprintf(line, sizeof line, "%lld.%03d %c ", (long long)(audio_now_us() / 1000000), (int)(audio_now_us() / 1000 % 1000),
+    now = audio_now_us(); /* once: seconds and milliseconds of the same moment */
+    h = snprintf(line, sizeof line, "%lld.%03d %c ", (long long)(now / 1000000), (int)(now / 1000 % 1000),
                  "EWID"[level < 0 ? 0 : level > 3 ? 3 : level]);
     va_start(ap, fmt);
     n = vsnprintf(line + h, sizeof line - (size_t)h - 1, fmt, ap);

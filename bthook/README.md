@@ -26,7 +26,7 @@ Only when `WLCP_BTHOOK=log` is in btstack's environment (otherwise the construct
 2. Identity check against the known btstack (sha256 `77d99b88...`, ET_EXEC at fixed addresses): ELF magic at `0x100000`,
    8 bytes of the internal RFCOMM registrar at `0x2035c0`, and the first **32** bytes of `RF_RegisterServerChannel`,
    `RF_DeregisterServerChannel`, `RF_SendData`, `RF_RespondChannel`, `RF_CloseChannel`, `SDP_AddRecord`,
-   `SDP_RemoveRecord` (table `bthook_ids.h`, generated from the binary by `gen_ids.py`). Any difference: one line
+   `SDP_RemoveRecord` (table `bthook_ids.h`, generated from the binary by `gen_ids.py`; all generated headers are in `firmware/<NAME>/`). Any difference: one line
    `identity mismatch at 0x...` and nothing else, ever. **Review F8:** the register mode (and the probe) additionally compare
    (`bthook_ids_reg.h`) `RF_FrameSize`, `RF_AdvanceCredit`, the RFCOMM frame builder `0x20b278` and event notifier `0x203ce4` (32 bytes
    each), the two PLT stubs (logCV, Channel constructor), the three trigger call sites with the threshold gates in front of them
@@ -180,9 +180,10 @@ which it is, right after "register mode armed": `client open mode off (no /mnt/p
 Off is the bridge of level 2c unchanged: none of the client code runs (only its read-only identity check, which the BT release shares), no
 btstack function beyond the bridge's is called, nothing is read from or written to `/mnt/persist` by it (the bridged channel stays the server
 channel; the only difference is that one log line). The mode is
-not in `libwlcp_bthook_reg.so` (levels 2a/2b): every client addition is under `#ifdef WLCP_BTHOOK_BRIDGE`, the other three libraries
-are byte-identical to the ones built before it (car-confirmed levels 1, 1.5, 2a, 2b stay valid), and the client code imports nothing beyond
-the probe's existing list.
+not in `libwlcp_bthook_reg.so` (levels 2a/2b): every client addition is under `#ifdef WLCP_BTHOOK_BRIDGE`, so none of it is in the
+other three libraries, and the client code imports nothing beyond the probe's existing list. The log and probe libraries are unchanged
+(car-confirmed levels 1 and 1.5 stay valid). `libwlcp_bthook_reg.so` is not: the pending-open fixes of 2026-12 changed its RFCOMM callback and
+worker, so the car results for levels 2a and 2b belong to the earlier build and **2a/2b are not confirmed for a new build of it**.
 
 **It stays off** (one log line `client open mode off: ...`, the bridge runs normally) when: the file is missing; the marker
 `/ramdisk/wlcp/bt-client-trying` exists (an attempt was running when btstack ended: crash guard for this boot); any entry of
@@ -321,14 +322,15 @@ back to what they were before the request.
 `O_NONBLOCK` (a FIFO cannot block the worker) and, where the system has it, `O_NOFOLLOW`; at most 63 / 127 bytes. QNX 6.5 has no
 `O_NOFOLLOW` (not in its `fcntl.h`): on the unit a symlink to a regular file is followed for reading, the regular-file check (`fstat`)
 still refuses FIFOs, devices and directories. A request that is not a regular file is removed unread (`ignored: not a regular file (FIFO,
-symlink, ...): removed unread`). The markers `bt-client-trying`, `bt-release-trying`, `bt-registering` (bridge library only; the plain, probe and register
-libraries stay byte-identical) and the file `bt-last-phone` are created fresh: the old entry is removed, then `O_CREAT | O_EXCL` (never
+symlink, ...): removed unread`). The markers `bt-client-trying`, `bt-release-trying`, `bt-registering` (bridge library only; not in the plain, probe and register
+libraries) and the file `bt-last-phone` are created fresh: the old entry is removed, then `O_CREAT | O_EXCL` (never
 follows a symlink, never opens a FIFO; if something is put there in between, the marker is not created and the step is not done). No new
 import.
 
-**Known limit** (review F7, not fixed): request files are written by one process (airplayd) as `.new` + rename and taken by one reader; two
-writers at the same moment can make one request replace the other (one decision instead of two). Harmless for these requests (each is
-idempotent and rate limited).
+**Known limit** (review F7, not fixed): a request file is renamed into place whole and taken by one reader; `bt-reopen` is written by airplayd,
+`bt-release` by airplayd (`.new`) and wlcpd (`.wlcpd.new`, so neither can publish a half-written file of the other). Two requests at the
+same moment can make one replace the other (one decision instead of two). Harmless for these requests (each is idempotent and rate
+limited).
 
 **Car test, what to look for** (after unplugging the cable, with `BT_CLIENT_ON`): airplayd's line `back from the cable: Bluetooth reopen
 request written`, then in `bthook.log` `bt reopen: request (airplayd ts_ms N) accepted: link of phone #xxxx is up, no iAP2 channel (this
@@ -342,14 +344,15 @@ reason the attempt could not start.
 **Why.** Inside a running wireless AirPlay session the iPhone sends `/command disableBluetooth`. Every working receiver then drops the
 phone's Bluetooth iAP2 link (Carlinkit about 2 s later); while the link stays up, the iPhone keeps showing "Connecting...". airplayd writes
 the request file `/ramdisk/wlcp/bt-release` (`v=1`, `ts_ms=<airplayd monotonic ms>`, written as `.new` and renamed) when it gets that
-command; this library then closes the iAP2 RFCOMM channel the phone opened to our registered server channel.
+command, and wlcpd writes the same file (through `.wlcpd.new`) when the Bluetooth link is still open a while after the session link
+authenticated; this library then closes the iAP2 RFCOMM channel the phone opened to our registered server channel.
 
 **Switch.** On when `/mnt/persist/wlcp/BT_RELEASE_ON` exists. It is read for every request (by hand it can be turned on or off without
 restarting btstack; the card has no button for it since 2026-12-17 and every WL install creates it). Whether a release is possible at all is decided once, at library start, and logged right after the client line:
 `bt release: available (switch read per request)` or `bt release: unavailable: <reason>`. Reasons: the client identity check failed (the
 same 23 entries of `bthook_ids_client.h` and the `bt` symbol as "Client open"; that check now runs in bridge mode whether the client switch
 is on or not, read only), or the marker `/ramdisk/wlcp/bt-release-trying` exists (a release was running when btstack ended: crash guard for
-this boot). Everything is under `#ifdef WLCP_BTHOOK_BRIDGE`; the other three libraries stay byte-identical and no new import is added.
+this boot). Everything is under `#ifdef WLCP_BTHOOK_BRIDGE`: nothing of it is in the other three libraries, and no new import is added.
 
 **Sequence** (worker thread only):
 1. the bridge loop looks for the request file at most every 500 ms (it wakes at least once a second). The file is read and removed every
@@ -392,7 +395,7 @@ Clearing the latch does not start anything by itself: an attempt still needs a l
 
 **Known limits** (not fixed): the release does not check which phone the open channel belongs to (review F5); with one phone connected over
 Bluetooth that is the phone of the wireless session, with two phones a request from one session would close the other phone's iAP2 channel.
-Two writers of the request file at the same moment: see "Known limit" under "Reopen after the cable" (review F7).
+Two requests (airplayd and wlcpd) at the same moment: see "Known limit" under "Reopen after the cable" (review F7).
 
 **The channel stays registered.** The stack has one channel close routine (`0x203794`, used for a local and a remote disconnect alike); for
 a server channel (`+0x60` bit 0x200, server id <= 6) it puts the channel object back on its server's list (`0x203a5c`). The server slot is
@@ -477,12 +480,12 @@ Taken from `bthook-3b-contracts.md` (static reading, no run) or about the platfo
 ## Files
 
 - `wlcp_bthook.c` source; `bthook_ids.h` generated function table; `gen_ids.py` regenerates / checks it
-- `bthook_ids_client.h` the functions, code windows and literal words of the client open mode (`gen_ids.py <btstack> --set client`)
-- `bthook_ids_reg.h` the extra functions and code windows of the register mode (`gen_ids.py <btstack> --set reg`); `bthook_text.h` the
+- `bthook_ids_client.h` the functions, code windows and literal words of the client open mode (`gen_ids.py --firmware NAME --set client --btstack FILE`)
+- `bthook_ids_reg.h` the extra functions and code windows of the register mode (`gen_ids.py --firmware NAME --set reg --btstack FILE`); `bthook_text.h` the
   hash of the first load segment (`--set text`)
 - `logcv_thunk.h` the two interposers as ARM assembly (included by the library and by the ARM test)
 - `check_thunk.py` structural check of the interposers' disassembly (run by `build.sh`)
-- `build.sh <out dir>` cross-build of the four libraries in the `qnx65-armv7-toolchain:8.5` docker image (as `aa/hook/build.sh`), twice,
+- `build.sh <out dir>` (firmware: `WLCP_FIRMWARE`) cross-build of the four libraries in the `qnx65-armv7-toolchain:8.5` docker image (as `aa/hook/build.sh`), twice,
   byte-identical; checks the export lists (plain: none; reg: exactly the two interposed symbols; probe: only `wlcp_probe_decoy`), that
   the probe's import list covers every import of the register and the bridge library, the identity tables (also the client one) against the
   binary and the thunk

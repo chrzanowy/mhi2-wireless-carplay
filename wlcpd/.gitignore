@@ -3,3 +3,4 @@ wlcpd
 test_crosscheck
 test_app
 app_host
+test_core
