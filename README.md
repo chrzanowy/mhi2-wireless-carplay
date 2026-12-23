@@ -8,13 +8,14 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 
 **Where to get it:** the ready-to-use SD card installer is in the releases of the companion project,
 [chrzanowy/mhi2-aid-carplay](https://github.com/chrzanowy/mhi2-aid-carplay/releases) (since v2.1.0). Current stable:
-[v2.2.2](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.2) (WL `wl-202612201429`). One card installs the
+[v2.2.3](https://github.com/chrzanowy/mhi2-aid-carplay/releases/tag/v2.2.3) (WL `wl-202612231936`). One card installs the
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
-**Supported firmware: MU1161 only.** (Experimental profiles for others, not run in a car yet: `firmware/README.md`.) Other firmware on the same MHI2 hardware is not supported. The Bluetooth bridge library
-is matched to the exact MU1161 `btstack` (it stays passive on any other file), and the HMI package checks a fingerprint of
-the MU1161 HMI classes (it switches itself off on a difference). A port to another firmware needs new matches for both and a
+**Supported firmware: MU1161.** Experimental, not yet confirmed in a car: MU1367 and MU1418 (`firmware/README.md`). Other firmware on
+the same MHI2 hardware is not supported. The Bluetooth bridge library
+is matched to the exact `btstack` of the firmware it was built for (it stays passive on any other file), and the HMI package checks a
+fingerprint of that firmware's HMI classes (it switches itself off on a difference). A port to another firmware needs new matches for both and a
 tester with that unit; the receiver (airplayd) and the hotspot side are expected to need fewer changes.
 
 ## Status
@@ -65,7 +66,8 @@ streaming, and the MFi certificate is read ahead while no phone is connected.
 
 Known limits:
 
-* MU1161 only;
+* the release card supports MU1161 only. Experimental profiles for MU1367 and MU1418 are in the source (`firmware/README.md`); they build,
+  but have not been confirmed in a car yet, testers are welcome;
 * a second iPhone may take over the wireless session;
 * after a lost session (not one that the phone or the user ended) CarPlay may stay away until the car is tapped in the iPhone's Bluetooth
   settings, see `BT_PAGE_ON` above;
