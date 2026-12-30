@@ -68,6 +68,12 @@ def words(data):
     return out
 
 
+def lineless(ws):
+    """WORDS without the source line numbers of the trace calls: r12 = the line (mov or movw, whichever encodes it), stored for the
+    call. The MU1427 btstack was built from other line numbers than the MU1161 one, with the same instructions."""
+    return [0xe300c000 if w & 0xfff0f000 == 0xe300c000 or w & 0xfffff000 == 0xe3a0c000 else w for w in ws]
+
+
 def symbol(elf, name):
     """The value of a dynamic symbol."""
     phoff, = struct.unpack_from("<I", elf, 0x1c)
@@ -122,7 +128,7 @@ def verify(fw, elf):
     # the windows of code (not those of literal words and import stubs, whose content is an address)
     ref = fw_profile.load(fw_profile.DEFAULT)
     _va, off, filesz = load_segment(elf)
-    image = words(elf[off:off + filesz])
+    image = lineless(words(elf[off:off + filesz]))
     found = []                                  # (address in the reference, shift, only place with these instructions)
     for which in ("base", "reg", "client", "page"):
         rows, refs = fw.table(which), ref.header_rows(which)
@@ -131,7 +137,7 @@ def verify(fw, elf):
         for (name, va, size), (_n, rva, _s, rbytes) in zip(rows, refs):
             if "literal" in name or name.startswith("PLT stub"):
                 continue
-            want = words(rbytes)
+            want = lineless(words(rbytes))
             n = len(want)
             i = (va - TEXT_ADDR) // 4
             if image[i:i + n] != want:

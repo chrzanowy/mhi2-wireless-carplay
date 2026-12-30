@@ -12,7 +12,7 @@ Also known as: VW MIB2 High / MIB2.5 High, Discover Pro, wireless CarPlay withou
 CarPlay map in the instrument cluster, Android Auto in the cluster and this wireless CarPlay together: button
 "1. Install all". This repository is the source of the wireless part, for building and reviewing.
 
-**Supported firmware: MU1161.** Experimental, not yet confirmed in a car: MU1367 and MU1418 (`firmware/README.md`). Other firmware on
+**Supported firmware: MU1161.** Experimental, not yet confirmed in a car: MU1367, MU1418 and MU1427 (`firmware/README.md`). Other firmware on
 the same MHI2 hardware is not supported. The Bluetooth bridge library
 is matched to the exact `btstack` of the firmware it was built for (it stays passive on any other file), and the HMI package checks a
 fingerprint of that firmware's HMI classes (it switches itself off on a difference). A port to another firmware needs new matches for both and a
@@ -66,7 +66,7 @@ streaming, and the MFi certificate is read ahead while no phone is connected.
 
 Known limits:
 
-* the release card supports MU1161 only. Experimental profiles for MU1367 and MU1418 are in the source (`firmware/README.md`); they build,
+* the release card supports MU1161 only. Experimental profiles for MU1367, MU1418 and MU1427 are in the source (`firmware/README.md`); they build,
   but have not been confirmed in a car yet, testers are welcome;
 * a second iPhone may take over the wireless session;
 * after a lost session (not one that the phone or the user ended) CarPlay may stay away until the car is tapped in the iPhone's Bluetooth

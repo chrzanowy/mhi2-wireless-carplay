@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "name": "MU1427",
+  "mu": "1427",
+  "train": "MHI2_ER_VWG11_K3342_1",
+  "btstack": {
+    "path": "/mnt/app/eso/bin/apps/btstack",
+    "sha256": "011908cd4fdee3ace308ec5583efdccac7d2355dca35c2c95cdd35caac736a07",
+    "sha1": "44468c5d799c37b1bacb7f6ff62ded98e06d4943",
+    "size": 1912482
+  },
+  "bridge_lib": {
+    "sha256": "178a8e9cc34818bfb73fa68982e111dd113051069dacf0827ef80a5aa703051b",
+    "size": 70854
+  },
+  "hmi": {
+    "api": "connection-mode",
+    "lsd_jar_sha256": [
+      "cf3895d8ce1f2524eba1aa07666449d3afd3b91e58e128bb4ccf34a89fe7c448"
+    ],
+    "hsm_target_sha256": "9337cdd7db749f132fd05b67cb40accb86f813329858aae8117b91d633f49cf9",
+    "identity": "3980ad4e7a8bc6bf"
+  },
+  "airplayd": {
+    "main_width": "800",
+    "main_height": "480",
+    "main_width_mm": "174",
+    "main_height_mm": "104"
+  }
+}
