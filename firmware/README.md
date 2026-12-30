@@ -9,6 +9,7 @@ one source, once per profile.
 | MU1161 (`MHI2_ER_VWG13_P4512_1`) | the reference, in daily use | the project |
 | MU1367 (`MHI2_ER_VWG13_K4525_1`; P4521 has the same `btstack` and HMI) | **experimental**: this build has not run in a car | nobody yet |
 | MU1418 (`MHI2_US_VWG13_P3662_1`) | **experimental**: this build has not run in a car | nobody yet |
+| MU1427 (`MHI2_ER_VWG11_K3342_1`, 800x480) | **experimental**: this build has not run in a car; the same addresses did (below) | nobody yet |
 
 ## Credits
 
@@ -19,6 +20,11 @@ one source, once per profile.
   profile.
 * **MU1418:** the four renamed HMI methods are the ones [elibosley](https://github.com/elibosley/mib2-carplay-cluster) found for the
   MU1427; that port also replaces the factory's global state in the same host test.
+* **MU1427:** [elibosley](https://github.com/elibosley/mib2-carplay-cluster) ran a port of this receiver (an older commit, with
+  the MU1161 libraries moved to the MU1427 addresses) in a Golf 7 (right-hand drive, 800x480). This profile was made from that unit's
+  `btstack` with the tools of this directory; every address but the `page` set (newer than that port) is the one that ran in the car, and
+  its text hash is the same. Its trace calls were built with other source line numbers than MU1161 (`movw r12, #line`), which
+  `gen_ids.py` leaves out of the comparison. The HMI package builds against its `lsd.jar` with the `connection-mode` names unchanged.
 
 ## Files of a profile
 

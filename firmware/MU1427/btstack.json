@@ -1,0 +1,83 @@
+{
+ "data": {
+  "A_REGISTRAR": "0x2081cc",
+  "A_SLOTS": "0x4a4c6c",
+  "A_CHAN_BTSERV": "0x2d30cc",
+  "A_BT": "0x2e5aa4"
+ },
+ "return": {
+  "RA_DID_OK": "0x120f00",
+  "RA_DID_FAIL": "0x120f9c",
+  "RA_DID_OFF": "0x121000"
+ },
+ "thunk_shift": [
+  "0x120000",
+  "0xe00"
+ ],
+ "base": [
+  {"name": "RF_RegisterServerChannel", "addr": "0x242594", "len": 32},
+  {"name": "RF_DeregisterServerChannel", "addr": "0x242530", "len": 32},
+  {"name": "RF_SendData", "addr": "0x241d74", "len": 32},
+  {"name": "RF_RespondChannel", "addr": "0x241eb8", "len": 32},
+  {"name": "RF_CloseChannel", "addr": "0x241f74", "len": 32},
+  {"name": "SDP_AddRecord", "addr": "0x20be68", "len": 32},
+  {"name": "SDP_RemoveRecord", "addr": "0x20bde8", "len": 32}
+ ],
+ "reg": [
+  {"name": "RF_FrameSize", "addr": "0x241bf0", "len": 32},
+  {"name": "RF_AdvanceCredit", "addr": "0x241cd8", "len": 32},
+  {"name": "RFCOMM frame builder", "addr": "0x20fe84", "len": 32},
+  {"name": "RFCOMM event notifier", "addr": "0x2088f0", "len": 32},
+  {"name": "PLT stub logCV", "addr": "0x118e60", "len": 12},
+  {"name": "PLT stub Channel ctor", "addr": "0x119730", "len": 12},
+  {"name": "trigger 1 threshold gate and call (bl at 0x120efc)", "addr": "0x120ed8", "len": 44},
+  {"name": "trigger 2 threshold gate and call (bl at 0x120f98)", "addr": "0x120f70", "len": 48},
+  {"name": "trigger 3 threshold gate (0x120e40)", "addr": "0x120e40", "len": 12},
+  {"name": "trigger 3 call (bl at 0x120ffc)", "addr": "0x120fe4", "len": 32},
+  {"name": "BTSERVICES channel constructor call (bl at 0x1207f8)", "addr": "0x1207e0", "len": 32},
+  {"name": "BTSERVICES channel literal", "addr": "0x120928", "len": 4}
+ ],
+ "client": [
+  {"name": "SDP_Query", "addr": "0x1d5844", "len": 32},
+  {"name": "SDP_Query token checks (rm +8, rm+0xc, callback +0x18, parms +0x10)", "addr": "0x1d58a4", "len": 48},
+  {"name": "SDP_Query token checks (plen +0x14, mode, insert on rm+0x1b8)", "addr": "0x1d58d4", "len": 48},
+  {"name": "SDP_Query link state check (rm+0x26 == 3)", "addr": "0x1d5988", "len": 12},
+  {"name": "SDP_Query literals (GOT slot of bt)", "addr": "0x1d59f4", "len": 8},
+  {"name": "SDP_ParseAttributes", "addr": "0x1d4e4c", "len": 32},
+  {"name": "SDP_ParseAttributes token checks (+0x30, +0x34, +0x3a)", "addr": "0x1d4e6c", "len": 48},
+  {"name": "SDP result dispatcher (event +0, token +8, callback token+0x18)", "addr": "0x1d4a14", "len": 48},
+  {"name": "SDP result dispatcher call", "addr": "0x1d4a44", "len": 28},
+  {"name": "SDP result dispatcher literals", "addr": "0x1d4a78", "len": 8},
+  {"name": "RF_OpenClientChannel", "addr": "0x242040", "len": 32},
+  {"name": "RF_OpenClientChannel checks (+8, +0xe, +0xc)", "addr": "0x242060", "len": 48},
+  {"name": "RF_OpenClientChannel literals", "addr": "0x24251c", "len": 8},
+  {"name": "RFCOMM event notifier events 1-4 (remote device at parms+0xc)", "addr": "0x2089c0", "len": 48},
+  {"name": "RFCOMM event notifier events 1-4 (mux remote device)", "addr": "0x2089f0", "len": 48},
+  {"name": "RFCOMM event notifier literals", "addr": "0x208c58", "len": 8},
+  {"name": "RFCOMM mux lookup by remote device", "addr": "0x2072d8", "len": 48},
+  {"name": "RFCOMM mux lookup by remote device (end, literals)", "addr": "0x207308", "len": 48},
+  {"name": "remote device table lookup (bt+0x360, 4 x 0x234, state +0x26, address +0x13)", "addr": "0x1de774", "len": 48},
+  {"name": "remote device table lookup (loop)", "addr": "0x1de7a4", "len": 48},
+  {"name": "remote device table lookup (result, literals)", "addr": "0x1de7d4", "len": 36},
+  {"name": "ME_CreateLink link state (+0x26: 3 connected, > 3 in progress)", "addr": "0x1e20f0", "len": 48},
+  {"name": "ME_CreateLink link state (end)", "addr": "0x1e2120", "len": 24}
+ ],
+ "page": [
+  {"name": "CMGR_RegisterHandler", "addr": "0x2534f4", "len": 32},
+  {"name": "CMGR_RegisterHandler (clears 0x7c bytes, callback +8)", "addr": "0x253554", "len": 48},
+  {"name": "CMGR_CreateDataLink", "addr": "0x2534ac", "len": 32},
+  {"name": "CMGR_CreateDataLink (address copy, call)", "addr": "0x2534cc", "len": 40},
+  {"name": "CMGR_CreateDataLink locked part", "addr": "0x253470", "len": 48},
+  {"name": "CMGR_CreateDataLink inner part", "addr": "0x253240", "len": 48},
+  {"name": "CMGR_CreateDataLink call of ME_CreateLink", "addr": "0x2532e8", "len": 48},
+  {"name": "CMGR_RemoveDataLink", "addr": "0x2530e0", "len": 32},
+  {"name": "CMGR_RemoveDataLink (link given up)", "addr": "0x253144", "len": 48},
+  {"name": "CMGR_DeregisterHandler", "addr": "0x2531c8", "len": 32},
+  {"name": "CMGR_DeregisterHandler (5 while it has a link)", "addr": "0x253210", "len": 40},
+  {"name": "ME_CreateLink stack ready (bt+0x271 <= 1)", "addr": "0x1e20b4", "len": 48},
+  {"name": "OS_LockStack", "addr": "0x2888ec", "len": 32},
+  {"name": "OS_LockStack (end)", "addr": "0x288934", "len": 48},
+  {"name": "OS_UnlockStack", "addr": "0x288860", "len": 32},
+  {"name": "OS_UnlockStack (end)", "addr": "0x2888a8", "len": 48}
+ ]
+}
